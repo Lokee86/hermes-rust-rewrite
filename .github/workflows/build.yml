@@ -10,6 +10,10 @@ on:
         description: Run the installed Windows package REL write and reopen check
         type: boolean
         default: false
+      package_proof_run:
+        description: Existing Windows package artifact run to reuse for the proof
+        type: string
+        default: ''
       stock_composer:
         description: Compare shell.exec with the pinned stock gateway on each native runner
         type: boolean
@@ -37,6 +41,9 @@ jobs:
       - name: Audit Git-pinned glib against RustSec
         run: python3 scripts/audit-glib-backport.py
   build:
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -155,8 +162,15 @@ jobs:
           fi
       - if: runner.os == 'Linux'
         run: scripts/package-linux.sh
-      - if: runner.os == 'Windows'
+      - if: runner.os == 'Windows' && (!inputs.reliquary_package_proof || inputs.package_proof_run == '')
         run: ./scripts/package-windows.ps1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: inputs.reliquary_package_proof && inputs.package_proof_run != '' && runner.os == 'Windows'
+        with:
+          name: mercury-packaged-windows
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.package_proof_run }}
+          path: dist
       - if: runner.os == 'macOS'
         run: scripts/package-macos.sh && ditto -c -k --sequesterRsrc --keepParent dist/Hermes.app dist/Hermes-macOS.zip
       - name: Verify release license and source notices

@@ -260,7 +260,8 @@ async fn model(
         let updated_decision = schema["name"] == "decision_answers"
             && request["model"] == "fixture-updated-decision";
         let route = match schema["name"].as_str().unwrap() {
-            "insomnia_authority_disposition_ledger" | "insomnia_memory_wording" => "insomnia",
+            "insomnia_authority_disposition_ledger" | "insomnia_memory_wording"
+            | "insomnia_memory_entity_mentions" => "insomnia",
             "insomnia_memory_ownership" => "metadata",
             "decision_response" => "recall",
             "decision_answers" if request["model"] == "fixture-replacement-decision" || updated_decision => {
@@ -607,6 +608,20 @@ fn structured_memory_fixture(request: &Value, schema: &Value) -> Value {
                 .as_array().unwrap().iter()
                 .map(|id| (id.as_str().unwrap().into(), json!("project"))).collect();
             json!({"ownership": ownership})
+        }
+        "insomnia_memory_entity_mentions" => {
+            let input: Value =
+                serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let memories = input["memories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    let key = row["memory_key"].as_str().unwrap().to_owned();
+                    (key, json!({"entity_mentions": []}))
+                })
+                .collect::<serde_json::Map<_, _>>();
+            json!({"memories": memories})
         }
         "insomnia_memory_wording" => {
             let input: Value = serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
