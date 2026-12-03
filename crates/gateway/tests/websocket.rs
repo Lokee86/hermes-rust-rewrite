@@ -935,9 +935,10 @@ async fn explicit_memory_native_chat_receipt_reopens() {
             .join(location["folder"].as_str().unwrap());
         let topology: Value =
             serde_json::from_slice(&std::fs::read(state.join("topology-v1.json")).unwrap()).unwrap();
-        let owner = saved["memory"]["owner"].as_str().unwrap();
+        let owner: [u8; 16] = serde_json::from_value(saved["memory"]["owner"].clone()).unwrap();
+        let owner = uuid::Uuid::from_bytes(owner).to_string();
         assert_eq!(topology["main_rel"], owner);
-        let relative = topology["owners"][owner]["path"].as_str().unwrap();
+        let relative = topology["owners"][&owner]["path"].as_str().unwrap();
         std::fs::create_dir_all(output).unwrap();
         std::fs::copy(state.join(relative), output.join("general.rel")).unwrap();
         std::fs::write(

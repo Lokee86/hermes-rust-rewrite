@@ -19,6 +19,7 @@ permissions:
 jobs:
   # Likely mistakes (not style) and known vulnerabilities in the locked dependencies.
   lint:
+    if: ${{ !inputs.reliquary_package_proof }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -65,7 +66,8 @@ jobs:
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
-      - run: cargo test --locked --workspace
+      - if: ${{ !inputs.reliquary_package_proof }}
+        run: cargo test --locked --workspace
         shell: bash
       - name: Record the Windows desktop dependency footprint
         if: runner.os == 'Windows'
