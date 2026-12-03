@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      reliquary_package_proof:
+        description: Run the installed Windows package REL write and reopen check
+        type: boolean
+        default: false
       stock_composer:
         description: Compare shell.exec with the pinned stock gateway on each native runner
         type: boolean
@@ -35,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: ${{ fromJSON(inputs.reliquary_package_proof && '["windows-2022"]' || '["ubuntu-24.04","windows-2022","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -158,6 +162,22 @@ jobs:
         run: |
           shopt -s nullglob
           python scripts/reliquary-notices.py verify dist/*.zip dist/*.tar.gz
+      - name: Check REL write and reopen from the Windows package
+        if: inputs.reliquary_package_proof && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $install = Join-Path $env:RUNNER_TEMP 'mercury-reliquary-install'
+          Expand-Archive -LiteralPath dist/Hermes-windows-AMD64.zip -DestinationPath $install
+          $env:MERCURY_PACKAGED_BINARY = Join-Path $install 'Hermes/Hermes.exe'
+          $env:MERCURY_PACKAGED_REL_PROOF = Join-Path $env:RUNNER_TEMP 'reliquary-package-proof'
+          cargo test --locked -p hermes-gateway --test websocket explicit_memory_native_chat_receipt_reopens -- --exact --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.reliquary_package_proof && runner.os == 'Windows'
+        with:
+          name: mercury-reliquary-package-proof
+          path: ${{ runner.temp }}/reliquary-package-proof/*
+          if-no-files-found: error
       # Start the packaged app on a real desktop of each kind and require its window.
       - if: runner.os == 'Linux'
         run: |

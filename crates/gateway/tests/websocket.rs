@@ -883,7 +883,10 @@ async fn explicit_memory_native_chat_receipt_reopens() {
         }))),
     ]).unwrap();
 
-    let binary = Path::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let packaged = std::env::var_os("MERCURY_PACKAGED_BINARY").map(std::path::PathBuf::from);
+    let binary = packaged
+        .as_deref()
+        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_hermes-gateway")));
     let gateway = PortableGateway::start(binary, home, &provider.config()).await;
     assert_eq!(gateway.reconcile_memory().await["enrolled"], true);
     let mut client = gateway.client().await;
@@ -914,12 +917,35 @@ async fn explicit_memory_native_chat_receipt_reopens() {
     drop(client);
     gateway.shutdown().await;
     let reopened = PortableGateway::start(binary, home, &provider.config()).await;
+    assert_eq!(reopened.reconcile_memory().await["enrolled"], true);
     let mut client = reopened.client().await;
     client.ok("session.resume", json!({"session_id":session})).await;
     let receipt = client.ok("prompt.receipt", status_request).await;
     assert_eq!(&receipt["memory_retention"], saved);
     drop(client);
     reopened.shutdown().await;
+
+    if let Some(output) = std::env::var_os("MERCURY_PACKAGED_REL_PROOF") {
+        let output = Path::new(&output);
+        let location: Value = serde_json::from_slice(
+            &std::fs::read(home.join("plugin-data/reliquary-storage.json")).unwrap(),
+        )
+        .unwrap();
+        let state = Path::new(location["root"].as_str().unwrap())
+            .join(location["folder"].as_str().unwrap());
+        let topology: Value =
+            serde_json::from_slice(&std::fs::read(state.join("topology-v1.json")).unwrap()).unwrap();
+        let owner = saved["memory"]["owner"].as_str().unwrap();
+        assert_eq!(topology["main_rel"], owner);
+        let relative = topology["owners"][owner]["path"].as_str().unwrap();
+        std::fs::create_dir_all(output).unwrap();
+        std::fs::copy(state.join(relative), output.join("general.rel")).unwrap();
+        std::fs::write(
+            output.join("receipt.json"),
+            serde_json::to_vec_pretty(saved).unwrap(),
+        )
+        .unwrap();
+    }
 }
 
 #[cfg(feature = "reliquary")]
