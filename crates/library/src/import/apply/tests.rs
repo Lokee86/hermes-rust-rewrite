@@ -122,6 +122,32 @@ plugins:
 }
 
 #[test]
+fn messaging_review_identifies_conflicting_source_aliases_without_copying_other_names() {
+    let source = tempfile::tempdir().unwrap();
+    let root = source.path();
+    fs::write(
+        root.join("config.yaml"),
+        "plugins: {enabled: [platforms/lark, private, feishu, feishu], disabled: [lark-platform]}",
+    )
+    .unwrap();
+    let preview = preview_upstream_profile(root).unwrap();
+    let (_dir, target) = library();
+    let report = target.import_upstream_profile(root, &preview).unwrap();
+    for items in [&preview.items, &report.pending] {
+        let mut rows = items.iter().filter(|r| r.origin == "upstream:platform:feishu");
+        let row = rows.next().unwrap();
+        assert!(rows.next().is_none());
+        assert!(row.reason.contains("plugins.enabled (feishu, platforms/lark)"));
+        assert!(row.reason.contains("plugins.disabled (lark-platform)"));
+        assert!(row.reason.contains("conflicting enabled and disabled entries"));
+        assert!(!row.reason.contains("private"));
+        assert_eq!(row.disposition, Disposition::Skip);
+        assert!(row.destination.is_none());
+    }
+    assert!(!target.root().join("plugins").exists());
+}
+
+#[test]
 fn messaging_review_finds_package_directories_without_config_or_credentials() {
     let source = tempfile::tempdir().unwrap();
     let root = source.path();

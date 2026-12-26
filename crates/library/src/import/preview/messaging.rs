@@ -51,11 +51,20 @@ fn package_sources(key: &str, config: &Yaml, installed: &BTreeSet<String>) -> Ve
     let aliases: Vec<_> = keys(key).flat_map(package_names).collect();
     let mut sources: Vec<_> = aliases.iter().filter(|name| installed.contains(*name))
         .map(|name| format!("plugins/{name}")).collect();
+    let mut listed = false;
     for list in ["enabled", "disabled"] {
-        if config["plugins"][list].as_sequence().is_some_and(|names| {
-            names.iter().any(|v| aliases.iter().any(|alias| v == alias))
-        }) {
-            sources.push(format!("plugins.{list}"));
+        let Some(names) = config["plugins"][list].as_sequence() else { continue };
+        // Report only recognized package names, once each and in stable alias order.
+        let matches: Vec<_> = aliases.iter()
+            .filter(|alias| names.iter().any(|v| v == *alias))
+            .map(String::as_str)
+            .collect();
+        if !matches.is_empty() {
+            sources.push(format!("plugins.{list} ({})", matches.join(", ")));
+            if listed {
+                sources.push("conflicting enabled and disabled entries".to_owned());
+            }
+            listed = true;
         }
     }
     sources

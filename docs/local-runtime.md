@@ -102,7 +102,7 @@ the original action.
 
 ## Review imported messaging settings
 
-When using the [whole-profile importer](../crates/library/README.md#review-messaging-connections), check the platform entries in the returned `pending` list. Confirm the source account, channel and allowlist against the original profile. Keep that profile until you have reviewed every destination. A paused routine with an old channel target needs a new destination before you resume it.
+When using the [whole-profile importer](../crates/library/README.md#review-messaging-connections), check the platform entries in the returned `pending` list. Confirm the source account, channel and allowlist against the original profile. If package aliases appear in both the enabled and disabled lists, resolve the conflict in the source profile and preview again. Keep that profile until you have reviewed every destination. A paused routine with an old channel target needs a new destination before you resume it.
 
 Feishu and Lark share one package review. If the preview reports conflicting settings, compare the named fields in `config.yaml` and `gateway.json` against the intended account and conversation. Correct the source and repeat the preview. The report lists the field names and source locations without copying their values.
 
