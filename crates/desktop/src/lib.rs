@@ -1682,7 +1682,7 @@ impl Mercury {
     }
 
     fn accept_plan_limit(&mut self, frame: &serde_json::Value) {
-        if crate::remote::frame_generation(frame, self.chat.generation) < self.chat.generation { return; }
+        if self.chat.is_remote() || crate::remote::frame_generation(frame, self.chat.generation) < self.chat.generation { return; }
         if let Ok(limit) = serde_json::from_value(frame["payload"].clone()) {
             let account = self.local_plan_account();
             self.statusbar.allowance.turn_limit(limit, account.as_deref());
