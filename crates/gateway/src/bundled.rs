@@ -8,7 +8,7 @@ use std::{net::SocketAddr, path::Path, process::ExitCode};
 
 pub use mercury_gateway_core::capture_report_environment;
 
-/// Offline, typed delivery evidence only. No device registration or listener.
+/// Signal helpers. Only the `signal` feature registers profile methods.
 #[cfg(feature = "signal-delivery")]
 pub use mercury_signal_plugin as signal_delivery;
 
@@ -20,6 +20,8 @@ const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
     mercury_slack_plugin::STOCK_ADAPTER,
     mercury_whatsapp_plugin::LINKED_ADAPTER,
     mercury_whatsapp_plugin::CLOUD_ADAPTER,
+    #[cfg(feature = "signal")]
+    mercury_signal_plugin::STOCK_ADAPTER,
 ];
 
 fn configure_optional_plugins(config: &mut GatewayConfig) {
