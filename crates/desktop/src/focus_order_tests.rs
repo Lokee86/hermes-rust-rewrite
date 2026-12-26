@@ -250,6 +250,28 @@ fn tab_belongs_to_the_page_only_when_nothing_covers_it() {
     });
 }
 
+#[test]
+fn queue_resume_only_handles_an_ignored_shortcut() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let _ = app.update(Message::Onboarding(crate::onboarding::Action::Close));
+        let root = app.library.as_ref().unwrap().root();
+        app.current = Some(super::remote::remote_summary(root, "fixture", &serde_json::json!({"id":"queue","title":"Queue"})).unwrap());
+        app.screen = Screen::Chat;
+        app.banner = None;
+        let window = app.webview.window.unwrap();
+        let key = Key::Character("k".into());
+        let resume = keyboard::Event::KeyPressed {
+            key: key.clone(), modified_key: key, physical_key: Physical::Code(Code::KeyK),
+            location: Location::Standard, modifiers: Modifiers::COMMAND | Modifiers::SHIFT, text: None, repeat: false,
+        };
+        let _ = app.dispatch_keyboard(resume.clone(), Status::Captured, window);
+        assert!(app.banner.is_none(), "a captured key belongs to the widget");
+        let _ = app.dispatch_keyboard(resume, Status::Ignored, window);
+        assert_eq!(app.banner.as_ref().unwrap().text, super::tr("No parked gateway messages to resume."));
+    });
+}
+
 fn escape(modifiers: Modifiers) -> keyboard::Event {
     let key = Key::Named(Named::Escape);
     keyboard::Event::KeyPressed {
