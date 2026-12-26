@@ -61,6 +61,27 @@ fn package_sources(key: &str, config: &Yaml, installed: &BTreeSet<String>) -> Ve
     sources
 }
 
+fn setting<'a>(block: &'a Yaml, field: &str) -> Option<&'a Yaml> {
+    block.get(field).or_else(|| block["extra"].get(field))
+}
+
+// Feishu and Lark share one package. Compare source settings in memory so
+// the single review row can name disagreements without exposing their values.
+fn routing_warning(key: &str, blocks: &[&Yaml]) -> String {
+    if key != "feishu" { return String::new(); }
+    let mut differing = vec![];
+    for field in ["account_id", "app_id", "domain", "home_channel"] {
+        let mut values = blocks.iter()
+            .filter_map(|block| setting(block, field))
+            .filter(|value| !value.is_null() && !value.as_str().is_some_and(|s| s.trim().is_empty()));
+        if let Some(first) = values.next() && values.any(|value| value != first) {
+            differing.push(field);
+        }
+    }
+    if differing.is_empty() { return String::new(); }
+    format!(" Resolve conflicting Feishu/Lark settings ({}) in the source profile and preview again.", differing.join(", "))
+}
+
 pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
     let mut items = vec![];
     let mut present = BTreeSet::new();
@@ -124,6 +145,7 @@ pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
         .chain(LABS.iter().map(|&(key, label, _)| (key, label, false)));
     for (key, label, catalog) in platforms {
         let mut sources = vec![];
+        let mut blocks = vec![];
         if present.contains(key) {
             sources.push(".env".to_owned());
         }
@@ -139,6 +161,7 @@ pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
                 if block.is_null() {
                     continue;
                 }
+                blocks.push(block);
                 let mut fields = vec![];
                 if let Some(on) = block["enabled"].as_bool() {
                     fields.push(if on { "enabled" } else { "disabled" }.to_owned());
@@ -153,7 +176,7 @@ pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
                     "app_id",
                     "domain",
                 ] {
-                    let Some(value) = block.get(field).or_else(|| block["extra"].get(field)) else {
+                    let Some(value) = setting(block, field) else {
                         continue;
                     };
                     fields.push(match (field, value) {
@@ -181,6 +204,7 @@ pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
         if sources.is_empty() {
             continue;
         }
+        let routing = routing_warning(key, &blocks);
         let action = if catalog {
             format!(
                 "{label} stays inactive. Review the {key} catalog package and confirm the account and routing before reauthorizing in this profile. Mercury has no live adapter for it."
@@ -196,7 +220,7 @@ pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
             label: format!("platforms.{key}"),
             disposition: Disposition::Skip,
             destination: None,
-            reason: format!("{action} Source settings in {}.", sources.join(", ")),
+            reason: format!("{action}{routing} Source settings in {}.", sources.join(", ")),
         });
     }
     Ok(items)

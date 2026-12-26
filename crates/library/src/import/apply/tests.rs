@@ -167,6 +167,52 @@ fn messaging_review_finds_package_directories_without_config_or_credentials() {
 }
 
 #[test]
+fn feishu_and_lark_share_one_review_without_hiding_conflicting_account_or_chat_settings() {
+    let source = tempfile::tempdir().unwrap();
+    let root = source.path();
+    fs::write(root.join("gateway.json"), r#"{"platforms":{"feishu":{
+        "account_id":"private-a","app_id":"private-app","home_channel":"private-chat"}}}"#).unwrap();
+    let config = root.join("config.yaml");
+    let mut aligned = None;
+    for (account, channel, expected) in [
+        ("private-a", "private-chat", None),
+        ("''", "private-chat", None),
+        ("private-b", "private-chat", Some("(account_id)")),
+        ("private-a", "private-other", Some("(home_channel)")),
+        ("private-b", "private-other", Some("(account_id, home_channel)")),
+    ] {
+        fs::write(&config, format!(
+            "gateway:\n  platforms:\n    lark:\n      account_id: {account}\n      extra: {{account_id: private-shadowed, app_id: private-app, home_channel: {channel}}}\n"
+        )).unwrap();
+        let preview = preview_upstream_profile(root).unwrap();
+        let (_dir, target) = library();
+        if expected.is_some() {
+            assert!(target.import_upstream_profile(root, aligned.as_ref().unwrap()).is_err());
+        } else if aligned.is_none() {
+            aligned = Some(preview.clone());
+        }
+        let report = target.import_upstream_profile(root, &preview).unwrap();
+        for items in [&preview.items, &report.pending] {
+            let bindings = items.iter().filter(|r| r.origin.starts_with("upstream:platform:")).collect::<Vec<_>>();
+            assert_eq!(bindings.len(), 1);
+            let binding = bindings[0];
+            assert_eq!(binding.origin, "upstream:platform:feishu");
+            assert_eq!(binding.disposition, Disposition::Skip);
+            assert!(binding.destination.is_none());
+            assert!(!serde_json::to_string(items).unwrap().contains("private-"));
+            assert!(binding.reason.contains("gateway.json platforms.feishu"));
+            assert!(binding.reason.contains("gateway.platforms.lark"));
+            assert_eq!(binding.reason.contains("conflicting Feishu/Lark settings"), expected.is_some());
+            if let Some(fields) = expected {
+                assert!(binding.reason.contains(&format!("settings {fields}")), "{}", binding.reason);
+            }
+        }
+        assert!(report.pending.iter().any(|row| row.reason.contains("Package not installed")));
+        assert!(!target.root().join("messaging-platforms.json").exists());
+    }
+}
+
+#[test]
 fn messaging_review_reports_invalid_gateway_shapes_and_ignores_unrelated_plugins() {
     let source = tempfile::tempdir().unwrap();
     let root = source.path();

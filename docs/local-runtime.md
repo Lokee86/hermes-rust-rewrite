@@ -104,6 +104,8 @@ the original action.
 
 When using the [whole-profile importer](../crates/library/README.md#review-messaging-connections), check the platform entries in the returned `pending` list. Confirm the source account, channel and allowlist against the original profile. Keep that profile until you have reviewed every destination. A paused routine with an old channel target needs a new destination before you resume it.
 
+Feishu and Lark share one package review. If the preview reports conflicting settings, compare the named fields in `config.yaml` and `gateway.json` against the intended account and conversation. Correct the source and repeat the preview. The report lists the field names and source locations without copying their values.
+
 - **Feishu/Lark, Weixin and QQ Bot** use upstream catalog packages. Check the package in **Capabilities → Plugins** for the destination profile. If the report flags an unavailable, withdrawn or unverified package, leave it inactive. An enabled package alone cannot deliver messages through this gateway. Reauthorize only when a compatible transport is available and you have reviewed the account and routing.
 - **DingTalk, WeCom and Yuanbao** are unsupported upstream Labs integrations. Their settings stay in the source profile. No sign-in is required in Mercury.
 
