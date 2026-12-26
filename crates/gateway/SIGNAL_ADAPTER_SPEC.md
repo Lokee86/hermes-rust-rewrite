@@ -65,6 +65,8 @@ The link checks the account before opening the stream, because a daemon hands ea
 
 `cargo test --locked -p mercury-signal-plugin --lib` runs a disposable daemon through unlinking, a restart and repair. No live device was used.
 
+The [group outbox tests](../plugins/signal/src/tests/outbox.rs) restart the native gateway on the same profile. They replay an incoming message, check that late receipts settle only the intended member and verify the delay before a whole-group retry. These tests use a loopback model and scripted daemon replies. Live devices still need separate verification.
+
 ## Implementation and acceptance
 
 | Work | Depends on | Ready when |
