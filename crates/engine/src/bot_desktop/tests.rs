@@ -249,20 +249,21 @@ fn retire_observed_runs_only_while_the_epoch_holds() {
     assert_eq!(after.epoch, current + 1, "the claim raises the epoch");
 }
 
-/// A home whose launcher pid and socket look like a running screen, so `connect` and the
-/// retirement locks run their real paths; the test owns the socket the screen answers on.
-#[cfg(unix)]
-fn running_home(home: &std::path::Path) {
+/// The launcher check reads /proc and requires the PID to lead its own process group.
+#[cfg(target_os = "linux")]
+fn running_home(home: &std::path::Path) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
     let dir = home.join("bot-desktop");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("env"), "DISPLAY=:41\n").unwrap();
-    let pid = std::process::id();
+    let child = std::process::Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
+    let pid = child.id();
     std::fs::write(dir.join("launcher.pid"), format!("{pid} {}\n", started(pid).unwrap())).unwrap();
+    child
 }
 
-/// A fake screen that pauses after the handshake until `resume` fires, then reads whatever the
-/// client wrote before a read timeout; `paused` fires once the client's handshake finished.
-#[cfg(unix)]
+/// Pause before ServerInit so the client must finish the handshake after the handoff.
+#[cfg(target_os = "linux")]
 fn paused_screen(path: &std::path::Path) -> (
     std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>, std::thread::JoinHandle<Vec<u8>>,
 ) {
@@ -281,6 +282,8 @@ fn paused_screen(path: &std::path::Path) -> (
         stream.write_all(&0u32.to_be_bytes()).unwrap();
         let mut shared = [0u8; 1];
         stream.read_exact(&mut shared).unwrap();
+        paused_tx.send(()).unwrap();
+        resume_rx.recv().unwrap();
         let mut init = Vec::new();
         init.extend(1440u16.to_be_bytes());
         init.extend(900u16.to_be_bytes());
@@ -293,8 +296,6 @@ fn paused_screen(path: &std::path::Path) -> (
         stream.read_exact(&mut head).unwrap();
         let mut encodings = vec![0u8; u16::from_be_bytes([head[2], head[3]]) as usize * 4];
         stream.read_exact(&mut encodings).unwrap();
-        paused_tx.send(()).unwrap();
-        resume_rx.recv().unwrap();
         stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
         let mut input = Vec::new();
         loop {
@@ -311,25 +312,26 @@ fn paused_screen(path: &std::path::Path) -> (
     (resume_tx, paused_rx, reader)
 }
 
-#[cfg(unix)]
-fn with_paused_input<T>(takeover: impl FnOnce(&std::path::Path) + Send + 'static, outcome: impl FnOnce(bool, Vec<u8>) + Send + 'static) {
+#[cfg(target_os = "linux")]
+fn with_paused_input(takeover: impl FnOnce(&std::path::Path) + Send + 'static, outcome: impl FnOnce(bool, Vec<u8>) + Send + 'static) {
     let home = tempfile::tempdir().unwrap();
-    running_home(home.path());
+    let mut child = running_home(home.path());
     let (resume, paused, reader) = paused_screen(&home.path().join("bot-desktop/rfb.sock"));
     let epoch = lease::agent_epoch(home.path()).unwrap();
     let sent = rfb::key(true, 0x61);
     let path = home.path().to_owned();
     let input = std::thread::spawn(move || Desktop::new(&path, "bot").send_input_observed(epoch, &sent).unwrap());
-    paused.recv().unwrap();
+    paused.recv_timeout(Duration::from_secs(5)).unwrap();
     takeover(home.path());
     resume.send(()).unwrap();
     let written = input.join().unwrap();
     let received = reader.join().unwrap();
+    terminate_child(&mut child);
     outcome(written, received);
     assert_eq!(sent.len(), 8);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn an_input_exchange_is_written_after_the_handshake_when_the_lease_epoch_holds() {
     with_paused_input(|_| {}, |written, received| {
@@ -338,7 +340,7 @@ fn an_input_exchange_is_written_after_the_handshake_when_the_lease_epoch_holds()
     });
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_takeover_claimed_during_the_handshake_refuses_the_stale_input() {
     with_paused_input(
@@ -350,7 +352,7 @@ fn a_takeover_claimed_during_the_handshake_refuses_the_stale_input() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_takeover_and_hand_back_during_the_handshake_still_refuses_the_stale_input() {
     with_paused_input(
@@ -366,17 +368,12 @@ fn a_takeover_and_hand_back_during_the_handshake_still_refuses_the_stale_input()
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_stale_retirement_does_not_stop_a_screen_taken_over_meanwhile() {
-    use std::os::unix::process::CommandExt;
     let home = tempfile::tempdir().unwrap();
+    let mut child = running_home(home.path());
     let dir = home.path().join("bot-desktop");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("env"), "DISPLAY=:41\n").unwrap();
-    let mut child = std::process::Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
-    let pid = child.id();
-    std::fs::write(dir.join("launcher.pid"), format!("{pid} {}\n", started(pid).unwrap())).unwrap();
     let admitted = lease::agent_epoch(home.path()).unwrap();
     let held = lease::acquire(home.path(), "viewer-a", "takeover").unwrap();
     lease::release(home.path(), "viewer-a", false).unwrap();
