@@ -178,51 +178,60 @@ pub(crate) fn legacy_parts(result: &str, session: &Path) -> Option<Value> {
     )
 }
 
-pub(crate) fn provider_parts(content: &Value, protocol: crate::provider::Protocol) -> Vec<Value> {
+fn text_part(value: &str, protocol: crate::provider::Protocol) -> Value {
+    match protocol {
+        crate::provider::Protocol::Responses => json!({"type":"input_text","text":value}),
+        _ => json!({"type":"text","text":value}),
+    }
+}
+
+fn convert_media_part(part: &Value, protocol: crate::provider::Protocol) -> Value {
     use crate::provider::Protocol;
+    let mime = part["mime"].as_str().unwrap_or_default();
+    let data = &part["data"];
+    let url = || format!("data:{mime};base64,{}", data.as_str().unwrap_or_default());
+    match (protocol, mime) {
+        (Protocol::OpenAi, mime) if mime.starts_with("image/") => {
+            json!({"type":"image_url","image_url":{"url":url()}})
+        }
+        (Protocol::OpenAi, "audio/wav" | "audio/mpeg") => {
+            json!({"type":"input_audio","input_audio":{
+        "format":if mime=="audio/wav" {"wav"} else {"mp3"},"data":data}})
+        }
+        (Protocol::OpenAi, "application/pdf") => {
+            json!({"type":"file","file":{"filename":part["name"],"file_data":url()}})
+        }
+        (Protocol::Responses, mime) if mime.starts_with("image/") => {
+            json!({"type":"input_image","image_url":url()})
+        }
+        (Protocol::Responses, "application/pdf") => {
+            json!({"type":"input_file","filename":part["name"],"file_data":url()})
+        }
+        (Protocol::Anthropic, mime)
+            if mime.starts_with("image/") || mime == "application/pdf" =>
+        {
+            json!({
+                "type":if mime=="application/pdf" {"document"} else {"image"},
+                "source":{"type":"base64","media_type":mime,"data":data}
+            })
+        }
+        _ => text_part(
+            &format!("The tool returned a {mime} attachment that this protocol cannot receive."),
+            protocol,
+        ),
+    }
+}
+
+pub(crate) fn provider_parts(content: &Value, protocol: crate::provider::Protocol) -> Vec<Value> {
     content["parts"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|part| {
-            let text = |value: &str| match protocol {
-                Protocol::Responses => json!({"type":"input_text","text":value}),
-                _ => json!({"type":"text","text":value}),
-            };
             if part["type"] == "text" {
-                return text(part["text"].as_str().unwrap_or_default());
-            }
-            let mime = part["mime"].as_str().unwrap_or_default();
-            let data = &part["data"];
-            let url = || format!("data:{mime};base64,{}", data.as_str().unwrap_or_default());
-            match (protocol, mime) {
-                (Protocol::OpenAi, mime) if mime.starts_with("image/") => {
-                    json!({"type":"image_url","image_url":{"url":url()}})
-                }
-                (Protocol::OpenAi, "audio/wav" | "audio/mpeg") => {
-                    json!({"type":"input_audio","input_audio":{
-                "format":if mime=="audio/wav" {"wav"} else {"mp3"},"data":data}})
-                }
-                (Protocol::OpenAi, "application/pdf") => {
-                    json!({"type":"file","file":{"filename":part["name"],"file_data":url()}})
-                }
-                (Protocol::Responses, mime) if mime.starts_with("image/") => {
-                    json!({"type":"input_image","image_url":url()})
-                }
-                (Protocol::Responses, "application/pdf") => {
-                    json!({"type":"input_file","filename":part["name"],"file_data":url()})
-                }
-                (Protocol::Anthropic, mime)
-                    if mime.starts_with("image/") || mime == "application/pdf" =>
-                {
-                    json!({
-                        "type":if mime=="application/pdf" {"document"} else {"image"},
-                        "source":{"type":"base64","media_type":mime,"data":data}
-                    })
-                }
-                _ => text(&format!(
-                    "The tool returned a {mime} attachment that this protocol cannot receive."
-                )),
+                text_part(part["text"].as_str().unwrap_or_default(), protocol)
+            } else {
+                convert_media_part(part, protocol)
             }
         })
         .collect()
@@ -239,15 +248,20 @@ pub(crate) fn chat_messages(messages: Vec<Value>) -> Vec<Value> {
             .as_object_mut()
             .and_then(|object| object.remove("tool_media"))
         {
-            let id = message["tool_call_id"].as_str().unwrap_or_default();
-            let mut parts =
-                vec![json!({"type":"text","text":format!("Media returned by tool call {id}.")})];
-            parts.extend(
-                provider_parts(&content, crate::provider::Protocol::OpenAi)
-                    .into_iter()
-                    .filter(|part| part["type"] != "text"),
-            );
-            attachments.push(json!({"role":"user","content":parts}));
+            let media: Vec<Value> = content["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|part| part["type"] != "text")
+                .map(|part| convert_media_part(part, crate::provider::Protocol::OpenAi))
+                .collect();
+            if !media.is_empty() {
+                let id = message["tool_call_id"].as_str().unwrap_or_default();
+                let mut parts =
+                    vec![json!({"type":"text","text":format!("Media returned by tool call {id}.")})];
+                parts.extend(media);
+                attachments.push(json!({"role":"user","content":parts}));
+            }
         }
         result.push(message);
     }
@@ -292,9 +306,41 @@ mod tests {
         assert_eq!(messages[0]["type"], "text");
         assert_eq!(messages[1]["source"]["data"], STANDARD.encode(pdf));
         let responses = provider_parts(&data, Protocol::Responses);
+        assert_eq!(responses[0]["type"], "input_text");
+        assert!(responses[0]["text"].as_str().unwrap().contains("audio/wav"));
         assert_eq!(responses[1]["type"], "input_file");
         assert_eq!(responses[1]["file_data"], format!("data:application/pdf;base64,{}", STANDARD.encode(pdf)));
         assert_eq!(legacy_parts(&raw.to_string(), home.path()).unwrap(), data);
+    }
+
+    #[test]
+    fn chat_messages_preserve_omission_notices_and_skip_text_only_tool_media() {
+        let unsupported = json!({
+            "parts": [
+                {"type": "text", "text": "summary already in tool content"},
+                {"type": "media", "mime": "video/mp4", "name": "clip.mp4", "data": "AAAA"}
+            ]
+        });
+        let chat = chat_messages(vec![
+            json!({"role": "tool", "tool_call_id": "call-1", "content": "summary", "tool_media": unsupported}),
+        ]);
+        assert_eq!(chat.len(), 2);
+        assert_eq!(chat[1]["role"], "user");
+        assert_eq!(chat[1]["content"].as_array().unwrap().len(), 2);
+        assert!(
+            chat[1]["content"][1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("video/mp4"),
+            "unsupported media omission notice is preserved: {}",
+            chat[1]["content"]
+        );
+
+        let text_only = json!({"parts": [{"type": "text", "text": "only text"}]});
+        let without_media = chat_messages(vec![
+            json!({"role": "tool", "tool_call_id": "call-2", "content": "only text", "tool_media": text_only}),
+        ]);
+        assert_eq!(without_media.len(), 1, "text-only tool_media adds no empty user media message");
     }
 
     #[test]
