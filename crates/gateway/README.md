@@ -979,7 +979,7 @@ Choose a provider in Desktop under **Settings → Memory & Context**, or set `me
 
 | Setting | Behavior |
 | --- | --- |
-| `auto` (default) | Use the Reliquary stock plugin when the profile is already enrolled. Otherwise, use the profile's existing Markdown notes. Automatic never enrolls a profile. |
+| `auto` (default) | Use the Reliquary stock plugin when the profile is already enrolled. Otherwise, use the profile's existing Markdown notes. Automatic never enrolls a profile. Desktop shows which provider the gateway last reported and keeps the selection on Automatic. |
 | `reliquary` | Enroll the profile and use its Reliquary owners for capture and agent-requested queries. Requires a build with the `reliquary` feature. |
 | `notes` | Use Mercury's existing `MEMORY.md`, `USER.md`, and `memory` tool. The agent and user note controls apply independently. |
 | `external` | Expose the designated external provider's MCP tools to the agent. Configure the HTTP MCP endpoint under **Capabilities → Connectors**, select **Use as external memory provider**, and enable memory and MCP tools. The provider defines its tools and storage behavior. |
