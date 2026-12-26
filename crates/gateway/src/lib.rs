@@ -4155,6 +4155,7 @@ impl Shared {
             }) || admission.channel.as_ref().is_some_and(|channel| channel.model_route_pinned),
             delegate_wire: None,
             channel_policy: admission.channel.as_ref().map(|channel| channel.policy.clone()).unwrap_or_default(),
+            on_background_plan_limit: self.background_plan_limit(&session, hosted, restricted),
             on_approval_mode: Some(Box::new({
                 let shared = self.clone();
                 let session = session.clone();

@@ -77,7 +77,7 @@ fn a_turn_limit_supersedes_an_older_check_until_the_same_sign_in_recovers() {
         let failed = begin(&mut app);
         let _ = app.update(checked(failed, Err("offline".into())));
         let shown = popup(&app);
-        assert!(shown.iter().any(|s| s.starts_with("ChatGPT limited this turn")), "{shown:?}");
+        assert!(shown.iter().any(|s| s.starts_with("ChatGPT limited a request")), "{shown:?}");
         assert!(shown.contains(&"Review fallback models".into()) && shown.contains(&"offline".into()));
         assert!(!shown.iter().any(|s| s.contains("% used")));
 

@@ -92,7 +92,7 @@ pub(crate) fn lines(state: &State, local: bool, now: DateTime<Utc>) -> Vec<Strin
             lines.extend(allowance.windows.iter().map(window_line));
             if allowance.limited { lines.push(limit_line(allowance.resets_at(), now)); }
         }
-        None if state.turn_limited => lines.push(tr("ChatGPT limited this turn. Refresh to check the plan allowance.").into()),
+        None if state.turn_limited => lines.push(tr("ChatGPT limited a request. Refresh to check the plan allowance.").into()),
         None if state.loading => {}
         None => lines.push(tr("Unavailable. The remaining allowance is unknown.").into()),
     }

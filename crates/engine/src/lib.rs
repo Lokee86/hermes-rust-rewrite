@@ -131,6 +131,9 @@ pub enum TurnCorrection {
     Redirect(String),
 }
 
+/// Reports an account refusal from a background task after its turn channel closes.
+pub type PlanLimitHandler = Arc<dyn Fn(accounts::plan_allowance::TurnLimit) + Send + Sync>;
+
 #[derive(Default)]
 pub struct TurnControls {
     /// Connections offered by the submitting local client for this turn only.
@@ -147,6 +150,7 @@ pub struct TurnControls {
     pub hosted_lease_expires_at_ms: Option<i64>,
     /// Receives the mode selected for the turn before the first tool can run.
     pub on_approval_mode: Option<Box<dyn FnOnce(&str) + Send + Sync>>,
+    pub on_background_plan_limit: Option<PlanLimitHandler>,
     pub channel_policy: ChannelTurnPolicy,
     /// Text-only execution whose durable publication belongs to a host authorization fence.
     pub restricted: bool,

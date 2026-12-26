@@ -32,6 +32,31 @@ pub(super) fn can_clarify(receipt: &Receipt, session: &LiveSession) -> bool {
 }
 
 impl Shared {
+    /// A background task can finish after the originating turn. Scope its
+    /// notice to that session and never hold the session open on its behalf.
+    pub(super) fn background_plan_limit(
+        self: &Arc<Self>,
+        session: &Arc<LiveSession>,
+        hosted: bool,
+        restricted: bool,
+    ) -> Option<mercury_engine::PlanLimitHandler> {
+        if hosted || restricted {
+            return None;
+        }
+        let shared = Arc::downgrade(self);
+        let session = Arc::downgrade(session);
+        Some(Arc::new(move |limit| {
+            let (Some(shared), Some(session)) = (shared.upgrade(), session.upgrade()) else {
+                return;
+            };
+            let id = lock(&session.summary).id.clone();
+            let mut view = lock(&session.view);
+            shared.emit_scoped_locked(
+                &session, &id, &mut view, "session.plan_limit", json!(limit), super::EventScope::Session,
+            );
+        }))
+    }
+
     pub(super) async fn http_run_snapshot(
         &self,
         session_id: &str,
