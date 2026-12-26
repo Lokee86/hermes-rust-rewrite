@@ -5099,10 +5099,13 @@ async fn session_transcript_and_stats_match_history_and_refuse_unknown_sessions(
         assert_eq!(row["text"], message["text"], "{transcript} vs {history}");
         assert_eq!(row["row_id"], message["row_id"], "{transcript} vs {history}");
     }
+    let latest = client.ok("session.transcript", json!({"session_id":chat.id,"order":"latest","limit":1})).await;
+    assert_eq!(latest["rows"], json!([rows[2]]));
+    let cursor = latest["next_cursor"].as_str().unwrap();
     for (mut params, expected, next) in [
+        (json!({"limit":2,"order":"latest","cursor":cursor}), json!([rows[1], rows[0]]), None),
         (json!({"limit":2}), json!([rows[0], rows[1]]), Some("2")),
         (json!({"limit":2,"cursor":"2"}), json!([rows[2]]), None),
-        (json!({"limit":1,"order":"latest"}), json!([rows[2]]), Some("1")),
         (json!({"limit":2,"order":"latest","cursor":"1"}), json!([rows[1], rows[0]]), None),
         (json!({"cursor":"3"}), json!([]), None),
     ] {

@@ -1832,7 +1832,7 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
                 ] {
                     let Some(window) = window else { continue };
                     let percent = window.percent.map_or_else(|| "—".to_owned(), |percent| format!("{percent:.0}%"));
-                    let status = if window.limited() { tr("limit reached").to_owned() } else { window.status.clone().unwrap_or_else(|| "ok".into()) };
+                    let status = if window.limited() { tr("limit reached").to_owned() } else { window.status.clone().unwrap_or_else(|| "—".into()) };
                     let reset = window.resets_at.as_deref().map(|reset| crate::tr_format!(" · resets {reset}", " · 重置时间 {reset}", " · 重設時間 {reset}")).unwrap_or_default();
                     content = content.push(text(format!("{label}: {percent} · {status}{reset}")).size(11).color(p.muted));
                 }

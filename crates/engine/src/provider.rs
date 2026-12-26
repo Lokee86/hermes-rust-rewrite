@@ -2496,9 +2496,7 @@ impl Provider {
         ensure!(bytes.len() <= 65_536, "OpenCode Go usage response exceeded the maximum size");
         let value: Value = serde_json::from_slice(&bytes)
             .context("OpenCode Go returned an invalid usage response")?;
-        let usage = value.get("usage").unwrap_or(&value);
-        serde_json::from_value(usage.clone())
-            .context("OpenCode Go returned an invalid usage response")
+        crate::models::GoUsage::from_response(&value)
     }
 
     /// Send one authenticated read. A managed sign-in is renewed once if its token is rejected.

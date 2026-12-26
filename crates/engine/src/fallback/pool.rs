@@ -97,7 +97,7 @@ impl Member {
         );
         let store = EndpointStore::open(&self.profile.join("providers"))?;
         ensure!(
-            store.pool_config(&self.id)? == *config,
+            store.pool_config(&self.id).map_err(anyhow::Error::msg)? == *config,
             "Pooled credential changed"
         );
         Ok(())
@@ -113,81 +113,93 @@ impl Chain {
         // A pool is credential-only. An empty pool must never fall through
         // to the raw key passed at session creation or a different model.
         self.remaining = pool.routes().into_iter();
-        self.pooled = true;
+        self.pool_size = Some(self.remaining.len());
     }
 
     pub(super) async fn next_member(
         &mut self,
         profile: &Path,
         seen: &mut HashSet<[u8; 32]>,
+        size: usize,
     ) -> Option<Provider> {
         let store = EndpointStore::open(&profile.join("providers")).ok()?;
         let scope = scope_for(&self.primary.base_url, self.primary.kind).ok()?;
-        for route in self.remaining.by_ref() {
-            let id = route.provider.strip_prefix("endpoint:")?;
-            let Ok(config) = store.pool_config(id) else {
-                continue;
-            };
-            if config.kind != self.primary.kind
-                || config.base_url != scope
-                || config.model != self.primary.model.trim()
-                || config.api_key.is_empty()
+        while let Some(route) = self.remaining.next() {
+            let position = size - self.remaining.len();
+            match self
+                .pool_candidate(profile, seen, &store, &scope, &route)
+                .await
             {
-                continue;
+                Ok(provider) => {
+                    seen.insert(provider.route_identity());
+                    return Some(provider);
+                }
+                Err(reason) => self.skipped.push(format!("entry {position}: {reason}")),
             }
-            let Ok(provider) = Provider::new_with_options(config.clone(), self.options.clone())
-            else {
-                continue;
-            };
-            let identity = provider.route_identity();
-            if seen.contains(&identity) || cooling(&provider.cooldown_identity()) {
-                continue;
-            }
-            let Ok(rule) = self
-                .routing
-                .check_candidate_access(&route, &config, self.options.zdr)
-            else {
-                continue;
-            };
-            let catalog = tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                crate::models::discover(config.clone()),
-            )
-            .await;
-            // A provider that returns a catalog must include this model.
-            // Without the catalog we cannot establish eligibility for a new key.
-            let Some(model) = catalog
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|models| models.into_iter().find(|model| model.id == config.model))
-            else {
-                continue;
-            };
-            if self.required.check_model(&model).is_err()
-                || check_candidate_cost(&rule, &config, Some(&model)).is_err()
-            {
-                continue;
-            }
-            let member = Member::new(profile, id.to_owned());
-            if member.check(&config).is_err() {
-                continue;
-            }
-            seen.insert(identity);
-            let protected = self
-                .primary
-                .credential_values()
-                .map(str::to_owned)
-                .collect();
-            return Some(
-                provider
-                    .with_fallback_pdf(model.supports_pdf)
-                    .with_pool_member(member)
-                    .protect_fallback(protected),
-            );
         }
-        self.skipped
-            .push("no eligible saved credential for this model and profile".into());
         None
+    }
+
+    // Keep the failure vocabulary bounded. Discovery and policy errors can
+    // contain a URL, a local path or a provider's response body.
+    async fn pool_candidate(
+        &self,
+        profile: &Path,
+        seen: &HashSet<[u8; 32]>,
+        store: &EndpointStore,
+        scope: &str,
+        route: &FallbackProvider,
+    ) -> Result<Provider, &'static str> {
+        let id = route
+            .provider
+            .strip_prefix("endpoint:")
+            .ok_or("invalid pool entry")?;
+        let config = store.pool_config(id)?;
+        if config.kind != self.primary.kind
+            || config.base_url != scope
+            || config.model != self.primary.model.trim()
+        {
+            return Err("saved endpoint or model does not match");
+        }
+        let provider = Provider::new_with_options(config.clone(), self.options.clone())
+            .map_err(|_| "provider unavailable")?;
+        if seen.contains(&provider.route_identity()) {
+            return Err("key already tried");
+        }
+        if cooling(&provider.cooldown_identity()) {
+            return Err("rate limited, retry after cooldown");
+        }
+        let rule = self
+            .routing
+            .check_candidate_access(route, &config, self.options.zdr)
+            .map_err(|_| "blocked by profile routing policy")?;
+        let catalog = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            crate::models::discover(config.clone()),
+        )
+        .await
+        .map_err(|_| "model catalog timed out")?
+        .map_err(|_| "model catalog unavailable")?;
+        let model = catalog
+            .into_iter()
+            .find(|model| model.id == config.model)
+            .ok_or("model missing from catalog")?;
+        self.required.check_model(&model)?;
+        check_candidate_cost(&rule, &config, Some(&model))
+            .map_err(|_| "blocked by profile cost policy")?;
+        let member = Member::new(profile, id.to_owned());
+        member
+            .check(&config)
+            .map_err(|_| "saved key or membership changed")?;
+        let protected = self
+            .primary
+            .credential_values()
+            .map(str::to_owned)
+            .collect();
+        Ok(provider
+            .with_fallback_pdf(model.supports_pdf)
+            .with_pool_member(member)
+            .protect_fallback(protected))
     }
 }
 

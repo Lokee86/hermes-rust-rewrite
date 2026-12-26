@@ -5898,6 +5898,7 @@ dependencies = [
  "serde_yaml",
  "tar",
  "tempfile",
+ "url",
  "windows-sys 0.61.2",
 ]
 

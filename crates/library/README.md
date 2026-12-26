@@ -411,6 +411,8 @@ and [transport qualification requirements](../gateway/ADAPTER_CONTRACT.md#packag
 
 A distribution is a directory or repository whose root holds `distribution.yaml`. `Library::install_distribution` publishes a new profile from it, and `Library::update_distribution` refreshes that profile from the source the manifest records.
 
+The recorded source is visible in the install report, profile listing and export. Authenticate through a Git credential helper or SSH agent. Use `git@host:path` for shorthand remotes or `ssh://user@host/path` for other SSH usernames. Mercury refuses repository URLs containing passwords, HTTP usernames, queries or fragments. Failed clones report the process status and omit Git diagnostics, which can contain private data.
+
 ```rust
 # use mercury_library::Library;
 let library = Library::open("/srv/profiles")?;

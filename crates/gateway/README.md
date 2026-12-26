@@ -170,6 +170,8 @@ With `--json` a completed batch prints `imported`, `already_imported`, `failed`,
 
 `profile install` and `profile update` work on the profile store before any gateway starts, so they need no running owner. `profile show` prints the distribution a profile came from.
 
+Use a repository address without embedded credentials, a query or a fragment. Use a Git credential helper or SSH agent for private repositories. If an older profile records credentials in `source`, remove them from its `distribution.yaml` and rotate them before running `profile show` or `profile update`. Mercury leaves the original file untouched when it refuses the address.
+
 ```sh
 mercury-gateway profile install github.com/acme/research-bot --name research
 mercury-gateway profile update research --json
@@ -697,6 +699,8 @@ To pool API keys, save each account as a separate endpoint in this profile. Set 
 
 The pool applies only to unpinned primary turns on the selected direct API-key route. Each turn starts at the front of the list, skips cooling accounts before catalog discovery, and checks the saved scope, model, capabilities and profile routing policy. The provider must list that model. When no member qualifies the turn fails. An authentication rejection takes that key out of the pool until replaced. A late rejection cannot disable a new key. Removing an endpoint also prevents its reuse on a later model request in the same turn.
 
+If the pool runs out of eligible keys, the error identifies skipped entries by their position in `endpoints`, starting at 1. Check the saved endpoint for a missing key, replace a rejected key, or wait for a rate limit to clear. If a provider refused a request, the review keeps its HTTP status when available. It omits the response body, endpoint names, addresses and key values. If another key qualifies, the turn continues without prompting for sign-in.
+
 A pooled usage row carries an opaque suffix derived from the endpoint ID, so a switch of account stays visible without recording display names or key material. Other routes retain their existing fallback policy. Managed sign-ins keep their grant-based cooldown across token renewal.
 
 ### Model fallbacks
@@ -1171,7 +1175,7 @@ Obsolete generic body-only signatures (`X-Webhook-Signature` or `X-Hermes-Signat
 
 ## Verification
 
-For long chats, `session.transcript` and `GET /api/sessions/{id}/messages` turn only the selected rows into message JSON. A REST request with `before_cursor` also projects the cursor row to verify its content. Hidden turns keep their original row numbers. Reads of a closed chat still load the saved history from disk. Native pages use decimal offsets and reverse the rows for `order=latest`. REST pages keep chronological order within each page.
+For long chats, `session.transcript` and `GET /api/sessions/{id}/messages` turn only the selected rows into message JSON. An anchored read also projects the cursor row to verify its content. Hidden turns keep their original row numbers. Reads of a closed chat still load the saved history from disk. Native oldest-first pages use decimal offsets. For `order=latest`, send `next_cursor` back as `cursor` with the same session and order. Rows arrive newest first and new appends do not shift the next page. Older numeric cursors are still accepted as offsets. REST pages keep chronological order within each page.
 
 `session.stats` counts stored prompts and entries, including compacted turns. It borrows the history without copying message text, attachments or tool results into JSON. Its timestamps follow the same rules as the transcript. Per-session token information remains unavailable.
 
