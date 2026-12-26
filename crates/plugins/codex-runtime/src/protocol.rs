@@ -80,15 +80,11 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: Write> Wire<'_, R, W, O>
     async fn receive(&mut self) -> Result<(Value, usize)> {
         let mut line = Vec::new();
         let len = (&mut self.reader)
-            .take(MAX_FRAME + 1)
+            .take(MAX_FRAME)
             .read_until(b'\n', &mut line)
             .await?;
-        ensure!(
-            len <= MAX_FRAME as usize && line.last() == Some(&b'\n'),
-            "Invalid runtime frame"
-        );
+        ensure!(line.last() == Some(&b'\n'), "Invalid runtime frame");
         let frame: Value = serde_json::from_slice(&line)?;
-        ensure!(frame.is_object(), "Expected an app-server object");
         if let (Some(id), Some(method)) = (frame.get("id"), frame["method"].as_str()) {
             // Respond promptly even when a request races the turn/start acknowledgement.
             let response = match method {
@@ -146,6 +142,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: Write> Wire<'_, R, W, O>
         let mut bytes = 0;
         loop {
             let (mut frame, len) = self.receive().await?;
+            ensure!(frame.is_object(), "Expected an app-server object");
             if frame.get("method").is_none() && frame["id"] == id {
                 ensure!(
                     frame.get("error").is_none() && frame["result"].is_object(),
@@ -218,6 +215,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: Write> Wire<'_, R, W, O>
                 Some(frame) => frame,
                 None => self.receive().await?.0,
             };
+            ensure!(frame.is_object(), "Expected an app-server object");
             let p = &frame["params"];
             if p["threadId"] != thread {
                 continue;

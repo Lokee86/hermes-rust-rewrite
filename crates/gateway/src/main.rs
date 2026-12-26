@@ -4,7 +4,7 @@ fn main() -> anyhow::Result<ExitCode> {
     // SAFETY: this is the binary entry point, before any runtime, plugin or worker starts.
     unsafe { mercury_gateway::capture_report_environment(true) };
     #[cfg(feature = "codex-runtime")]
-    if std::env::args().nth(1).as_deref() == Some("codex-runtime") {
+    if let Some("codex-runtime") = std::env::args_os().nth(1).and_then(|arg| arg.into_string().ok()).as_deref() {
         return tokio::runtime::Runtime::new()?.block_on(mercury_codex_runtime_plugin::serve(
             std::env::args_os().skip(2),
             mercury_gateway_core::owner::uses_local_terminal,

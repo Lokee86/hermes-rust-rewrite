@@ -194,11 +194,15 @@ pub async fn serve(
     )
     .await;
     interrupt.abort();
-    Ok(match result? {
+    Ok(exit_code(result?))
+}
+
+fn exit_code(outcome: Outcome) -> ExitCode {
+    match outcome {
         Outcome::Completed => ExitCode::SUCCESS,
         Outcome::Cancelled => ExitCode::from(130),
-        _ => ExitCode::FAILURE,
-    })
+        Outcome::Failed | Outcome::Unavailable => ExitCode::FAILURE,
+    }
 }
 
 #[cfg(test)]

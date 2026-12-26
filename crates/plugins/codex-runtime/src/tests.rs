@@ -22,6 +22,13 @@ fn fixture() -> (tempfile::TempDir, Selection) {
 #[test]
 fn the_project_and_backend_must_still_be_selected_at_end_of_input() {
     let (root, selection) = fixture();
+    let limit = vec![b'x'; 32_768];
+    assert_eq!(read_prompt(limit.as_slice(), root.path(), &selection, |_| true).unwrap().as_bytes(), limit);
+    let excess = vec![b'x'; 32_770];
+    let mut bytes = excess.as_slice();
+    assert!(read_prompt(&mut bytes, root.path(), &selection, |_| true).is_err());
+    assert_eq!(bytes, b"x", "stop after the first excess byte");
+    assert!(selected(&root.path().join("invalid\0path"), |_| true).is_err());
     let prompt = b"unchanged".as_slice();
     assert!(read_prompt(prompt, root.path(), &selection, |_| true).is_ok());
     assert!(read_prompt(prompt, root.path(), &selection, |_| false).is_err());
@@ -93,6 +100,8 @@ async fn streams_only_the_selected_turn_and_declines_actions_under_the_profile_p
             "params":{"threadId":"thread","turnId":"turn","command":"private-argument"}}),
         );
     }
+    input.push(json!({"method":"turn/completed","params":{"threadId":"thread",
+        "turn":{"id":"old","status":"failed"}}}));
     for (thread, turn, delta) in [
         ("different", "turn", "foreign"),
         ("thread", "stale", "old"),
@@ -149,6 +158,58 @@ async fn early_deltas_and_completion_survive_but_other_turns_cannot_change_the_d
 }
 
 #[tokio::test]
+async fn the_frame_limit_includes_the_newline() {
+    let (_root, selection) = fixture();
+    for (size, expected) in [(1_048_576, Outcome::Completed), (1_048_577, Outcome::Unavailable)] {
+        let mut input = replies(&selection);
+        let mut first = input[0].clone();
+        first["pad"] = json!("");
+        first["pad"] = json!("x".repeat(size - first.to_string().len() - 1));
+        input[0] = first;
+        input.push(json!({"method":"turn/completed","params":{"threadId":"thread",
+            "turn":{"id":"turn","status":"completed"}}}));
+        assert_eq!(exchange(&selection, input).await.0, expected);
+    }
+}
+
+#[tokio::test]
+async fn only_early_events_for_this_thread_consume_the_buffer() {
+    let (_root, selection) = fixture();
+    let payload = "x".repeat(524288);
+    for (thread, expected) in [("foreign", Outcome::Completed), ("thread", Outcome::Unavailable)] {
+        let mut input = replies(&selection);
+        let ack = input.pop().unwrap();
+        let delta = json!({"method":"item/agentMessage/delta",
+            "params":{"threadId":thread,"turnId":"turn","delta":payload}});
+        input.extend([delta.clone(), delta, ack]);
+        input.push(json!({"method":"turn/completed","params":{"threadId":"thread",
+            "turn":{"id":"turn","status":"completed"}}}));
+        assert_eq!(exchange(&selection, input).await.0, expected);
+    }
+}
+
+#[test]
+fn exit_status_preserves_interrupts_and_errors() {
+    assert_eq!(exit_code(Outcome::Completed), ExitCode::SUCCESS);
+    assert_eq!(exit_code(Outcome::Cancelled), ExitCode::from(130));
+    assert_eq!(exit_code(Outcome::Unavailable), ExitCode::FAILURE);
+    assert_eq!(exit_code(Outcome::Failed), ExitCode::FAILURE);
+}
+
+#[tokio::test]
+async fn invalid_server_versions_are_not_copied_to_the_report() {
+    let (_root, selection) = fixture();
+    for version in ["not-a-version".to_owned(), "1".repeat(33)] {
+        let mut input = replies(&selection);
+        input[0]["result"]["userAgent"] = json!(format!("mercury_codex_runtime/{version}"));
+        let (reason, requests, output) = exchange(&selection, input).await;
+        assert_eq!(reason, Outcome::Unavailable);
+        assert_eq!(requests.len(), 1);
+        assert!(output[0]["report"]["runtime_version"].is_null());
+    }
+}
+
+#[tokio::test]
 async fn an_unexpected_server_route_or_project_never_receives_the_prompt() {
     let (root, selection) = fixture();
     for (index, field, value) in [
@@ -161,6 +222,8 @@ async fn an_unexpected_server_route_or_project_never_receives_the_prompt() {
             json!({"type":"readOnly","networkAccess":true}),
         ),
         (1, "approvalPolicy", json!("never")),
+        (1, "thread", json!({"id":""})),
+        (1, "thread", json!({"id":"x".repeat(257)})),
         (1, "cwd", json!(root.path())),
     ] {
         let mut input = replies(&selection);
@@ -223,6 +286,9 @@ async fn cancellation_interrupts_only_the_active_turn() {
 #[tokio::test]
 async fn missing_server_reports_unavailable_and_disabling_removes_the_selection() {
     let (root, selection) = fixture();
+    assert!(serve(std::iter::empty(), |_| true).await.is_err());
+    let args = [OsString::from("list"), root.path().to_owned().into_os_string()];
+    assert_eq!(serve(args.into_iter(), |_| true).await.unwrap(), ExitCode::SUCCESS);
     let mut output = Vec::new();
     let reason = run(
         root.path(),
@@ -253,6 +319,10 @@ async fn missing_server_reports_unavailable_and_disabling_removes_the_selection(
 #[tokio::test]
 async fn interruption_failure_and_disconnect_are_distinct_from_success() {
     let (_root, selection) = fixture();
+    let mut input = replies(&selection);
+    input.push(json!({"method":"turn/completed","params":{"threadId":"thread",
+        "turn":{"id":"turn","status":"completed","error":{"message":"failed"}}}}));
+    assert_eq!(exchange(&selection, input).await.0, Outcome::Failed);
     for (status, reason) in [
         ("interrupted", Outcome::Cancelled),
         ("failed", Outcome::Failed),
