@@ -1737,7 +1737,15 @@ impl Provider {
         crate::accounts::resolve(config).await
     }
 
-    pub fn new_with_options(config: Config, options: crate::models::GenerationOptions) -> Result<Self> {
+    pub fn new_with_options(config: Config, mut options: crate::models::GenerationOptions) -> Result<Self> {
+        // A saved opt-in can predate a catalog change. Use the provider default when
+        // the selected route explicitly excludes Persistent.
+        if config.kind == ProviderKind::Auto
+            && options.reasoning_effort.as_deref() == Some(responses_reasoning::PERSISTENT_EFFORT)
+            && !crate::models::offers_persistent(&options.reasoning_efforts)
+        {
+            options.reasoning_effort = None;
+        }
         Self::build(config, options, true)
     }
 
@@ -2037,6 +2045,7 @@ impl Provider {
             && self.config.kind == ProviderKind::Auto
             && !tools.is_empty()
             && self.options.reasoning_effort.as_deref() == Some(responses_reasoning::PERSISTENT_EFFORT)
+            && self.unresolved.as_ref().is_some_and(crate::models::direct_codex)
             && responses_reasoning::persistent_model(&self.config.model)
     }
 

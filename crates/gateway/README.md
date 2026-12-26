@@ -390,7 +390,7 @@ At the published `/login`, choose **Open Mercury Desktop** and compare the code 
 
 The status bar, Portal composer and `/approvals` show the selected session's effective `approval_mode`. A running turn keeps its own policy. If the connection drops or the gateway cannot report a mode, the desktop displays **Unknown** and disables changes.
 
-The native `session.info` and resume snapshot include `direct_codex` for the session route. Desktop uses this flag and the selected model’s catalog entry to offer Persistent reasoning. A missing flag or a channel override leaves it unavailable. Remote `/reasoning` changes apply to that chat, after the current reply if one is running.
+The native `session.info` and resume snapshot set `direct_codex` only for a direct Codex route using the saved sign-in. Entering a key on that same endpoint leaves the flag off. Desktop uses this flag and the selected model’s catalog entry to offer Persistent reasoning. When the active local catalog withdraws support, Desktop clears Persistent for the next turn. Testing an endpoint draft or passively refreshing a remote catalog leaves that chat’s settings alone. A missing flag or a channel override leaves it unavailable. Remote `/reasoning` changes apply to that chat, after the current reply if one is running.
 
 A messaging-platform chat's `session.info` and resume snapshot carry `channel_model` when its route overrides the profile's model: the operator's pinned room model or the chat's own `/model` pick, with the provider its next turn resolves. A saved pick whose endpoint no longer loads reports `available: false` and a reason instead of naming the profile's provider. This is a read: it starts no turn, resolves no credentials and leaves the profile's model unchanged.
 
