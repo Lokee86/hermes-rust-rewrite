@@ -74,10 +74,8 @@ fn setting<'a>(block: &'a Yaml, field: &str) -> Option<&'a Yaml> {
     block.get(field).or_else(|| block["extra"].get(field))
 }
 
-// Feishu and Lark share one package. Compare source settings in memory so
-// the single review row can name disagreements without exposing their values.
-fn routing_warning(key: &str, blocks: &[&Yaml]) -> String {
-    if key != "feishu" { return String::new(); }
+// Compare only settings for this package. Name disagreements without copying their values.
+fn routing_warning(label: &str, blocks: &[&Yaml]) -> String {
     let mut differing = vec![];
     for field in ["account_id", "app_id", "domain", "home_channel"] {
         let mut values = blocks.iter()
@@ -88,7 +86,7 @@ fn routing_warning(key: &str, blocks: &[&Yaml]) -> String {
         }
     }
     if differing.is_empty() { return String::new(); }
-    format!(" Resolve conflicting Feishu/Lark settings ({}) in the source profile and preview again.", differing.join(", "))
+    format!(" Resolve conflicting {label} settings ({}) in the source profile and preview again.", differing.join(", "))
 }
 
 pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
@@ -213,10 +211,10 @@ pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
         if sources.is_empty() {
             continue;
         }
-        let routing = routing_warning(key, &blocks);
         let action = if catalog {
+            let routing = routing_warning(label, &blocks);
             format!(
-                "{label} stays inactive. Review the {key} catalog package and confirm the account and routing before reauthorizing in this profile. Mercury has no live adapter for it."
+                "{label} stays inactive. Review the {key} catalog package and confirm the account and routing before reauthorizing in this profile. Mercury has no live adapter for it.{routing}"
             )
         } else {
             labs_reason(label)
@@ -229,7 +227,7 @@ pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
             label: format!("platforms.{key}"),
             disposition: Disposition::Skip,
             destination: None,
-            reason: format!("{action}{routing} Source settings in {}.", sources.join(", ")),
+            reason: format!("{action} Source settings in {}.", sources.join(", ")),
         });
     }
     Ok(items)

@@ -239,6 +239,52 @@ fn feishu_and_lark_share_one_review_without_hiding_conflicting_account_or_chat_s
 }
 
 #[test]
+fn messaging_review_separates_weixin_and_qq_bot_routing_conflicts() {
+    let source = tempfile::tempdir().unwrap();
+    let root = source.path();
+    fs::write(root.join("gateway.json"), r#"{"platforms":{
+        "weixin":{"account_id":"private-wx","home_channel":"private-group"},
+        "qqbot":{"app_id":"private-app","home_channel":"private-room"},
+        "feishu":{"domain":"private-origin"},
+        "wecom":{"account_id":"private-old"}}}"#).unwrap();
+    for (account, app, chat, wx, qq) in [
+        ("private-wx", "private-app", "private-room", false, false),
+        ("private-other", "private-app", "private-room", true, false),
+        ("private-wx", "private-new", "private-other", false, true),
+        ("private-other", "private-new", "private-other", true, true),
+    ] {
+        fs::write(root.join("config.yaml"), format!(r#"
+platforms:
+  weixin: {{extra: {{account_id: {account}}}, home_channel: private-group}}
+  lark: {{domain: private-moved}}
+  wecom: {{account_id: private-other}}
+gateway:
+  qqbot: {{app_id: {app}, extra: {{home_channel: {chat}}}}}
+"#)).unwrap();
+        let preview = preview_upstream_profile(root).unwrap();
+        let (_dir, target) = library();
+        let report = target.import_upstream_profile(root, &preview).unwrap();
+        for items in [&preview.items, &report.pending] {
+            assert!(!serde_json::to_string(items).unwrap().contains("private-"));
+            for (key, warning, conflict) in [
+                ("weixin", "conflicting Weixin settings (account_id)", wx),
+                ("qqbot", "conflicting QQ Bot settings (app_id, home_channel)", qq),
+                ("feishu", "conflicting Feishu/Lark settings (domain)", true),
+                ("wecom", "conflicting WeCom settings", false),
+            ] {
+                let origin = format!("upstream:platform:{key}");
+                let row = items.iter().find(|row| row.origin == origin).unwrap();
+                assert_eq!(row.reason.contains("conflicting"), conflict, "{}", row.reason);
+                assert_eq!(row.reason.contains(warning), conflict, "{}", row.reason);
+                assert_eq!(row.disposition, Disposition::Skip);
+                assert!(row.destination.is_none());
+            }
+        }
+        assert!(!target.root().join("messaging-platforms.json").exists());
+    }
+}
+
+#[test]
 fn messaging_review_reports_invalid_gateway_shapes_and_ignores_unrelated_plugins() {
     let source = tempfile::tempdir().unwrap();
     let root = source.path();
