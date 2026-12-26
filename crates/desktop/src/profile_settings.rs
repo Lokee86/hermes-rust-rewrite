@@ -1182,6 +1182,18 @@ mod memory_picker_tests {
     }
 
     #[test]
+    fn an_older_automatic_reply_uses_the_build_fallback() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let state = &mut app.profile_settings;
+            state.memory_inventory = Some(json!({"selected":"auto"}));
+            assert_eq!(state.automatic_memory_description(false), "Use this profile’s Markdown notes.");
+            assert_eq!(state.automatic_memory_description(true),
+                "Use Reliquary if this profile is already enrolled. Otherwise use its Markdown notes.");
+        });
+    }
+
+    #[test]
     fn automatic_explains_the_current_build() {
         isolated_ui_test(|| {
             let (mut app, _) = Mercury::new();
