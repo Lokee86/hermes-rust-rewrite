@@ -1737,15 +1737,7 @@ impl Provider {
         crate::accounts::resolve(config).await
     }
 
-    pub fn new_with_options(config: Config, mut options: crate::models::GenerationOptions) -> Result<Self> {
-        // A saved opt-in can predate a catalog change. Use the provider default when
-        // the selected route explicitly excludes Persistent.
-        if config.kind == ProviderKind::Auto
-            && options.reasoning_effort.as_deref() == Some(responses_reasoning::PERSISTENT_EFFORT)
-            && !crate::models::offers_persistent(&options.reasoning_efforts)
-        {
-            options.reasoning_effort = None;
-        }
+    pub fn new_with_options(config: Config, options: crate::models::GenerationOptions) -> Result<Self> {
         Self::build(config, options, true)
     }
 
@@ -1989,7 +1981,18 @@ impl Provider {
         };
         let managed = renew.is_some();
         let mut provider = self.with_renewal(renew);
-        if managed { provider.unresolved = Some(original.clone()); }
+        if managed {
+            // Only a saved Codex sign-in can lose a Persistent opt-in to a catalog update.
+            // Other routes keep their normal fixed-effort fallback.
+            if crate::models::direct_codex(original)
+                && responses_reasoning::persistent_model(&provider.config.model)
+                && provider.options.reasoning_effort.as_deref() == Some(responses_reasoning::PERSISTENT_EFFORT)
+                && !crate::models::offers_persistent(&provider.options.reasoning_efforts)
+            {
+                provider.options.reasoning_effort = None;
+            }
+            provider.unresolved = Some(original.clone());
+        }
         provider.keys.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).grant = grant;
         provider
     }

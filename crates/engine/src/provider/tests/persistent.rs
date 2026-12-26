@@ -620,13 +620,20 @@ fn an_explicit_catalog_can_withdraw_persistent_on_the_same_signed_in_model() {
 #[test]
 fn a_responses_wire_override_does_not_opt_a_custom_endpoint_into_persistent() {
     let config = persistent_config("https://example.test/v1", "fixture-key", "gpt-6.3-astra");
-    let provider = Provider::new_with_options(config, options("persistent")).unwrap()
-        .override_wire(Some(crate::cliproxyapi::Wire::CodexResponses)).unwrap();
-    let mut body = provider.stream_body(&user_messages(), &tools()).unwrap();
-    provider.prepare_generation(&mut body, &tools()).unwrap();
-    assert_eq!(body["reasoning"], json!({"effort":"max"}));
-    assert!(body.get("include").is_none());
-    assert!(body["tools"].as_array().unwrap().iter().all(|tool| tool["type"] != "clock"));
+    let typed = persistent_config("https://chatgpt.com/backend-api/codex", "explicit-key", "gpt-6.3-astra");
+    for route in [config, typed] {
+        for efforts in [vec![], vec!["high".into()]] {
+            let mut requested = options("persistent");
+            requested.reasoning_efforts = efforts;
+            let provider = Provider::new_with_options(route.clone(), requested).unwrap().renewing(&route)
+                .override_wire(Some(crate::cliproxyapi::Wire::CodexResponses)).unwrap();
+            let mut body = provider.stream_body(&user_messages(), &tools()).unwrap();
+            provider.prepare_generation(&mut body, &tools()).unwrap();
+            assert_eq!(body["reasoning"], json!({"effort":"max"}));
+            assert!(body.get("include").is_none());
+            assert!(body["tools"].as_array().unwrap().iter().all(|tool| tool["type"] != "clock"));
+        }
+    }
 }
 
 #[test]

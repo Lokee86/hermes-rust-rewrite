@@ -103,6 +103,38 @@ fn a_loaded_catalog_can_withdraw_persistent_without_another_model_pick() {
 }
 
 #[test]
+fn a_passive_remote_catalog_cannot_revoke_a_persistent_selection() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = crate::Mercury::new();
+        app.config.kind = ProviderKind::Auto;
+        app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+        app.config.model = "gpt-6.3-astra".into();
+        app.config.api_key.clear();
+        app.models.options.reasoning_effort = Some("persistent".into());
+        app.models.show_options();
+        for mode in [crate::connections::Mode::Remote, crate::connections::Mode::Ssh] {
+            app.connections.config.mode = mode;
+            for pending in [false, true] {
+                app.models.catalog.clear();
+                let request = app.catalog_request();
+                let model = Model {
+                    id: app.config.model.clone(),
+                    reasoning_efforts: vec!["high".into()],
+                    ..Default::default()
+                };
+                app.models.catalog_apply_route = None;
+                app.models.catalog_pending = pending;
+                let endpoint = app.config.base_url.clone();
+                let _ = app.update(Message::Models(Action::Loaded(request, Ok((endpoint, vec![model])))));
+                assert_eq!(app.models.catalog[0].reasoning_efforts, ["high"]);
+                assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("persistent"));
+                assert_eq!(app.models.reasoning, "persistent");
+            }
+        }
+    });
+}
+
+#[test]
 fn loading_options_drops_a_saved_persistent_effort_off_the_astra_route() {
     const CODEX: &str = "https://chatgpt.com/backend-api/codex";
     let seeded = |base_url: &str, kind: ProviderKind, model: &str, effort: &str, endpoint: Option<String>| State {
