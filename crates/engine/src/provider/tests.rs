@@ -451,6 +451,11 @@ fn endpoint_detection_preserves_explicit_paths_and_supports_ipv6_loopback() {
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         ),
         (
+            MARTLLM,
+            Protocol::OpenAi,
+            "https://api.martllm.com/v1/chat/completions",
+        ),
+        (
             "https://api.anthropic.com",
             Protocol::Anthropic,
             "https://api.anthropic.com/v1/messages",
@@ -502,6 +507,11 @@ fn credential_fallback_is_limited_to_exact_official_origins_and_paths() {
     assert_eq!(
         official_key_env("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
         Some("GEMINI_API_KEY")
+    );
+    assert_eq!(official_key_env(MARTLLM), Some("MARTLLM_API_KEY"));
+    assert_eq!(
+        official_key_env("https://api.martllm.com/v1/chat/completions"),
+        Some("MARTLLM_API_KEY")
     );
     assert_eq!(official_key_env(OPENCODE_GO), Some("OPENCODE_GO_API_KEY"));
     assert_eq!(official_key_env("https://opencode.ai/zen/go/v1/"), Some("OPENCODE_GO_API_KEY"));

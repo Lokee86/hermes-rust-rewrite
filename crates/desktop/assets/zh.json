@@ -1411,6 +1411,7 @@
   ["On-this-day discovery", "历史上的今天", "歷史上的今天"],
   ["Once a day: a random ID, your OS, the app version and that Mercury was used. Never chats or files.", "每天发送一次随机 ID、操作系统、应用版本及 Mercury 使用记录。不会发送聊天或文件。", "每天傳送一次隨機 ID、操作系統、應用程式版本及 Mercury 使用記錄。不會傳送聊天或檔案。"],
   ["Once saved with a URL and session token, new messages run on this gateway and their replies are kept in your local chat.", "保存 URL 和会话令牌后，新消息由此网关处理，回复保存在本地聊天中。", "儲存 URL 和工作階段權杖後，新訊息由此閘道處理，回覆儲存在本機聊天中。"],
+  ["One API key for chat, image, video and speech models", "一个 API 密钥即可使用对话、图片、视频和语音模型", "一個 API 金鑰即可使用對話、圖片、影片和語音模型"],
   ["One bite-sized lesson a day on a topic you want to learn, building progressively over time.", "围绕想学的主题每天上一节短课，循序渐进。", "圍繞想學的主題每天上一節短課，循序漸進。"],
   ["One key, hundreds of models — a solid default", "一个密钥即可访问数百个模型，适合作为默认选项", "一個金鑰即可存取數百個模型，適合作為預設選項"],
   ["One line shown in the roster.", "显示在列表中的一行简介。", "顯示在清單中的一行簡介。"],
