@@ -1759,7 +1759,7 @@ fn dispatch_plugin_command(connection:Arc<remote::Connection>,session_id:String,
 mod transcript_resend_tests;
 
 #[cfg(test)]
-mod remote_settings_tests;
+pub(super) mod remote_settings_tests;
 
 #[cfg(test)]
 mod interrupt_send_tests;

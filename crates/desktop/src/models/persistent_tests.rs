@@ -106,12 +106,28 @@ fn a_loaded_catalog_can_withdraw_persistent_without_another_model_pick() {
 fn a_passive_remote_catalog_cannot_revoke_a_persistent_selection() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _) = crate::Mercury::new();
+        crate::chat_view::remote_settings_tests::offline_remote_chat(&mut app);
         app.config.kind = ProviderKind::Auto;
         app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
         app.config.model = "gpt-6.3-astra".into();
         app.config.api_key.clear();
         app.models.options.reasoning_effort = Some("persistent".into());
+        app.models.options.fast = false;
         app.models.show_options();
+        let directory = tempfile::tempdir().unwrap();
+        app.models.dir = Some(directory.path().to_owned());
+        app.models.options_readable = true;
+        app.models.save_options(&app.config).unwrap();
+        let path = directory.path().join("model-options.json");
+        let saved = std::fs::read(&path).unwrap();
+
+        let mut options = app.models.options.clone();
+        options.fast = true;
+        let _ = app.gateway_update(crate::remote::Update::snapshot(serde_json::json!({
+            "messages":[], "running":false,
+            "info":{"model":app.config.model,"direct_codex":true,"generation_options":options}
+        })));
+        assert!(app.chat.is_remote() && app.chat.remote_direct_codex);
         for mode in [crate::connections::Mode::Remote, crate::connections::Mode::Ssh] {
             app.connections.config.mode = mode;
             for pending in [false, true] {
@@ -129,6 +145,10 @@ fn a_passive_remote_catalog_cannot_revoke_a_persistent_selection() {
                 assert_eq!(app.models.catalog[0].reasoning_efforts, ["high"]);
                 assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("persistent"));
                 assert_eq!(app.models.reasoning, "persistent");
+                assert!(!app.models.options.fast, "a local refresh must not adopt the remote setting");
+                assert_eq!(std::fs::read(&path).unwrap(), saved);
+                assert_eq!(app.chat.remote_options.reasoning_effort.as_deref(), Some("persistent"));
+                assert!(app.chat.remote_options.fast, "the remote options must not be replaced by local ones");
             }
         }
     });
