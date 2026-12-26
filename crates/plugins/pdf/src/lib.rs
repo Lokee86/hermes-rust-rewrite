@@ -210,13 +210,17 @@ mod tests {
 
     impl TempDir {
         fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            // Parallel tests can observe the same wall-clock tick on macOS.
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
             let base = std::env::temp_dir().join(format!(
-                "mercury-pdf-plugin-{}-{}",
+                "mercury-pdf-plugin-{}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir(&base).unwrap();
             Self(base)
