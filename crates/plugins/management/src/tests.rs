@@ -108,6 +108,8 @@ fn a_feed_url_is_private_after_refresh_and_in_diagnostics() {
     assert!(!saved.contains("private-value"));
     assert!(!text(&summary).contains("private-value"));
     assert_eq!(managed::source_label("https://user:private-value@fleet.example/org/key?q=test#token"), "https://fleet.example");
+    assert_eq!(managed::source_label("ftp://private.example/feed"), "remote source");
+    assert_eq!(managed::source_label("https://[invalid"), "remote source");
     let url = serve("503 Service Unavailable", "{}");
     let error = Https.get(&format!("{url}?key=private-value")).unwrap_err();
     assert!(!format!("{error:#}").contains("private-value"));
@@ -252,12 +254,13 @@ fn the_command_word_reads_feeds_refreshes_disables_and_installs() {
     fs::write(distribution.join("SOUL.md"), "Plain.\n").unwrap();
     let local = feed_file(home.path(), &json!({ "version": 1, "distributions": [{ "name": "plain", "source": junction(&distribution) }] }).to_string());
     let installed = execute(&words(&["install", &local, "plain", "--data-dir", &data]), &Https).unwrap();
-    assert_eq!(installed, "Installed plain 0.1.0 from ".to_owned() + &junction(&distribution) + "\n", "{installed}");
+    let source = installed.strip_prefix("Installed plain 0.1.0 from ").unwrap().strip_suffix('\n').unwrap();
+    assert_eq!(fs::canonicalize(source).unwrap(), distribution.canonicalize().unwrap());
 
     assert_eq!(execute(&words(&[]), &Https).unwrap(), HELP.to_owned());
     assert_eq!(execute(&words(&["--help"]), &Https).unwrap(), HELP.to_owned());
     assert_eq!(execute(&words(&["wibble"]), &Https).unwrap(), HELP.to_owned());
-    let missing = execute(&words(&["refresh"]), &Https).unwrap_err();
+    let missing = run(words(&["refresh"]).into_iter()).unwrap_err();
     assert!(format!("{missing:#}").contains("--help"), "{missing:#}");
     let torn = execute(&words(&["--data-dir"]), &Https).unwrap_err();
     assert!(format!("{torn:#}").contains("--data-dir requires a path"));

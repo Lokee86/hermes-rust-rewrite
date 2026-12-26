@@ -26,6 +26,15 @@ fn entry<'a>(report: &'a Report, key: &str) -> &'a Effective {
 }
 
 #[test]
+fn only_a_missing_settings_file_counts_as_unsaved() {
+    let home = home();
+    assert!(ProfileSettings::saved_document(home.path()).unwrap().is_none());
+    assert!(ProfileSettings::saved_document(&home.path().join("invalid\0path")).is_err());
+    write(home.path(), "agent-settings.json", "{}");
+    assert_eq!(ProfileSettings::saved_document(home.path()).unwrap(), Some(json!({})));
+}
+
+#[test]
 fn a_profile_with_no_layers_reports_defaults_and_names_no_problem() {
     let home = home();
     let managed = Managed::load(home.path());
@@ -152,6 +161,7 @@ fn a_damaged_or_unreadable_layer_is_reported_without_its_values() {
     write(home.path(), MANAGED_DOCUMENT, r#"{"pins":{"approval_mode":"manual"},"api_key":"fixture-secret-value"#);
     let shown = super::report(home.path()).unwrap();
     assert_eq!(shown.problems, vec!["managed/config.json: ignored, it is not a managed settings document".to_owned()]);
+    assert_eq!(Managed::load(home.path()).problems(), shown.problems);
     assert!(!serde_json::to_string(&shown).unwrap().contains("fixture-secret-value"), "a damaged document is never echoed");
 
     managed_pins(home.path(), json!({ "api_key": "fixture-secret-value" }));

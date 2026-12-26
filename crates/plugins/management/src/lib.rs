@@ -300,10 +300,7 @@ pub fn execute(args: &[String], fetch: &dyn Fetch) -> Result<String> {
 /// The `management` command word of the gateway executable.
 pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let args: Vec<String> = args.collect();
-    let text = execute(&args, &Https)?;
-    if !text.is_empty() {
-        println!("{text}");
-    }
+    println!("{}", execute(&args, &Https)?);
     Ok(())
 }
 

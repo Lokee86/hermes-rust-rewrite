@@ -243,7 +243,10 @@ fn pin_is_valid(key: &str, value: &Value) -> bool {
     if internal(key) {
         return false;
     }
-    let mut document = default_document().clone();
+    static DEFAULTS: LazyLock<Value> = LazyLock::new(|| {
+        serde_json::to_value(ProfileSettings::default()).expect("the default settings serialize")
+    });
+    let mut document = DEFAULTS.clone();
     set_path(&mut document, key, value.clone());
     let Ok(settings) = serde_json::from_value::<ProfileSettings>(document) else { return false };
     if settings.validate().is_err() {
@@ -265,13 +268,6 @@ fn covers(pin: &str, key: &str) -> bool {
     pin == key
         || pin.strip_prefix(key).is_some_and(|rest| rest.starts_with('.'))
         || key.strip_prefix(pin).is_some_and(|rest| rest.starts_with('.'))
-}
-
-fn default_document() -> &'static Value {
-    static DEFAULTS: LazyLock<Value> = LazyLock::new(|| {
-        serde_json::to_value(ProfileSettings::default()).expect("the default settings serialize")
-    });
-    &DEFAULTS
 }
 
 /// Every leaf of a settings document under its dotted key; objects recurse and arrays, scalars
