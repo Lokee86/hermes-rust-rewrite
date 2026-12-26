@@ -8,11 +8,11 @@
 //! in the session or task name, so a user-controlled device stays connected.
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
-use mercury_engine::bot_desktop::{self, Desktop, lease};
+use mercury_engine::bot_desktop::{Desktop, lease, retire_screen, rfb};
 use mercury_engine::plugin_tools::Tool;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
@@ -28,6 +28,16 @@ pub struct ComputerUse;
 
 impl Tool for ComputerUse {
     fn name(&self) -> &str { TOOL }
+    fn viewer_opened(&self, profile: &Path, session: &str) {
+        viewer_opened(profile, session);
+    }
+    fn viewer_detached(&self, profile: &Path, session: &str, close: bool) -> Option<Box<dyn FnOnce() + Send>> {
+        if !viewer_detached(profile, session, close) || !close { return None; }
+        let profile = profile.to_owned();
+        let session = session.to_owned();
+        Some(Box::new(move || finish_close(&profile, &session)))
+    }
+    fn shutdown(&self) { stop_all(); }
     fn spec(&self) -> Value { spec() }
     fn mutates(&self, args: &Value) -> bool { mutates(args) }
     fn invoke(&self, args: &Value, profile: &Path, session: Option<&str>) -> Result<Value> {
@@ -115,21 +125,17 @@ struct ScreenDriver;
 
 impl Driver for ScreenDriver {
     fn stop(&self, profile: &Path, epoch: u64) -> bool {
-        matches!(bot_desktop::retire_screen(profile, epoch), Ok(true))
+        matches!(retire_screen(profile, epoch), Ok(true))
     }
 }
 
 struct Entry {
-    session: String,
     route: Route,
     profile: PathBuf,
     driver: Arc<dyn Driver>,
     idle_limit: f64,
     last_used: f64,
     in_flight: usize,
-    /// Whether a viewer currently holds the session open: the gateway reports every open and
-    /// only the final close, so the final close is authoritative and clears this.
-    viewer: bool,
     pending_stop: bool,
     /// The lease epoch the session's latest call was admitted under (and its retirements use).
     epoch: u64,
@@ -141,9 +147,18 @@ impl Entry {
 
 type Clock = dyn Fn() -> f64 + Send + Sync;
 
+type Key = (String, Route, PathBuf);
+
+#[derive(Default)]
+struct Registry {
+    entries: BTreeMap<Key, Entry>,
+    // A chat can already have viewers when it first calls the tool.
+    viewers: BTreeSet<Key>,
+}
+
 /// The cached computer-use drivers, keyed by session, route and profile.
 pub struct Backends {
-    entries: Mutex<BTreeMap<String, Entry>>,
+    registry: Mutex<Registry>,
     clock: Box<Clock>,
     policy: Arc<dyn Policy>,
 }
@@ -152,44 +167,42 @@ fn system_seconds() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-fn scope_key(session: &str, route: &Route, profile: &Path) -> String {
-    format!("{}@{}", route.scoped(session), profile.display())
+fn scope_key(session: &str, route: &Route, profile: &Path) -> Key {
+    (session.to_owned(), route.clone(), profile.to_owned())
 }
 
 impl Backends {
     /// A registry on the system clock, asking `policy` who may act.
     pub fn with_policy(policy: Arc<dyn Policy>) -> Self {
-        Self { entries: Mutex::new(BTreeMap::new()), clock: Box::new(system_seconds), policy }
+        Self { registry: Mutex::default(), clock: Box::new(system_seconds), policy }
     }
 
     /// A registry on a supplied clock, in seconds.
     pub fn at(policy: Arc<dyn Policy>, clock: impl Fn() -> f64 + Send + Sync + 'static) -> Self {
-        Self { entries: Mutex::new(BTreeMap::new()), clock: Box::new(clock), policy }
+        Self { registry: Mutex::default(), clock: Box::new(clock), policy }
     }
 
     fn now(&self) -> f64 { (self.clock)() }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Entry>> { self.entries.lock().unwrap() }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Registry> { self.registry.lock().unwrap() }
 
     /// Record the driver for one session unless it already has one; returns the cached driver. A
     /// bot-screen session's idle window is the profile's (`idle_limit`, seconds; 0 = never); a
     /// user-device session has none.
     pub fn install(&self, session: &str, route: Route, profile: &Path, idle_limit: f64, epoch: u64, driver: Arc<dyn Driver>) -> Arc<dyn Driver> {
-        let mut entries = self.lock();
+        let entries = &mut self.lock().entries;
         let key = scope_key(session, &route, profile);
         if let Some(entry) = entries.get(&key) {
             return entry.driver.clone();
         }
         let idle_limit = if route.device() { 0.0 } else { idle_limit };
         entries.insert(key, Entry {
-            session: session.to_owned(),
             route,
             profile: profile.to_owned(),
             driver: driver.clone(),
             idle_limit,
             last_used: self.now(),
             in_flight: 0,
-            viewer: false,
             pending_stop: false,
             epoch,
         });
@@ -199,7 +212,7 @@ impl Backends {
     /// Admit one call admitted under the core's `epoch`. The guard holds the session until it
     /// drops, so an idle sweep or a viewer close during the call defers retirement to the drop.
     pub fn call(&self, session: &str, route: &Route, profile: &Path, epoch: u64) -> Option<Call<'_>> {
-        let mut entries = self.lock();
+        let entries = &mut self.lock().entries;
         let key = scope_key(session, route, profile);
         let entry = entries.get_mut(&key)?;
         entry.in_flight += 1;
@@ -213,31 +226,40 @@ impl Backends {
     pub fn reopen_viewer(&self, profile: &Path, session: &str) -> usize {
         let key = scope_key(session, &Route::Screen, profile);
         let now = self.now();
-        let mut entries = self.lock();
-        let Some(entry) = entries.get_mut(&key) else { return 0 };
-        entry.viewer = true;
+        let mut registry = self.lock();
+        registry.viewers.insert(key.clone());
+        let Some(entry) = registry.entries.get_mut(&key) else { return 0 };
         entry.last_used = now;
         entry.pending_stop = false;
         1
     }
 
-    /// The final viewer closed `(profile, session)`: the close is authoritative, so a bot-owned
-    /// driver retires now (against the lease the agent holds now), or once its running call
-    /// settles. A user-controlled device stays connected.
-    pub fn close_viewer(&self, profile: &Path, session: &str) -> usize {
+    // Mark the last detach under the gateway's peer lock. A reconnect can then
+    // cancel a queued stop before the blocking part of teardown runs.
+    fn detach(&self, profile: &Path, session: &str, stop: bool) -> bool {
         let key = scope_key(session, &Route::Screen, profile);
-        let now = self.now();
-        let mut entries = self.lock();
-        let Some(entry) = entries.get_mut(&key) else { return 0 };
-        entry.viewer = false;
-        entry.last_used = now;
-        if entry.in_flight > 0 {
-            entry.pending_stop = true;
-            return 1;
-        }
-        let Some(epoch) = self.policy.agent_epoch(profile) else { return 1 };
-        if let Some(entry) = entries.get_mut(&key) { entry.epoch = epoch; }
-        self.retire_locked(&mut entries, &key, epoch);
+        let mut registry = self.lock();
+        registry.viewers.remove(&key);
+        let Some(entry) = registry.entries.get_mut(&key) else { return false };
+        entry.last_used = self.now();
+        entry.pending_stop = stop;
+        true
+    }
+
+    fn finish_close(&self, profile: &Path, session: &str) {
+        let key = scope_key(session, &Route::Screen, profile);
+        let entries = &mut self.lock().entries;
+        let Some(entry) = entries.get_mut(&key) else { return };
+        if !entry.pending_stop || entry.in_flight > 0 { return; }
+        entry.pending_stop = false;
+        let Some(epoch) = self.policy.agent_epoch(profile) else { return };
+        self.retire_locked(entries, &key, epoch);
+    }
+
+    #[cfg(test)]
+    fn close_viewer(&self, profile: &Path, session: &str) -> usize {
+        if !self.detach(profile, session, true) { return 0; }
+        self.finish_close(profile, session);
         1
     }
 
@@ -245,7 +267,7 @@ impl Backends {
     /// called with the registry locked, so a reopen racing a retirement is ordered either
     /// before it (and cancels it) or after it (and starts a new entry). A refused (stale)
     /// retirement keeps the entry live and binds it to the lease the agent holds now.
-    fn retire_locked(&self, entries: &mut BTreeMap<String, Entry>, key: &str, epoch: u64) -> bool {
+    fn retire_locked(&self, entries: &mut BTreeMap<Key, Entry>, key: &Key, epoch: u64) -> bool {
         let Some(entry) = entries.get(key) else { return false };
         let shared = entries.iter().any(|(other_key, other)| other_key != key && Arc::ptr_eq(&other.driver, &entry.driver));
         if shared {
@@ -272,9 +294,9 @@ impl Backends {
     pub fn sweep(&self) -> Vec<String> {
         let now = self.now();
         let mut released = Vec::new();
-        let mut entries = self.lock();
-        let due: Vec<String> = entries.iter()
-            .filter(|(_, entry)| !entry.route.device() && !entry.viewer && entry.idle_due(now))
+        let Registry { entries, viewers } = &mut *self.lock();
+        let due: Vec<Key> = entries.iter()
+            .filter(|(key, entry)| !entry.route.device() && !viewers.contains(*key) && entry.idle_due(now))
             .map(|(key, _)| key.clone())
             .collect();
         for key in due {
@@ -285,8 +307,8 @@ impl Backends {
                 continue;
             }
             if let Some(entry) = entries.get_mut(&key) { entry.epoch = epoch; }
-            if self.retire_locked(&mut entries, &key, epoch) {
-                released.push(key);
+            if self.retire_locked(entries, &key, epoch) {
+                released.push(format!("{}@{}", key.0, key.2.display()));
             }
         }
         released
@@ -295,13 +317,13 @@ impl Backends {
     /// Stop every cached screen now (shutdown). Each runs under its own profile and on a fresh
     /// lease decision, so a screen a person holds at shutdown is left alone.
     pub fn shutdown(&self) {
-        let mut entries = self.lock();
-        let keys: Vec<String> = entries.keys().cloned().collect();
+        let entries = &mut self.lock().entries;
+        let keys: Vec<Key> = entries.keys().cloned().collect();
         for key in keys {
             let Some(entry) = entries.get(&key) else { continue };
             if entry.route.device() { continue }
             let Some(epoch) = self.policy.agent_epoch(&entry.profile) else { continue };
-            self.retire_locked(&mut entries, &key, epoch);
+            self.retire_locked(entries, &key, epoch);
         }
     }
 }
@@ -311,22 +333,22 @@ impl Backends {
 /// was admitted under: a takeover while the call ran makes that retirement stale.
 pub struct Call<'a> {
     backends: &'a Backends,
-    key: String,
+    key: Key,
 }
 
 impl Drop for Call<'_> {
     fn drop(&mut self) {
-        let mut entries = self.backends.lock();
+        let Registry { entries, viewers } = &mut *self.backends.lock();
         let now = self.backends.now();
         let Some(entry) = entries.get_mut(&self.key) else { return };
         // Judged on the idle time behind this call, before the settlement stamps a fresh use.
         let idle = entry.idle_due(now);
         entry.in_flight = entry.in_flight.saturating_sub(1);
         entry.last_used = now;
-        let due = entry.in_flight == 0 && !entry.viewer && (entry.pending_stop || idle);
+        let due = entry.in_flight == 0 && !viewers.contains(&self.key) && (entry.pending_stop || idle);
         if !due { return; }
         let epoch = entry.epoch;
-        self.backends.retire_locked(&mut entries, &self.key, epoch);
+        self.backends.retire_locked(entries, &self.key, epoch);
     }
 }
 
@@ -366,9 +388,18 @@ pub fn viewer_opened(profile: &Path, session: &str) -> usize {
     state().backends.reopen_viewer(profile, session)
 }
 
-/// The final viewer of `profile`'s `session` closed: retire its bot-owned driver now, or once
-/// its call settles.
-pub fn viewer_closed(profile: &Path, session: &str) -> usize {
+/// A temporary disconnect restarts the idle timer. A final close also queues retirement.
+pub fn viewer_detached(profile: &Path, session: &str, stop: bool) -> bool {
+    state().backends.detach(profile, session, stop)
+}
+
+/// Only a close that has not been superseded by a new viewer may stop the driver.
+pub fn finish_close(profile: &Path, session: &str) {
+    state().backends.finish_close(profile, session);
+}
+
+#[cfg(test)]
+fn viewer_closed(profile: &Path, session: &str) -> usize {
     state().backends.close_viewer(profile, session)
 }
 
@@ -435,9 +466,9 @@ fn click_bytes(args: &Value) -> Result<(u16, u16, Vec<u8>)> {
     let (x, y) = point(args)?;
     let mask = button(args)?;
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(&bot_desktop::rfb::pointer(0, x, y));
-    bytes.extend_from_slice(&bot_desktop::rfb::pointer(mask, x, y));
-    bytes.extend_from_slice(&bot_desktop::rfb::pointer(0, x, y));
+    bytes.extend_from_slice(&rfb::pointer(0, x, y));
+    bytes.extend_from_slice(&rfb::pointer(mask, x, y));
+    bytes.extend_from_slice(&rfb::pointer(0, x, y));
     Ok((x, y, bytes))
 }
 
@@ -478,8 +509,8 @@ fn type_bytes(text: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for character in text.chars() {
         let symbol = keysym(character)?;
-        bytes.extend_from_slice(&bot_desktop::rfb::key(true, symbol));
-        bytes.extend_from_slice(&bot_desktop::rfb::key(false, symbol));
+        bytes.extend_from_slice(&rfb::key(true, symbol));
+        bytes.extend_from_slice(&rfb::key(false, symbol));
     }
     Ok(bytes)
 }
@@ -495,8 +526,8 @@ fn key_bytes(args: &Value) -> Result<(String, Vec<u8>)> {
     let name = args["key"].as_str().context("key needs a named key")?.to_owned();
     let symbol = keycode(&name)?;
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(&bot_desktop::rfb::key(true, symbol));
-    bytes.extend_from_slice(&bot_desktop::rfb::key(false, symbol));
+    bytes.extend_from_slice(&rfb::key(true, symbol));
+    bytes.extend_from_slice(&rfb::key(false, symbol));
     Ok((name, bytes))
 }
 

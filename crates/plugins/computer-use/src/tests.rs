@@ -214,6 +214,39 @@ fn the_final_close_is_authoritative_after_several_opens() {
 }
 
 #[test]
+fn a_viewer_before_first_use_keeps_the_driver_until_disconnect_and_idle() {
+    let (clock, policy, backends) = at(1000.0);
+    let profile = Path::new("/profiles/alpha");
+    let driver = Fake::new("screen", &policy);
+    backends.reopen_viewer(profile, "s1");
+    backends.install("s1", Route::Screen, profile, 60.0, 1, driver.clone());
+    set(&clock, 1200.0);
+    assert!(backends.sweep().is_empty());
+    assert!(backends.detach(profile, "s1", false));
+    assert!(backends.sweep().is_empty());
+    set(&clock, 1260.0);
+    assert_eq!(backends.sweep().len(), 1);
+    assert!(driver.stopped());
+}
+
+#[test]
+fn a_queued_close_cannot_retire_a_reopened_screen_or_a_same_named_device() {
+    let (_, policy, backends) = at(1000.0);
+    let profile = Path::new("/profiles/alpha");
+    let screen = Fake::new("screen", &policy);
+    let device = Fake::new("device", &policy);
+    backends.install("chat", Route::Device("desk".into()), profile, 60.0, 1, device.clone());
+    backends.install("chat#desk", Route::Screen, profile, 60.0, 1, screen.clone());
+    assert!(backends.detach(profile, "chat#desk", true));
+    backends.reopen_viewer(profile, "chat#desk");
+    backends.finish_close(profile, "chat#desk");
+    assert!(!screen.stopped());
+    backends.close_viewer(profile, "chat#desk");
+    assert!(screen.stopped());
+    assert!(!device.stopped());
+}
+
+#[test]
 fn viewer_events_are_scoped_by_profile_and_session() {
     let (clock, policy, backends) = at(1000.0);
     let alpha = Path::new("/profiles/alpha");
@@ -475,9 +508,9 @@ fn point_button_and_named_keys_validate_before_any_screen_is_touched() {
 fn click_type_and_key_encode_the_rfb_messages() {
     let (x, y, bytes) = click_bytes(&json!({"x":10,"y":20,"button":"right"})).unwrap();
     let mut expected = Vec::new();
-    expected.extend_from_slice(&bot_desktop::rfb::pointer(0, 10, 20));
-    expected.extend_from_slice(&bot_desktop::rfb::pointer(4, 10, 20));
-    expected.extend_from_slice(&bot_desktop::rfb::pointer(0, 10, 20));
+    expected.extend_from_slice(&rfb::pointer(0, 10, 20));
+    expected.extend_from_slice(&rfb::pointer(4, 10, 20));
+    expected.extend_from_slice(&rfb::pointer(0, 10, 20));
     assert_eq!((x, y), (10, 20));
     assert_eq!(bytes, expected);
 
@@ -491,8 +524,8 @@ fn click_type_and_key_encode_the_rfb_messages() {
     let bytes = type_bytes("ab").unwrap();
     let mut expected = Vec::new();
     for symbol in [0x61u32, 0x62] {
-        expected.extend_from_slice(&bot_desktop::rfb::key(true, symbol));
-        expected.extend_from_slice(&bot_desktop::rfb::key(false, symbol));
+        expected.extend_from_slice(&rfb::key(true, symbol));
+        expected.extend_from_slice(&rfb::key(false, symbol));
     }
     assert_eq!(bytes, expected);
     assert!(type_bytes("").unwrap_err().to_string().contains("1 to"));
@@ -501,8 +534,8 @@ fn click_type_and_key_encode_the_rfb_messages() {
 
     let (name, bytes) = key_bytes(&json!({"key":"enter"})).unwrap();
     let mut expected = Vec::new();
-    expected.extend_from_slice(&bot_desktop::rfb::key(true, 0xff0d));
-    expected.extend_from_slice(&bot_desktop::rfb::key(false, 0xff0d));
+    expected.extend_from_slice(&rfb::key(true, 0xff0d));
+    expected.extend_from_slice(&rfb::key(false, 0xff0d));
     assert_eq!(name, "enter");
     assert_eq!(bytes, expected);
     assert!(key_bytes(&json!({})).unwrap_err().to_string().contains("named key"));

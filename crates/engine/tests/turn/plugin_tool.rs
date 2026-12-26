@@ -123,6 +123,20 @@ async fn a_mutating_plugin_tool_asks_for_approval_and_a_denial_never_invokes_it(
 }
 
 #[tokio::test]
+async fn a_scheduled_session_cannot_use_an_interactive_plugin_tool() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut session = Session::open_scheduled(root, root, root).unwrap();
+    session.set_plugin_tools(vec![Arc::new(ScreenTap)]);
+    let (config, seen) = start().await;
+    let (tx, _rx) = async_channel::unbounded();
+    let turn = session.turn(config, "Without the plugin, answer.".into(), tx, CancellationToken::new());
+    tokio::time::timeout(Duration::from_secs(10), Box::pin(turn)).await.unwrap().unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(calls_for(root).is_empty());
+}
+
+#[tokio::test]
 async fn a_session_without_the_plugin_never_sees_its_tool() {
     let dir = tempdir().unwrap();
     settings(dir.path(), "smart");

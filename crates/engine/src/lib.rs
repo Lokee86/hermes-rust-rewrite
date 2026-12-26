@@ -340,6 +340,10 @@ impl Session {
     pub fn set_python_memory(&mut self, memory: Option<plugins::PythonMemory>) {
         self.python_memory = memory;
     }
+    fn interactive_native(&self, input: SessionInput, unattended: bool) -> bool {
+        input == SessionInput::Native && !self.child && !self.scheduled && !unattended
+    }
+
     /// Optional native plugins contributing model tools to this session.
     pub fn set_plugin_tools(&mut self, tools: Vec<Arc<dyn plugin_tools::Tool>>) {
         self.plugin_tools = tools;
@@ -868,7 +872,7 @@ impl Session {
                 eprintln!("plugin server unavailable: {error}");
             }
         }
-        let interactive_native = input == SessionInput::Native && !self.child && !self.scheduled && !controls.unattended;
+        let interactive_native = self.interactive_native(input, controls.unattended);
         self.resume_children(interactive_native, &provider, controls, runtime.as_ref(), cancel, events);
         #[cfg(feature = "warlock")]
         let warlock = native_warlock::Turn::open(
@@ -892,11 +896,8 @@ impl Session {
             if self.delegates() {
                 prompt_snapshot::add_tools(&mut live, "delegate", [subagents::spec()]);
             }
-            // Native plugins contribute their own tools while registered; the core keeps
-            // approval and hosted-effect fencing around them.
-            for tool in &self.plugin_tools {
-                prompt_snapshot::add_tools(&mut live, "plugin-tool", [tool.spec()]);
-            }
+            let tools = interactive_native.then_some(self.plugin_tools.as_slice()).unwrap_or_default();
+            prompt_snapshot::add_tools(&mut live, "plugin-tool", tools.iter().map(|tool| tool.spec()));
             // message_agent exists only in a canonical Bot Chat (upstream gate).
             if bot_dm {
                 prompt_snapshot::add_tools(&mut live, "bot-dm", [bot_relay::spec()]);
@@ -1399,6 +1400,8 @@ impl Session {
                 } else {
                     false
                 };
+                let plugin = self.plugin_tools.iter().find(|tool| tool.name() == call.name)
+                    .filter(|_| interactive_native && owner.map(String::as_str) == Some("plugin-tool"));
                 let available = pinned_tool_is_current(
                     owner.map(String::as_str), spec, live.owners.get(&call.name).map(String::as_str), live_spec,
                 )
@@ -1420,13 +1423,17 @@ impl Session {
                             #[cfg(feature = "warlock")]
                             Some("native-warlock") => warlock.as_ref().is_some_and(|turn| turn.allowed(&current)),
                             Some("stock" | "delegate" | "processes") => true,
-                            Some("plugin-tool") => self.plugin_tools.iter().any(|tool| tool.name() == call.name),
+                            Some("plugin-tool") => plugin.is_some(),
                             Some("bot-dm") => bot_dm,
                             _ => external.is_some_and(|server| server.current(&self.profile_root, &current)),
                         }
                     });
                 let (approved, result) = if !available {
                     (false, unavailable_tool().to_string())
+                } else if let Some(tool) = plugin {
+                    let conversation = db::place(&self.directory).1;
+                    turn_controls::invoke_plugin(tool.as_ref(), &call, events, &self.settings, &self.profile_root,
+                        conversation.strip_prefix("sessions/")).await?
                 } else if call.name == "clarify" && clarify {
                     turn_controls::clarify(&call, events, self.settings.approval_timeout).await?
                 } else if !allow_tools && !(scoped_memory
@@ -1567,7 +1574,7 @@ impl Session {
                         session_id,
                         skill_read: &mut skill_read,
                     };
-                    let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.plugin_tools, &self.settings, &self.profile_root, contract).await?;
+                    let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings, &self.profile_root, contract).await?;
                     if approved && tool_media::has_media(&output) && mcp.iter().any(|server| server.contains(&call.name)) {
                         media_result = Some(output);
                         (approved, String::new())
@@ -1708,25 +1715,7 @@ fn redact_system(system: &mut String, redact: bool, provider: &Config) {
     }
 }
 
-async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, context: &tools::Context, processes: Option<&mut processes::Registry>, memory: Option<&mut memory::MemoryStore>, mcp: &mut [mcp::Mcp], plugin_tools: &[Arc<dyn plugin_tools::Tool>], settings: &settings::ProfileSettings, profile: &Path, contract: ToolContract<'_>) -> Result<(bool, Value)> {
-    // Optional native plugin tools are admitted by their registration in the operator's gateway
-    // (the plugin feature): the core still parses the arguments, asks for approval and fences
-    // hosted effects, and names the profile and session the plugin must act for.
-    if let Some(tool) = plugin_tools.iter().find(|tool| tool.name() == call.name) {
-        let args: Value = match serde_json::from_str(&call.arguments) {
-            Ok(Value::Object(map)) => Value::Object(map),
-            _ => return Ok((false, json!({"error":"Tool arguments must be a JSON object"}))),
-        };
-        if settings.needs_approval(&call.name, tool.mutates(&args), false)
-            && !request_approval(call.clone(), events, settings.approval_timeout).await?
-        {
-            return Ok((false, denial_result()));
-        }
-        let _effect = hosted_effects::enter()?;
-        let value = tool.invoke(&args, profile, contract.session_id.as_deref())
-            .unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
-        return Ok((true, value));
-    }
+async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, context: &tools::Context, processes: Option<&mut processes::Registry>, memory: Option<&mut memory::MemoryStore>, mcp: &mut [mcp::Mcp], settings: &settings::ProfileSettings, profile: &Path, contract: ToolContract<'_>) -> Result<(bool, Value)> {
     if enabled_tool_settings(profile, &call.name).is_none() { return Ok((false, unavailable_tool())); }
     let args: Value = match serde_json::from_str(&call.arguments) {
         Ok(Value::Object(map)) => Value::Object(map),

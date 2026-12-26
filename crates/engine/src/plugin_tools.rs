@@ -15,6 +15,10 @@ pub trait Tool: Send + Sync {
     /// Whether these arguments change anything away from the user's files: Smart mode asks
     /// before a call that does.
     fn mutates(&self, args: &Value) -> bool;
+    /// Lifecycle notifications are scoped to the conversation. Slow cleanup runs off the peer lock.
+    fn viewer_opened(&self, _profile: &Path, _session: &str) {}
+    fn viewer_detached(&self, _profile: &Path, _session: &str, _close: bool) -> Option<Box<dyn FnOnce() + Send>> { None }
+    fn shutdown(&self) {}
     /// Run one approved call for `profile` (the session's profile root) and `session` (the
     /// conversation id when the turn has one).
     fn invoke(&self, args: &Value, profile: &Path, session: Option<&str>) -> Result<Value>;

@@ -34,7 +34,9 @@ fn configure_optional_plugins(config: &mut GatewayConfig) {
             prepare_summary: mercury_optimization_plugin::prepare_summary,
         });
     }
-    #[cfg(not(any(feature = "optimization", feature = "a2a")))]
+    #[cfg(feature = "computer-use")]
+    config.plugin_tools.push(std::sync::Arc::new(mercury_computer_use_plugin::ComputerUse));
+    #[cfg(not(any(feature = "optimization", feature = "a2a", feature = "computer-use")))]
     let _ = config;
 }
 
@@ -118,6 +120,7 @@ fn stock_document_plugin_errors_when_the_renderer_cannot_render() {
 #[test]
 fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     let mut config = GatewayConfig::new("fixture", Default::default());
+    assert!(config.plugin_tools.is_empty());
     assert!(config.optimization_plugin.is_none());
     assert!(config.document_plugin.is_none());
     assert!(config.prompt_history.is_none());
@@ -128,6 +131,7 @@ fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
         config.optimization_plugin.is_some(),
         cfg!(feature = "optimization")
     );
+    assert_eq!(config.plugin_tools.iter().any(|tool| tool.name() == "computer_use"), cfg!(feature = "computer-use"));
     assert_eq!(config.document_plugin.is_some(), cfg!(feature = "document"));
     assert_eq!(config.prompt_history.is_some(), cfg!(feature = "prompt-history"));
     assert_eq!(config.peer_adapter.is_some(), cfg!(feature = "a2a"));
