@@ -800,6 +800,80 @@ async fn deferred_native_result_survives_restart_and_is_claimed_once() {
 }
 
 #[tokio::test]
+async fn scheduled_topic_confirmation_survives_a_restart_and_late_retry() {
+    use mercury_engine::cron::{DeliveryStatus, Draft, RunStatus};
+
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let driver = Driver::new(Transport::Push, "scheduled-topic", true);
+    let owner = model.gateway(root.path(), vec![driver.config(policy())]).await;
+    driver.ready().await;
+    let mut event = dm("setup", "group", "create route");
+    event.room.kind = RoomKind::Group;
+    event.room.thread = Some("reports".into());
+    let room = event.room.clone();
+    let route = driver.push(event).await.route.unwrap();
+    driver.sent().await.finish(confirmed("setup-receipt"));
+
+    let scheduler = &owner.shared.scheduler;
+    // Make a one-shot job due now without waiting a minute or claiming it manually.
+    let created = chrono::Utc::now() - chrono::Duration::seconds(61);
+    let job = scheduler.create(Draft {
+        name: "Topic report".into(),
+        prompt: "scheduled report".into(),
+        deliver: format!("channel:{route}"),
+        schedule: "in 1m".into(),
+        ..Draft::default()
+    }, created).unwrap();
+    owner.shared.scheduler_notify.notify_one();
+    let sent = driver.sent().await;
+    let run = scheduler.runs(&job.id).unwrap().remove(0);
+    let id = store::key("notification", &("cron", &run.id)).unwrap();
+    assert_eq!(sent.attempt.delivery_id, id);
+    assert_eq!(sent.attempt.payload.room, room);
+    assert_eq!(reply(&sent.attempt), "answer scheduled report");
+    let attempt = sent.attempt.attempt;
+    sent.finish(DeliveryResult::Uncertain);
+    status(&owner, |s| delivery(s, &id, 0).is_some_and(|p| p["part_state"] == "uncertain")).await;
+    owner.shutdown().await.unwrap();
+
+    let owner = model.gateway(root.path(), vec![driver.config(policy())]).await;
+    let resumed = driver.ready().await;
+    let pending = UncertainDelivery { delivery_id: id.clone(), part: 0, attempt, room };
+    assert_eq!(resumed.uncertain_deliveries().await.unwrap(), [pending.clone()]);
+    assert!(resumed.reconcile_delivery(pending.clone(), confirmed("topic-receipt")).await.unwrap());
+    status(&owner, |s| delivery(s, &id, 0).is_some_and(|p| p["part_state"] == "sent")).await;
+    owner.shutdown().await.unwrap();
+
+    // A delayed negative acknowledgement for the original attempt cannot reopen it.
+    let owner = model.gateway(root.path(), vec![driver.config(policy())]).await;
+    let current = driver.ready().await;
+    let retry = DeliveryResult::Retryable { after: Duration::ZERO, scope: RetryScope::Part };
+    assert!(!current.reconcile_delivery(pending, retry).await.unwrap());
+    owner.shared.scheduler_notify.notify_one();
+    assert!(timeout(Duration::from_millis(250), driver.sent.recv()).await.is_err(),
+        "a stale retry sent a confirmed report again");
+    assert!(current.uncertain_deliveries().await.unwrap().is_empty());
+    let state = owner.messaging_status().await.unwrap();
+    let part = delivery(&state, &id, 0).unwrap();
+    assert_eq!(part["state"], "sent");
+    assert_eq!(part["part_state"], "sent");
+    assert_eq!(part["attempt"], attempt);
+    assert_eq!(part["route"], route);
+    let runs = owner.shared.scheduler.runs(&job.id).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, run.id);
+    assert_eq!(runs[0].status, RunStatus::Completed);
+    let checkpoint = runs[0].delivery.as_ref().unwrap();
+    assert_eq!(checkpoint.status, DeliveryStatus::Queued);
+    assert_eq!(checkpoint.intent_id.as_deref(), Some(id.as_str()));
+    assert_eq!(checkpoint.route, route);
+    owner.shutdown().await.unwrap();
+    assert!(driver.sent.try_recv().is_err());
+    assert_eq!(model.requests().len(), 2, "one route setup and one scheduled run");
+}
+
+#[tokio::test]
 async fn wake_only_recovers_new_work_without_a_message_send() {
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
