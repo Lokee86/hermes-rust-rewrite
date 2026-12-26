@@ -319,17 +319,22 @@ async fn missing_server_reports_unavailable_and_disabling_removes_the_selection(
 #[tokio::test]
 async fn interruption_failure_and_disconnect_are_distinct_from_success() {
     let (_root, selection) = fixture();
-    let mut input = replies(&selection);
-    input.push(json!({"method":"turn/completed","params":{"threadId":"thread",
-        "turn":{"id":"turn","status":"completed","error":{"message":"failed"}}}}));
-    assert_eq!(exchange(&selection, input).await.0, Outcome::Failed);
-    for (status, reason) in [
-        ("interrupted", Outcome::Cancelled),
-        ("failed", Outcome::Failed),
+    for (turn, reason) in [
+        (
+            json!({"id":"turn","status":"completed","error":{"message":"failed"}}),
+            Outcome::Failed,
+        ),
+        (
+            json!({"id":"turn","status":"interrupted"}),
+            Outcome::Cancelled,
+        ),
+        (json!({"id":"turn","status":"failed"}), Outcome::Failed),
     ] {
         let mut input = replies(&selection);
-        input.push(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":status}}}));
-        assert_eq!(exchange(&selection, input).await.0, reason);
+        input.push(json!({"method":"turn/completed","params":{"threadId":"thread","turn":turn}}));
+        // EOF also means failure. A later success exposes an ignored terminal event.
+        input.push(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}));
+        assert_eq!(exchange(&selection, input).await.0, reason, "{turn}");
     }
     assert_eq!(
         exchange(&selection, replies(&selection)).await.0,
