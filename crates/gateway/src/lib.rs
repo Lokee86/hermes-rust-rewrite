@@ -4304,6 +4304,8 @@ impl Shared {
             )
         };
         feedback_stop.cancel();
+        // Cancelled children may still forward events. Reject new sends before the final drain.
+        rx.close();
         while let Ok(event) = rx.try_recv() {
             if !restricted {
                 self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);

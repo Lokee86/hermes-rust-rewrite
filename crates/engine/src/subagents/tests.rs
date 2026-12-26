@@ -865,20 +865,31 @@ async fn plan_allowance_reports_only_the_limit_after_the_parent_turn_ends() {
 
     let (closed, receiver) = async_channel::unbounded();
     drop(receiver);
-    for events in [None, Some(closed)] {
+    // Gateway cancellation closes the channel before draining, while its receiver still lives.
+    let (late, draining) = async_channel::unbounded();
+    late.try_send(Event::Text("queued".into())).unwrap();
+    draining.close();
+    assert!(matches!(draining.try_recv(), Ok(Event::Text(text)) if text == "queued"));
+    for events in [None, Some(closed), Some(late)] {
         let (tx, child) = async_channel::unbounded();
         let (notices, parent) = async_channel::unbounded();
         let report: crate::PlanLimitHandler = std::sync::Arc::new(move |limit| notices.try_send(limit).unwrap());
         tx.send(Event::PlanLimit(TurnLimit::new("background-account"))).await.unwrap();
         tx.send(Event::Text("fallback reply".into())).await.unwrap();
         tx.send(Event::Warning("child warning".into())).await.unwrap();
+        let (answer, decision) = async_channel::bounded(1);
+        let call = ToolCall { id: "child".into(), name: "read_file".into(), arguments: "{}".into() };
+        tx.send(Event::Approval { call, answer, expires_ms: 0 }).await.unwrap();
         drop(tx);
-        let live = Progress { background: events.is_none(), ..Default::default() };
+        let background = events.is_none();
+        let live = Progress { background, ..Default::default() };
         forward_child_events(child, events, live, 0, Some(report)).await;
         let limit = parent.try_recv().expect("missing background plan limit");
         assert!(limit.matches("background-account") && !limit.matches("different-account"));
         assert!(parent.is_empty());
+        assert_eq!(decision.try_recv().ok(), background.then_some(false));
     }
+    assert!(draining.is_empty());
 }
 
 #[tokio::test]
