@@ -539,7 +539,7 @@ mod keyboard_tests {
             app.voice.recording = true;
             app.onboarding.open = true;
             let Event::Keyboard(esc) = press(Key::Named(Named::Escape)) else { unreachable!() };
-            let _ = app.dispatch_keyboard(esc, iced::event::Status::Captured);
+            let _ = app.dispatch_keyboard(esc, iced::event::Status::Captured, iced::window::Id::unique());
             assert!(!app.onboarding.open);
             assert!(app.voice.recording);
         });
@@ -547,7 +547,7 @@ mod keyboard_tests {
 
     fn press_escape(app: &mut Mercury) {
         let Event::Keyboard(esc) = press(Key::Named(Named::Escape)) else { unreachable!() };
-        let _ = app.dispatch_keyboard(esc, iced::event::Status::Ignored);
+        let _ = app.dispatch_keyboard(esc, iced::event::Status::Ignored, iced::window::Id::unique());
     }
 
     #[test]
@@ -583,7 +583,7 @@ mod keyboard_tests {
             app.tls_prompt = crate::tls_prompt::load(root.path(), origin);
             assert!(app.tls_prompt.is_some());
             let Event::Keyboard(esc) = press(Key::Named(Named::Escape)) else { unreachable!() };
-            let _ = app.dispatch_keyboard(esc, iced::event::Status::Captured);
+            let _ = app.dispatch_keyboard(esc, iced::event::Status::Captured, iced::window::Id::unique());
             assert!(app.onboarding.open);
         });
     }
@@ -703,7 +703,7 @@ mod keyboard_tests {
             app.composer = iced::widget::text_editor::Content::with_text("Unsent");
             app.usage_stats.dialog = true;
             let Event::Keyboard(mut esc) = press(Key::Named(Named::Escape)) else { unreachable!() };
-            let _ = app.dispatch_keyboard(esc.clone(), iced::event::Status::Captured);
+            let _ = app.dispatch_keyboard(esc.clone(), iced::event::Status::Captured, iced::window::Id::unique());
             assert!(!app.usage_stats.dialog && app.onboarding.open);
             assert!(shortcut(&app, Key::Named(Named::Backspace)).is_none());
             assert!(shortcut(&app, Key::Character("4")).is_none());
@@ -720,9 +720,9 @@ mod keyboard_tests {
             assert_eq!(app.appearance.preferences.mode, Mode::Light);
             let _ = app.update(Message::ColorPicker(crate::color_picker::Action::Open(Which::Accent)));
             assert!(shortcut(&app, Key::Named(Named::Enter)).is_none());
-            let _ = app.dispatch_keyboard(esc.clone(), iced::event::Status::Captured);
+            let _ = app.dispatch_keyboard(esc.clone(), iced::event::Status::Captured, iced::window::Id::unique());
             if let keyboard::Event::KeyPressed { repeat, .. } = &mut esc { *repeat = true; }
-            let _ = app.dispatch_keyboard(esc, iced::event::Status::Captured);
+            let _ = app.dispatch_keyboard(esc, iced::event::Status::Captured, iced::window::Id::unique());
             assert!(app.onboarding.open && !editing_color(&app));
             key(&mut app, Named::Backspace);
             assert!(app.onboarding.step == Step::Places);

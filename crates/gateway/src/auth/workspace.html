@@ -28,7 +28,7 @@ button { color:inherit; background:Canvas; border:1px solid var(--line); border-
 button:hover, [aria-current=true] { background:var(--active) }
 textarea { display:block; box-sizing:border-box; width:100%; padding:.75rem; font:inherit; margin:.45rem 0; border:1px solid var(--line); border-radius:.5rem; resize:vertical }
 #live { white-space:pre-wrap; overflow-wrap:anywhere }
-button:disabled { opacity:.6; cursor:wait }
+button:disabled, button[aria-disabled=true] { opacity:.6; cursor:wait }
 #chats button { display:block; text-align:left; width:100%; margin-bottom:.35rem; border-color:transparent }
 button,h2,article { overflow-wrap:anywhere }
 article { border-bottom:1px solid var(--line); padding-block:1rem }
@@ -921,7 +921,8 @@ function showResult(item) {
   run.setAttribute('role', 'status');
   panel.append(title, body, action('Show run', async event => {
     const button = event.currentTarget;
-    button.disabled = true;
+    if (button.hasAttribute('aria-disabled')) return;
+    button.setAttribute('aria-disabled', 'true');
     const version = inboxRevision;
     run.textContent = 'Loading run…';
     try {
@@ -934,7 +935,7 @@ function showResult(item) {
     } catch {
       if (version === inboxRevision) run.textContent = item.run_id + ' · Run unavailable. Try Show run again.';
     } finally {
-      button.disabled = false;
+      button.removeAttribute('aria-disabled');
     }
   }));
   for (const [id, label] of [[item.session_id,'Result conversation'], [item.routine_session_id,'Source conversation']]) {
@@ -971,18 +972,29 @@ async function refreshInbox(mark, more = false) {
     } while (offset != null && (offset < wanted ||
       (activeResult && !items.has(activeResult) && offset < total)));
     visible = Math.max(wanted, items.size);
+    const results = el('results');
+    const olderFocused = more && document.activeElement === el('older-results');
+    const previousLast = results.lastElementChild?.dataset.resultId;
     const rows = document.createDocumentFragment();
+    let boundary;
     for (const item of items.values()) {
       const label = (item.unread ? 'Unread · ' : '') + item.job_name + ' · ' + item.preview;
       const button = action(label, () => refreshInbox(item.id));
+      button.dataset.resultId = item.id;
+      if (item.id === previousLast) boundary = button;
       if (item.id === activeResult) button.setAttribute('aria-current', 'true');
       rows.append(button);
     }
-    el('results').replaceChildren(rows);
+    const firstOlder = boundary ? boundary.nextElementSibling : rows.children[results.childElementCount];
+    results.replaceChildren(rows);
     el('older-results').hidden = offset == null;
     notice.textContent = items.size ? page.unread_count + ' unread' : 'No results yet.';
     showResult(items.get(activeResult));
     if (mark) el('result').querySelector('h2')?.focus();
+    if (olderFocused) {
+      const fallback = offset == null ? el('refresh-inbox') : el('older-results');
+      (firstOlder || fallback).focus();
+    }
   } catch {
     if (version === inboxRevision) notice.textContent = 'Inbox unavailable. Try Refresh Inbox.';
   } finally {

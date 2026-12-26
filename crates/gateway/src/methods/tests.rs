@@ -12,6 +12,7 @@ mod pdf_attach;
 mod plugins_catalog;
 mod plugins_manage;
 mod profile;
+mod prompt_history_tests;
 mod prune;
 mod request_answer;
 mod resume_queue;
@@ -1354,6 +1355,15 @@ async fn account_usage_answers_contract_shape_and_rejects_unknown_sessions() {
     assert_eq!(usage["nous_usage"], Value::Null);
     assert!(shared.dispatch("session.account_usage", &json!({"session_id":"missing"}), &local).await.is_err());
     gateway.shutdown().await.unwrap();
+}
+
+#[test]
+fn session_branch_reports_a_busy_parent_separately_from_storage_errors() {
+    let busy = RpcError::branch(mercury_library::BranchBusy.into());
+    assert_eq!(busy.code, 4001);
+    assert_eq!(busy.data["reason"], "session_busy");
+    let storage = RpcError::branch(anyhow::anyhow!("write failed"));
+    assert_eq!(storage.code, -32603);
 }
 
 #[tokio::test]

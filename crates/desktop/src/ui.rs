@@ -795,7 +795,23 @@ impl Mercury {
         [("Your messages", (yours / 4 + attachments) as u64), ("Replies", replies as u64 / 4), ("Tool results", tools as u64 / 4), ("Summary", summary as u64 / 4)]
     }
 
-    fn statusbar_popup(&self, menu: statusbar::Menu) -> Element<'_, Message> {
+    /// The plan's own limit, under the context window it is easily confused with.
+    pub(super) fn plan_allowance(&self) -> Option<Element<'_, Message>> {
+        use statusbar::plan_allowance::{Action, lines};
+        if !self.has_plan() { return None; }
+        let p = palette(self.dark);
+        let (state, local) = (&self.statusbar.allowance, !self.chat.is_remote());
+        let link = |label: &'static str, message| button(text(label).size(11)).padding([4, 8]).style(button::text).on_press_maybe(message);
+        let check = (!state.loading()).then_some(Message::Statusbar(statusbar::Action::Allowance(Action::Check)));
+        let fallback = state.limited().then(|| link(tr("Review fallback models"), Some(Message::SettingsView(settings::View::Models))));
+        let actions = local.then(|| row![link(if state.loading() { tr("Loading…") } else { tr("Refresh") }, check), fallback].spacing(4));
+        let head = row![text(tr("Plan allowance")).size(12), Space::new().width(Fill), text(if local { state.plan() } else { "" }).size(11).color(p.muted)];
+        let body = column![rule::horizontal(1), head.align_y(Alignment::Center)].spacing(8);
+        let body = lines(state, local, chrono::Utc::now()).into_iter().fold(body, |body, line| body.push(text(line).size(11).color(p.muted)));
+        Some(body.push(actions).into())
+    }
+
+    pub(super) fn statusbar_popup(&self, menu: statusbar::Menu) -> Element<'_, Message> {
         let p = palette(self.dark);
         let mut content = column![].spacing(2);
         let heading = |label: &'static str| container(text(label).size(11).font(medium()).color(p.muted)).padding([5, 8]);
@@ -871,7 +887,8 @@ impl Mercury {
                     .push(text(if self.running { tr("Compacting waits until this reply finishes.") } else { tr("Summarise earlier turns to free up room.") }).size(11).color(p.muted))
                     .push(button(row![icon("layers", 12, p.foreground), text(tr("Compact conversation")).size(12)].spacing(6).align_y(Alignment::Center))
                         .on_press_maybe((!self.running && used > 0).then_some(Message::Statusbar(statusbar::Action::Compact))).padding([5, 8]).width(Fill)
-                        .style(move |t, s| bar_button(t, s, false)));
+                        .style(move |t, s| bar_button(t, s, false)))
+                    .push(self.plan_allowance());
                 content = content.push(container(panel_body).padding(8));
             }
             statusbar::Menu::Resources => {
@@ -1376,6 +1393,10 @@ impl Mercury {
                 .on_press(Message::Navigate(Screen::Git)).padding([2, 6]).style(quiet_button));
         }
         dock = dock.extend(self.goal_row());
+        #[cfg(feature = "prompt-history")]
+        {
+            dock = dock.extend(crate::profile_settings::recall_hint(self));
+        }
         if let Some(popup) = slash::popup(self) { dock = dock.push(popup); }
         if self.composer_menu {
             let has_text = !self.composer.is_empty();

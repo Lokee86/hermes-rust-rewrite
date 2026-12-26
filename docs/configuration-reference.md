@@ -73,7 +73,9 @@ The [backend parity plan](../BACKEND_PARITY_PLAN.md) gives contributors the impl
 
 Build Desktop with `cargo build --locked -p mercury-desktop --features video-frames`. For the desktop launcher use the same feature on `mercury-cliproxyapi-launcher`. Install FFmpeg on PATH. Both builds leave video support off by default.
 
-In a local chat, select a model whose current catalog entry confirms image input. Attach or drop an MP4 up to 4 MiB. The [optional video plugin](../crates/plugins/video/src/lib.rs) samples up to six frames about two seconds apart from the first twelve seconds. It builds one JPEG in chronological order from left to right, then top to bottom. Short clips can yield one frame. The preview omits audio, later footage and motion between samples. Some MP4 codecs and large frames are unsupported. Decoding has a ten-second timeout.
+In a local chat, select a model whose current catalog entry confirms image input. Attach or drop an MP4 up to 4 MiB. The [optional video plugin](../crates/plugins/video/src/lib.rs) samples the first available frame in each two-second interval of the first twelve seconds, up to six frames. It builds one JPEG in chronological order from left to right, then top to bottom. Short clips can yield one frame. The preview omits audio, later footage and motion between samples. Some MP4 codecs and large frames are unsupported. Decoding has a ten-second timeout.
+
+Choose **Cancel video preview** while the clip is being prepared to stop the decoder and keep the rest of the draft.
 
 Review the image and selected model before sending. [Desktop](../crates/desktop/src/attachments/video.rs) adds the JPEG to the draft under the normal file and message limits. Preparation sends no request. The source video stays local. Sending uses the normal image route, including eligible Responses models and the configured provider policy. A model or draft change during sampling discards the result.
 
@@ -215,7 +217,7 @@ Run from the checkout. Each advisor receives the question, then the aggregator r
 echo "Compare these alternatives" | cargo run --locked -p mercury-moa-plugin --example mixture -- /path/to/profile review
 ```
 
-The runner accepts one to eight distinct advisor slots, a question up to 32 KiB and answers up to 16 KiB each. It offers no tools. It prints ordered advisor outcomes, aggregation status and the final answer as JSON. No usable advice skips aggregation. A missing final answer returns a nonzero exit code. Outcomes count logical slots.
+The runner accepts one to eight distinct advisor slots, a question up to 32 KiB and answers up to 16 KiB each. Each advisor and the aggregator must return a JSON object with only a nonblank `answer` string. An invalid reply fails that slot but retains any reported usage. It offers no tools. It prints ordered advisor outcomes, aggregation status and the final answer as JSON. No usable advice skips aggregation. A missing final answer returns a nonzero exit code. Outcomes count logical slots.
 
 `advisor_spend` lists every advisor in the same order with its endpoint, model and the tokens its provider reported. `aggregator_spend` holds the single aggregation request and is `null` when aggregation was skipped. `tokens` is `null` when a reply carried no usage or the request was cancelled before one arrived. That is different from a reported zero, and the provider may still charge for it. A rejected answer keeps its reported tokens. `cost_micros` is in millionths of a US dollar and appears only for an endpoint and model with an entry in the profile's [`prompt_cache_prices`](../crates/gateway/README.md#prompt-cache-maintenance). Requests the engine retried before a reply arrived are not listed.
 

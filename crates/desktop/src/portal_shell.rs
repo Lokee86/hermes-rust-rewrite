@@ -680,7 +680,7 @@ impl Mercury {
         if self.free_tier.sign_in_open() { foot = foot.push(sign_in_square()); }
         let foot = foot.push(column![
             bell,
-            chrome_button("graph-line", tr("Usage"), Some(Message::SettingsView(settings::View::Billing)), false, dark, RAIL_BUTTON),
+            chrome_button("graph-line", tr("Usage"), Some(Message::SettingsView(settings::View::usage())), false, dark, RAIL_BUTTON),
             chrome_button("settings-gear", tr("Settings"), Some(Message::Navigate(Screen::Provider)), matches!(self.screen, Screen::Provider | Screen::Import), dark, RAIL_BUTTON),
         ].spacing(RAIL_GAP).align_x(Alignment::Center));
         let column = column![

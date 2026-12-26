@@ -22,7 +22,7 @@ Each Chat or Responses admission has its own execution, answer and usage, even w
 
 The local operator can retry a keyed Chat request created by the previous adapter in its original API session. Use the same history, prompt and attachments. A conflicting retry returns HTTP 409.
 
-Use `stream: true` for an event stream. Chat sends `chat.completion.chunk` objects, a terminal reason and `[DONE]`. Set `stream_options.include_usage` to true for a final usage chunk. Responses sends named events with sequence numbers, content deltas and a terminal response. Read the terminal object to distinguish a completed turn from cancellation or failure. An interrupted connection never authorizes a second tool call.
+Use `stream: true` for an event stream. Chat sends `chat.completion.chunk` objects, a terminal reason and `[DONE]`. With `stream_options.include_usage` enabled, ordinary chunks carry `usage: null` through the stop event. The final usage chunk has empty `choices` and precedes `[DONE]`. Responses sends named events with sequence numbers, content deltas and a terminal response. Read the terminal object to distinguish a completed turn from cancellation or failure. An interrupted connection never authorizes a second tool call.
 
 A retry starts a new observer of the same admission. Use the original session header if you sent one, the same request body and the same key. You may switch between streaming and JSON. A completed retry reads the receipt and can return the full final text in one delta. Replace any partial rendering when reconnecting. If already streamed text differs from the final reply, the stream reports an error so the client can recover the committed text.
 

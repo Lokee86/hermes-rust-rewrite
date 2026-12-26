@@ -6,12 +6,15 @@ use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path, time::Instant};
 
+pub(super) mod plan_allowance;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Menu { Backend, Approval, Customize, Context, Resources }
 
 #[derive(Debug, Clone)]
 pub(super) enum Action {
     Backend, Approval, Customize, Context, Resources, /** Context › Compact conversation: runs /compress. */ Compact, Close, ToggleVisible, ToggleItem(&'static str), Reset,
+    Allowance(plan_allowance::Action),
     SetApproval(&'static str), Memory(Option<(u64, u64)>), Gpu(Option<Gpu>), Tick,
 }
 
@@ -51,6 +54,7 @@ pub(super) struct State {
     pub tokens_per_second: Option<f64>,
     pub cache: Cache,
     pub opened: Option<Instant>,
+    pub allowance: plan_allowance::State,
 }
 
 /// What the gateway last reported about the prompt cache.
@@ -117,7 +121,7 @@ impl State {
             Action::Close | Action::SetApproval(_) | Action::Compact => { self.menu = None; return Ok(()); }
             Action::Memory(sample) => { self.memory = sample; return Ok(()); }
             Action::Gpu(sample) => { self.gpu = sample; return Ok(()); }
-            Action::Tick => return Ok(()),
+            Action::Tick | Action::Allowance(_) => return Ok(()),
             Action::ToggleVisible => { self.preferences.visible = !self.preferences.visible; self.menu = None; None }
             Action::ToggleItem(id) => { if !self.preferences.hidden.remove(id) { self.preferences.hidden.insert(id.into()); } None }
             Action::Reset => { self.preferences.hidden = Preferences::default().hidden; None }

@@ -197,9 +197,12 @@ const FIRST: &str = r#"
   await new Promise(resolve => setTimeout(resolve, 800));
   if (!read()) throw Error('stale page');
   const click = label => [...el('result').querySelectorAll('button')].find(b => b.textContent === label).click();
+  const show = el('result').querySelector('button');
+  show.focus();
   click('Show run');
   click('Show run');
   await wait('run', () => el('result').textContent.includes('run-1 · completed'));
+  if (document.activeElement !== show || show.hasAttribute('aria-disabled')) throw Error('run focus');
   click('Result conversation');
   await wait('result', () => el('messages').textContent.includes('from result'));
   const previous = rows()[0];
@@ -214,8 +217,12 @@ const SECOND: &str = r#"
   await wait('shared read', () => el('inbox-notice').textContent === '0 unread');
   el('refresh').click();
   await wait('expanded refresh', () => el('results').children.length === 50 && el('notice').textContent.includes('Could not load conversations'));
+  // Simulate a result arriving at the top between the two page loads.
+  el('results').firstElementChild.remove();
+  el('older-results').focus();
   el('older-results').click();
   await wait('older', () => el('results').children.length === 51);
+  if (document.activeElement !== el('results').children[50]) throw Error('older focus');
   if (el('results').textContent.includes('Unread') || el('results').textContent.split('Daily').length !== 2) throw Error('duplicate or stale result');
 "#;
 

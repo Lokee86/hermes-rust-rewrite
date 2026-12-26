@@ -128,6 +128,36 @@ fn parse<T: DeserializeOwned>(params: Value) -> Result<T, A2AError> {
         .map_err(|_| A2AError::invalid_params("Invalid request parameters"))
 }
 
+// The wire decoder takes the first recognized content field and drops the
+// others. Check each original part before it can become a partial prompt.
+fn message_text(params: &Value) -> Result<String, A2AError> {
+    let parts = params["message"]["parts"]
+        .as_array()
+        .filter(|parts| !parts.is_empty())
+        .ok_or_else(|| A2AError::invalid_params("A message needs at least one text part"))?;
+    let mut text = String::new();
+    for part in parts {
+        if ["url", "raw", "data"]
+            .iter()
+            .any(|field| part.get(*field).is_some())
+            || part
+                .get("mediaType")
+                .is_some_and(|kind| kind != "text/plain")
+        {
+            return Err(A2AError::content_type_not_supported());
+        }
+        let fragment = part["text"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| A2AError::invalid_params("Each part needs nonempty text"))?;
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(fragment);
+    }
+    Ok(text)
+}
+
 async fn dispatch(
     owner: &PeerOwner,
     binding: &Binding,
@@ -151,6 +181,7 @@ async fn dispatch(
     }
     match method {
         methods::SEND_MESSAGE => {
+            let text = message_text(&params)?;
             let send: SendMessageRequest = parse(params)?;
             let message = send.message;
             if message.role != Role::User || message.message_id.trim().is_empty() {
@@ -195,28 +226,11 @@ async fn dispatch(
                 }
                 immediate = config.return_immediately.unwrap_or(false);
             }
-            let mut text = String::new();
-            for part in message.parts {
-                if part
-                    .media_type
-                    .as_deref()
-                    .is_some_and(|kind| kind != "text/plain")
-                {
-                    return Err(A2AError::content_type_not_supported());
-                }
-                let fragment = part
-                    .as_text()
-                    .ok_or_else(A2AError::content_type_not_supported)?;
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(fragment);
-            }
             let receipt = route
                 .send(&message.message_id, &text)
                 .await
                 .map_err(refusal)?;
-            let task = observe(owner, &route, receipt, !immediate).await?;
+            let task = sent_task(owner, &route, receipt, immediate).await?;
             Ok(json!(SendMessageResponse::Task(task)))
         }
         methods::GET_TASK => {
@@ -230,7 +244,14 @@ async fn dispatch(
         methods::CANCEL_TASK => {
             let cancel: CancelTaskRequest = parse(params)?;
             let receipt = route.task(&cancel.id, true).await.map_err(refusal)?;
-            cancel_response(observe(owner, &route, receipt, true).await?)
+            let task = observe(
+                owner,
+                &route,
+                receipt,
+                "Cancellation pending. Poll GetTask with the same task ID.",
+            )
+            .await?;
+            cancel_response(task)
         }
         _ => Err(A2AError::method_not_found("Unsupported A2A method")),
     }
@@ -247,20 +268,38 @@ fn next_poll_delay(interval: Duration) -> Duration {
     (interval * 2).min(Duration::from_millis(500))
 }
 
+async fn sent_task(
+    owner: &PeerOwner,
+    route: &Route<'_>,
+    receipt: Value,
+    immediate: bool,
+) -> Result<Task, A2AError> {
+    if immediate {
+        return project(receipt, &route.identity().context_id);
+    }
+    observe(
+        owner,
+        route,
+        receipt,
+        "Task still running. Retry with the same messageId.",
+    )
+    .await
+}
+
 // Wait on the existing admission. A transport disconnect drops only this observer.
 async fn observe(
     owner: &PeerOwner,
     route: &Route<'_>,
     mut receipt: Value,
-    wait: bool,
+    timeout_message: &'static str,
 ) -> Result<Task, A2AError> {
     let deadline = tokio::time::sleep(Duration::from_secs(12));
     tokio::pin!(deadline);
     let mut interval = Duration::from_millis(20);
-    while wait && matches!(receipt["status"].as_str(), Some("queued" | "started")) {
+    while matches!(receipt["status"].as_str(), Some("queued" | "started")) {
         tokio::select! {
             _ = owner.stopped() => return Err(refusal(Refusal::Unavailable)),
-            _ = &mut deadline => return Err(A2AError::internal("Task still running; retry with the same messageId")),
+            _ = &mut deadline => return Err(A2AError::internal(timeout_message)),
             _ = tokio::time::sleep(interval) => {}
         }
         interval = next_poll_delay(interval);

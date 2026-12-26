@@ -83,6 +83,12 @@ fn the_remote_catalog_drives_context_and_the_reasoning_menu_handles_no_efforts()
                 ..Default::default()
             },
         ];
+        assert!(reasoning::remote_level(&app, "none"));
+        assert!(!reasoning::remote_level(&app, "high"));
+        app.models.catalog[1].reasoning_efforts = vec!["high".into()];
+        assert!(!reasoning::remote_level(&app, "none"));
+        assert!(reasoning::remote_level(&app, "high"));
+        app.models.catalog[1].reasoning_efforts = vec!["none".into()];
         assert_eq!(app.context_window(), Some(32_000));
         app.models.catalog[1].context_length = Some(0);
         assert_eq!(app.context_window(), None);
@@ -114,6 +120,96 @@ fn the_remote_catalog_drives_context_and_the_reasoning_menu_handles_no_efforts()
         assert!(iced_runtime::task::into_stream(task).is_none());
         let _ = reasoning::keyboard(&mut app, &press(Named::Escape));
         assert!(app.reasoning.anchor.is_none());
+    });
+}
+
+#[test]
+fn slash_reasoning_persistent_uses_the_remote_route_and_holds_a_running_change() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        offline_remote_chat(&mut app);
+        app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+        app.models.options.reasoning_effort = Some("low".into());
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "gpt-6.3-astra".into(),
+            supported_parameters: vec!["reasoning_effort".into()],
+            reasoning_efforts: vec!["persistent".into()],
+            ..Default::default()
+        }];
+        let remote = |direct| remote::Update::snapshot(json!({
+            "messages":[],"info":{"model":"gpt-6.3-astra","direct_codex":direct},"running":true
+        }));
+        let _ = app.gateway_update(remote(false));
+        let _ = crate::slash::run(&mut app, "/reasoning persistent").unwrap();
+        assert!(app.banner.take().unwrap().error);
+        assert!(!app.chat.held.blocks_queue());
+        app.config.base_url = "http://127.0.0.1:1/v1".into();
+        let _ = app.gateway_update(remote(true));
+        app.running = true;
+        let _ = crate::slash::run(&mut app, "/reasoning high").unwrap();
+        assert!(app.banner.take().unwrap().error);
+        let _ = crate::slash::run(&mut app, "/reasoning persistent").unwrap();
+        assert_eq!(reasoning::effective(&app), "persistent");
+        assert!(app.chat.held.blocks_queue());
+        assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("low"));
+    });
+}
+
+#[test]
+fn slash_reasoning_reaches_the_remote_root_request_without_changing_local_defaults() {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let router = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+                let _ = requests.send(body);
+                async { StatusCode::BAD_REQUEST }
+            }));
+            let config = Config {
+                base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+                model: "remote-model".into(),
+                ..Default::default()
+            };
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let gateway = mercury_gateway::Gateway::start(mercury_gateway::GatewayConfig::new(&root, config.clone())).await.unwrap();
+            let origin = gateway.http_url();
+            connections::save_test_token(&root, &origin, gateway.token()).unwrap();
+            let route = remote::Route::remote(&root, &origin, "").unwrap();
+            let key = route.view_key().unwrap();
+            let conn = remote::Connection::new(root.clone(), route, config.clone());
+            let id = conn.request("session.create", json!({})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+            app.connections.config.mode = connections::Mode::Remote;
+            app.connections.config.url = origin;
+            app.chat.connection = Some(conn.clone());
+            app.chat.sid = Some(id.clone());
+            app.current = remote::remote_summary(&root, &key, &json!({"id":id}));
+            app.chat.draft_loaded = true;
+            app.config = Config { model:"local-model".into(), ..config };
+            app.models.options.reasoning_effort = Some("low".into());
+            app.models.catalog = vec![mercury_engine::models::Model {
+                id: "remote-model".into(), supported_parameters: vec!["reasoning".into()], ..Default::default()
+            }];
+            let snapshot = conn.request("session.resume", json!({"session_id":id})).await.unwrap();
+            let _ = app.gateway_update(remote::Update::snapshot(snapshot));
+            let task = crate::slash::run(&mut app, "/reasoning high").unwrap();
+            let mut stream = iced_runtime::task::into_stream(task).expect("remote settings request");
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(message) = action { let _ = app.update(message); }
+            }
+            assert_eq!(reasoning::effective(&app), "high");
+            assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("low"));
+            conn.request("prompt.submit", json!({"session_id":id,"submission_id":"effort-test","text":"hello"})).await.unwrap();
+            let body = tokio::time::timeout(std::time::Duration::from_secs(10), received.recv()).await.unwrap().unwrap();
+            assert_eq!(body["model"], "remote-model");
+            assert_eq!(body["reasoning"]["effort"], "high");
+            conn.close();
+            gateway.shutdown().await.unwrap();
+            server.abort();
+        });
     });
 }
 

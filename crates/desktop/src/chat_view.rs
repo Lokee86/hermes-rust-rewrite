@@ -126,6 +126,7 @@ pub(super) struct View {
     /// The model the remote session runs, from its last snapshot; local settings do not apply to it.
     pub remote_model: Option<String>,
     pub remote_provider_kind: Option<mercury_engine::ProviderKind>,
+    pub remote_direct_codex: bool,
     pub remote_options: mercury_engine::models::GenerationOptions,
     /// The open messaging chat's own route model, when its channel overrides the profile.
     pub remote_channel: Option<ChannelModel>,
@@ -1085,6 +1086,8 @@ impl Mercury {
         }
         let id = retry.map(|pending| pending.id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        #[cfg(feature = "prompt-history")]
+        self.profile_settings.recall.begin(&id, origin == Origin::Composer);
         self.chat.pending = Some(PendingSubmission { id: id.clone(), params: params.clone(), origin });
         self.chat.submitting = true;
         self.chat.submission_generation = self.chat.submission_generation.wrapping_add(1);
@@ -1423,6 +1426,7 @@ impl Mercury {
                     self.chat.remote_model = snapshot["info"]["model"].as_str()
                         .filter(|model| !model.is_empty()).map(str::to_owned);
                     self.chat.remote_provider_kind = serde_json::from_value(snapshot["info"]["provider_kind"].clone()).ok();
+                    self.chat.remote_direct_codex = snapshot["info"]["direct_codex"] == true;
                     self.chat.remote_options = serde_json::from_value(snapshot["info"]["generation_options"].clone()).unwrap_or_default();
                     self.chat.remote_channel = ChannelModel::parse(&snapshot["info"]["channel_model"]);
                 }
@@ -1713,6 +1717,11 @@ impl Mercury {
             self.tabs.committed(&current.id);
         }
         self.save_tabs();
+        #[cfg(feature = "prompt-history")]
+        {
+            let task = crate::profile_settings::recall_sent(self, &id, pending.params["text"].as_str());
+            self.chat.tasks.push(task);
+        }
         self.follow_submission()
     }
     fn apply_projects(&mut self, result: Result<Value, String>) {

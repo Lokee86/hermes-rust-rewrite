@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tokio::time::{Instant, sleep};
 
+pub mod plan_allowance;
 mod sign_in;
 
 pub use sign_in::{Event, Outcome, SignIn, Start, Step, cli_connected, cli_disconnect};
@@ -174,6 +175,11 @@ impl Store {
         state["grant"] = json!(crate::provider::new_grant_identity());
         self.edit(|store| { store.insert(id.into(), state); Ok(()) })
     }
+    fn identity(&self, id: &str) -> Option<String> {
+        if let Some(state) = self.read().ok()?.get(id) { return Some(grant(state)); }
+        let token = current(&self.cli_state(id)?)?;
+        Some(crate::provider::RequestCredential::borrowed(token).identity())
+    }
     /// A provider the upstream CLI signed in to (~/.hermes/auth.json), read-only.
     fn cli_state(&self, id: &str) -> Option<Value> {
         let store: Value = serde_json::from_slice(&std::fs::read(self.cli_home.as_ref()?.join("auth.json")).ok()?).ok()?;
@@ -187,9 +193,11 @@ impl Store {
 }
 fn save(id: &str, state: Value) -> Result<()> { Store::live()?.save(id, state) }
 
+const UPSTREAM_HOME_ENV: &str = "HERMES_HOME";
+
 /// The stock CLI's home, whose `auth.json` holds the sign-ins Mercury reads.
 pub fn upstream_home() -> Option<PathBuf> {
-    std::env::var_os("HERMES_HOME").map(PathBuf::from).or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join(".hermes")))
+    std::env::var_os(UPSTREAM_HOME_ENV).map(PathBuf::from).or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join(".hermes")))
 }
 fn qwen_creds_path() -> Option<PathBuf> {
     #[cfg(test)]
@@ -474,6 +482,12 @@ where
     Fut: std::future::Future<Output = Result<Value>>,
 {
     Ok(credential_from(store, id, refresh).await?.0)
+}
+
+/// The sign-in requests to `id` use now, as a digest that survives a renewal. A sign-in borrowed
+/// from the upstream CLI changes identity with its token.
+fn identity(id: &str) -> Option<String> {
+    Store::live().ok()?.identity(id)
 }
 
 pub(crate) async fn request_credential(id: &'static str) -> Result<crate::provider::RequestCredential> {
@@ -1402,6 +1416,32 @@ pub(super) mod tests {
         let latest = store.read().unwrap();
         assert!(version.grant == grant(&latest[id]));
         assert!(version.generation != GrantVersion::read(&latest[id]).generation);
+    }
+
+    #[tokio::test]
+    async fn an_identity_follows_the_sign_in_and_matches_the_credential_a_request_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = temp_store(dir.path());
+        let id = "managed-fixture";
+        let never = |_: String, _: Value| async { panic!("unexpected credential exchange") };
+        assert_eq!(store.identity(id), None);
+
+        cli_sign_in(dir.path(), now() + 3600);
+        let cli = json!({"providers":{(id):{"tokens":{"access_token":"cli","refresh_token":"r"},"expires_at":now() + 3600}}});
+        std::fs::write(dir.path().join("cli/auth.json"), cli.to_string()).unwrap();
+        let (token, version) = credential_from(&store, id, never).await.unwrap();
+        assert!(version.is_none());
+        let borrowed = crate::provider::RequestCredential::borrowed(token).identity();
+        assert_eq!(store.identity(id), Some(borrowed.clone()));
+
+        store.save(id, json!({"access_token":"old","refresh_token":"r-1","expires_at":now() - 1})).unwrap();
+        let signed_in = store.identity(id).unwrap();
+        assert_ne!(signed_in, borrowed, "a sign-in here is used before the borrowed one");
+        let (_, version) = credential_from(&store, id, |_, _| async { Ok(renewed()) }).await.unwrap();
+        assert_eq!(version.unwrap().grant, signed_in);
+        assert_eq!(store.identity(id), Some(signed_in.clone()), "a renewal is the same sign-in");
+        store.save(id, renewed()).unwrap();
+        assert_ne!(store.identity(id), Some(signed_in), "signing in again is another one");
     }
 
     #[tokio::test]

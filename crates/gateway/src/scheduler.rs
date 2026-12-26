@@ -1323,7 +1323,7 @@ mod tests {
                 quiet_chat = Some(chat.clone());
                 assert_eq!(transcript(&chat, &view.history, Some(&view.authority)), rows);
                 drop(view);
-                let page = stored_transcript_page(&chat, &json!({}), &session).unwrap();
+                let page = stored_transcript_page(&gateway.shared.library, &chat, &json!({}), &session).unwrap();
                 assert_eq!(page["count"], 2);
                 for key in ["role", "row_id", "message_id", "display_kind", "text", "turn_status"] {
                     assert_eq!(page["messages"][1][key], rows[1][key], "{key}");
@@ -1455,7 +1455,7 @@ mod tests {
             assert_eq!(rows[3]["text"], "[SILENT]", "the steered reply is interactive delivery");
             assert_eq!(rows[3]["display_kind"], Value::Null, "{rows:?}");
         }
-        let page = stored_transcript_page(&chat, &json!({}), &session).unwrap();
+        let page = stored_transcript_page(&gateway.shared.library, &chat, &json!({}), &session).unwrap();
         assert_eq!(page["messages"][1]["display_kind"], "hidden", "{page:?}");
         assert_eq!(page["messages"][3]["text"], "[SILENT]");
         gateway.shutdown().await.unwrap();

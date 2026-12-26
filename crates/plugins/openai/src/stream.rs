@@ -81,7 +81,10 @@ impl Observer {
         }
     }
 
-    fn data(&mut self, value: Value) {
+    fn data(&mut self, mut value: Value) {
+        if self.usage && value["object"] == "chat.completion.chunk" && value.get("usage").is_none() {
+            value["usage"] = Value::Null;
+        }
         self.queue
             .push_back(Event::default().data(value.to_string()));
     }

@@ -20,7 +20,7 @@ pub use import::{
     Disposition, UpstreamArchive, UpstreamHistory, UpstreamMessage, UpstreamSession, ImportPreview,
     BatchImportReport, ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_upstream_profile, upstream_archive_path,
 };
-pub use branches::BranchOrigin;
+pub use branches::{BranchBusy, BranchOrigin};
 pub use catalog_snapshot::CatalogSnapshot;
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
 pub use lifecycle::{ArchiveFilter, DeletionArchive, DeletionGuard, GuardedDeletion, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
@@ -582,6 +582,7 @@ impl Library {
             if let Some(count) = count.filter(|count| *count > 0) {
                 history.rewind(count);
             }
+            branches::ensure_settled(&history)?;
             let title = title
                 .map(normalize_title)
                 .filter(|title| !title.is_empty())

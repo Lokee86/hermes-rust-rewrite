@@ -48,6 +48,12 @@ impl Drop for ScreenSocket {
 pub(super) enum Event { Attached(Input), Frame(image::Handle, u32, u32), Ended(String) }
 
 #[derive(Clone, Debug)]
+pub(super) enum Control {
+    TakeOver,
+    HandBack { epoch: u64, force: bool },
+}
+
+#[derive(Clone, Debug)]
 pub(super) enum Action {
     Tick,
     Looked(PathBuf, Result<Snapshot, String>),
@@ -58,8 +64,7 @@ pub(super) enum Action {
     CloseLive,
     Reconnect,
     Stream(u64, Event),
-    TakeOver,
-    HandBack(bool),
+    Control(u64, Control),
     Leased(PathBuf, String, Result<Lease, String>),
     Pointer(u16, u16),
     Button(u8, bool),
@@ -362,14 +367,13 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 Event::Ended(reason) => { live.input = None; live.lost = Some(reason); }
             }
         }
-        Action::TakeOver | Action::HandBack(_) => {
-            let Some(live) = &state.live else { return Task::none() };
+        Action::Control(generation, change) => {
+            let Some(live) = state.live.as_ref().filter(|live| live.generation == generation) else { return Task::none() };
             let (viewer, home) = (state.viewer.clone(), live.home.clone());
             let (for_viewer, at) = (viewer.clone(), home.clone());
-            return Task::perform(blocking(move || match action {
-                Action::TakeOver => lease::acquire(&home, &viewer, "take over"),
-                Action::HandBack(force) => lease::release(&home, &viewer, force),
-                _ => unreachable!("only lease actions reach here"),
+            return Task::perform(blocking(move || match change {
+                Control::TakeOver => lease::acquire(&home, &viewer, "take over"),
+                Control::HandBack { epoch, force } => lease::release_observed(&home, &viewer, epoch, force),
             }.map_err(|e| format!("{e:#}"))), move |r| act(Action::Leased(at.clone(), for_viewer.clone(), r)));
         }
         Action::Leased(home, viewer, result) => {
@@ -514,18 +518,20 @@ pub(super) fn pane(app: &Mercury) -> Option<Element<'_, Message>> {
     let snapshot = state.snapshot(&live.home);
     let holding = state.holding(&live.home);
     let other = snapshot.is_some_and(|s| s.lease.human() && !holding);
-    let running = snapshot.is_some_and(|s| s.status.running);
     let who = if holding { tr("You are in control") } else if other { tr("Another viewer is in control") } else { tr("Agent is in control") };
     let mut head = row![
         text(crate::tr_format!("{} · Screen", "{} · 屏幕", "{} · 螢幕", live.name)).size(18).font(ui::medium()),
         text(line(state, snapshot)).size(12).font(mono()).color(roles::ink(dark, 0.6)),
         Space::new().width(Fill),
     ].spacing(12).align_y(Alignment::Center);
-    if running {
+    if let Some(shown) = snapshot.filter(|s| s.status.running) {
+        // Bind the button to the pane and lease the operator actually saw.
+        let control = |change| Some(act(Action::Control(live.generation, change)));
+        let hand_back = |force| control(Control::HandBack { epoch: shown.lease.epoch, force });
         head = head.push(text(who).size(12).color(if holding { roles::danger(dark) } else { roles::ink(dark, 0.6) }));
-        head = head.push(if holding { action_button(tr("Hand back"), Some(act(Action::HandBack(false))), dark, true) }
-            else if other { action_button(tr("Hand back (force)"), Some(act(Action::HandBack(true))), dark, false) }
-            else { action_button(tr("Take over"), Some(act(Action::TakeOver)), dark, true) });
+        head = head.push(if holding { action_button(tr("Hand back"), hand_back(false), dark, true) }
+            else if other { action_button(tr("Hand back (force)"), hand_back(true), dark, false) }
+            else { action_button(tr("Take over"), control(Control::TakeOver), dark, true) });
         head = head.push(action_button(tr("Stop"), (!state.busy).then_some(act(Action::Stop)), dark, false));
     }
     head = head.push(action_button(tr("Close"), Some(act(Action::CloseLive)), dark, false));

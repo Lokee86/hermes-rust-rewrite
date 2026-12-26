@@ -12,6 +12,7 @@ name = "status_report_environment"
 harness = false
 
 [features]
+prompt-history = ["dep:mercury-local-prompt-history-plugin"]
 openai-server = ["dep:mercury-openai-plugin"]
 a2a = ["dep:mercury-a2a-plugin"]
 acp = ["dep:mercury-acp-plugin"]
@@ -25,6 +26,7 @@ reliquary = ["mercury-gateway-core/reliquary", "dep:mercury-reliquary-plugin"]
 timeline = ["dep:mercury-timeline-plugin", "dep:mercury-engine", "dep:serde_json"]
 
 [dependencies]
+mercury-local-prompt-history-plugin = { path = "../plugins/prompt-history", optional = true }
 mercury-openai-plugin = { path = "../plugins/openai", optional = true }
 mercury-a2a-plugin = { path = "../plugins/a2a", optional = true }
 mercury-acp-plugin = { path = "../plugins/acp", optional = true }

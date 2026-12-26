@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::atomic::AtomicI64;
 use crate::provider::responses_reasoning::{
-    self, check_input_deadline, enable_persistent, expired_message, is_timing, latest_deadline, parse_deadline,
+    self, check_input_deadline, enable_persistent, expired_message, is_timing, turn_deadline, parse_deadline,
     persistent_model, persistent_reasoning, timing_item, timing_items,
 };
 
@@ -116,18 +116,33 @@ fn deadlines_parse_absolute_utc_and_expire_at_the_cutoff() {
     assert_eq!(parse_deadline("2026-12-20T14:00:00+02:00"), Some(rfc));
     assert!(parse_deadline("not a deadline").is_none());
     let input = json!([
-        {"type":"reasoning_deadline","id":"old","deadline":"2026-12-19 12:00:00 UTC"},
         {"type":"message","role":"user","content":"x"},
         {"type":"reasoning_deadline","id":"new","deadline":DEADLINE}
     ]);
-    assert_eq!(latest_deadline(input.as_array().unwrap()), Some(rfc));
+    assert_eq!(turn_deadline(input.as_array().unwrap()), Some(rfc));
     assert!(check_input_deadline(&input, rfc - 1).is_ok());
     assert!(check_input_deadline(&input, rfc).is_err());
     assert!(check_input_deadline(&input, rfc + 1).is_err());
     assert!(check_input_deadline(&json!("not an array"), rfc).is_ok());
     assert!(check_input_deadline(&json!([]), rfc).is_ok());
+    for later in [NEXT_DEADLINE, "unreadable"] {
+        let mut replay = input.clone();
+        replay.as_array_mut().unwrap().extend([
+            json!({"type":"function_call_output","call_id":"lookup","output":"ok"}),
+            json!({"type":"message","role":"user","content":"steer"}),
+            json!({"type":"reasoning_deadline","id":"next","deadline":later}),
+        ]);
+        assert_eq!(turn_deadline(replay.as_array().unwrap()), Some(rfc));
+        assert!(check_input_deadline(&replay, rfc).is_err());
+    }
+    let shorter = json!([
+        {"type":"reasoning_deadline","id":"original","deadline":NEXT_DEADLINE},
+        {"type":"reasoning_deadline","id":"tighter","deadline":DEADLINE}
+    ]);
+    assert!(check_input_deadline(&shorter, rfc - 1).is_ok());
+    assert!(check_input_deadline(&shorter, rfc).is_err());
     let unreadable = json!([{"type":"reasoning_deadline","id":"new","deadline":"later"}]);
-    assert_eq!(latest_deadline(unreadable.as_array().unwrap()), None);
+    assert_eq!(turn_deadline(unreadable.as_array().unwrap()), None);
     assert!(check_input_deadline(&unreadable, rfc).is_ok());
 }
 
@@ -247,6 +262,7 @@ async fn an_expired_continuation_stops_through_the_722_error_without_sending() {
         async move {
             seen.fetch_add(1, Ordering::SeqCst);
             let mut out = timing_output(DEADLINE);
+            out.push(json!({"type":"reasoning_deadline","id":"rd_later","deadline":NEXT_DEADLINE}));
             out.push(json!({"type":"function_call","call_id":"call_lookup","name":"read_file","arguments":"{}"}));
             completed(out)
         }
@@ -430,6 +446,8 @@ fn a_new_user_turn_drops_old_timing_items_and_keeps_its_own_across_compaction() 
     let timing = timing_types_in(&body["input"]);
     assert_eq!(timing.iter().map(|item| item["id"].as_str().unwrap()).collect::<Vec<_>>(), ["rd_2","ctr_1","cc_1","cco_1"]);
     assert_eq!(timing[0]["deadline"], NEXT_DEADLINE);
+    assert!(check_input_deadline(&body["input"], parse_deadline(DEADLINE).unwrap()).is_ok(),
+        "the previous turn's expired deadline cannot block a new turn");
     history.summary = Some(crate::history::Summary { through: 1, text: "Earlier work".into(), compressions: 1 });
     let body = provider.stream_body(&conversation_messages(&history, directory, Some(&route)).unwrap(), &tools()).unwrap();
     let timing = timing_types_in(&body["input"]);

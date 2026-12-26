@@ -191,7 +191,17 @@ fn bundled() -> Vec<Row> { parse(include_bytes!("../../assets/catalog/plugins.js
 /// The newest catalog this profile has: the last fetched copy, else the bundled one, without
 /// the plugins the catalog has since withdrawn or that do not run on this system.
 pub fn catalog(root: &Path) -> Vec<Row> {
-    let withdrawn = status(root).withdrawn;
+    available(root, status(root))
+}
+
+/// An import review must not treat unreadable withdrawal records as approval.
+/// A new profile with no update history can still review the bundled catalog.
+pub fn catalog_for_review(root: &Path) -> Result<Vec<Row>> {
+    Ok(available(root, read_status(root)?))
+}
+
+fn available(root: &Path, status: Status) -> Vec<Row> {
+    let withdrawn = status.withdrawn;
     let rows = cached(root).map(|table| table.rows).unwrap_or_else(bundled);
     rows.into_iter().filter(|row| row.runs_here() && !withdrawn.iter().any(|gone| gone.name == row.name)).collect()
 }
@@ -207,7 +217,15 @@ fn store_catalog(root: &Path, gz: &[u8]) -> Result<Vec<Row>> {
 }
 
 pub fn status(root: &Path) -> Status {
-    fs::read(status_path(root)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    read_status(root).unwrap_or_default()
+}
+
+fn read_status(root: &Path) -> Result<Status> {
+    match fs::read(status_path(root)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Status::default()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub fn save_status(profile: &(impl ProfileTarget + ?Sized), status: &Status) -> Result<()> {
@@ -639,6 +657,31 @@ mod tests {
         assert_eq!(withdrawn, [Withdrawn { name: "renamed".into(), reason: "Install notes instead.".into() }]);
         assert!(parse_live(b"<html>").is_err());
         assert!(parse_live(&live(serde_json::json!([]), serde_json::json!([]))).is_err(), "an empty catalog never replaces the cached one");
+    }
+
+    #[test]
+    fn review_distinguishes_a_new_profile_from_unreadable_withdrawal_records() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let fresh = catalog_for_review(root).unwrap();
+        assert!(!fresh.is_empty());
+        let hidden = fresh[0].name.clone();
+        let record = Status {
+            withdrawn: vec![Withdrawn { name: hidden.clone(), reason: String::new() }],
+            ..Default::default()
+        };
+        save_status(root, &record).unwrap();
+        assert_eq!(status(root), record);
+        assert!(!catalog_for_review(root).unwrap().iter().any(|row| row.name == hidden));
+        fs::write(status_path(root), "{").unwrap();
+        assert!(catalog_for_review(root).is_err());
+        assert_eq!(status(root), Status::default());
+        assert_eq!(catalog(root), fresh);
+        // An I/O error must not look like a profile without a status file.
+        fs::remove_file(status_path(root)).unwrap();
+        fs::create_dir(status_path(root)).unwrap();
+        assert!(catalog_for_review(root).is_err());
+        assert!(status_path(root).is_dir());
     }
 
     #[test]

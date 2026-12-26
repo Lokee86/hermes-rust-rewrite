@@ -3,7 +3,16 @@ use super::*;
 const BOTH: [Protocol; 2] = [Protocol::Chat, Protocol::Responses];
 
 async fn frames(protocol: Protocol, states: impl IntoIterator<Item = Value>) -> Vec<Value> {
+    frames_with_usage(protocol, states, false).await
+}
+
+async fn frames_with_usage(
+    protocol: Protocol,
+    states: impl IntoIterator<Item = Value>,
+    usage: bool,
+) -> Vec<Value> {
     let mut stream = Observer::new(protocol, "test".into());
+    stream.usage = usage;
     for mut state in states {
         if state["segment_ends"].is_null() {
             state["segment_ends"] = json!([]);
@@ -32,6 +41,28 @@ async fn frames(protocol: Protocol, states: impl IntoIterator<Item = Value>) -> 
             }
         })
         .collect()
+}
+
+#[tokio::test]
+async fn chat_usage_is_null_until_the_optional_empty_choices_chunk() {
+    let usage = json!({"prompt_tokens":2,"completion_tokens":1,"total_tokens":3});
+    let states = [
+        json!({"delta":"Hi"}),
+        json!({"status":"completed","text":"Hi","usage":usage}),
+    ];
+    let plain = frames(Protocol::Chat, states.clone()).await;
+    assert!(plain.iter().all(|frame| frame.get("usage").is_none()));
+    let output = frames_with_usage(Protocol::Chat, states, true).await;
+    let [role, text, stop, totals, done] = output.as_slice() else {
+        panic!("unexpected event sequence: {output:?}");
+    };
+    for chunk in [role, text, stop] {
+        assert_eq!(chunk.get("usage"), Some(&Value::Null));
+    }
+    assert_eq!(stop["choices"][0]["finish_reason"], "stop");
+    assert_eq!(totals["choices"], json!([]));
+    assert_eq!(totals["usage"], usage);
+    assert_eq!(done, "[DONE]");
 }
 
 fn chunks(frames: &[Value]) -> Vec<&str> {

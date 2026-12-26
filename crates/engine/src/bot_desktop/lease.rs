@@ -135,7 +135,14 @@ pub fn release(home: &Path, viewer: &str, force: bool) -> Result<Lease> {
 
 /// Release a completed takeover after its view closed, if the same acquisition is still active.
 pub fn release_after_close(home: &Path, viewer: &str, epoch: u64) -> Result<Lease> {
+    release_observed(home, viewer, epoch, false)
+}
+
+/// Hand back the acquisition shown in a live pane. Force overrides ownership,
+/// never the epoch. A stale action returns the current lease for the next view.
+pub fn release_observed(home: &Path, viewer: &str, epoch: u64, force: bool) -> Result<Lease> {
     change(home, |lease| {
-        Ok((lease.epoch == epoch && lease.held_by(viewer)).then(Lease::default))
+        let allowed = lease.human() && (force || lease.held_by(viewer));
+        Ok((lease.epoch == epoch && allowed).then(Lease::default))
     })
 }

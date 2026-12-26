@@ -37,6 +37,58 @@ impl Peer {
     }
 }
 
+impl Peer {
+    fn history_owner(&self) -> bool {
+        self.canonical && self.local_native && !self.scoped()
+            && self.peer_route().is_none() && self.member.is_none()
+    }
+}
+
+impl Shared {
+    pub(crate) fn history_methods(&self, peer: &Peer) -> &'static [&'static str] {
+        if peer.history_owner()
+            && self.prompt_history.and_then(|p| (p.consent)(self.library.root())).is_some()
+        {
+            &["prompt.history.list", "prompt.history.add"]
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) async fn history_method(&self, method: &str, params: &Value, peer: &Peer) -> RpcResult {
+        if !peer.history_owner() {
+            return Err(RpcError::new(4403, "permission_denied", "Private profile owner required"));
+        }
+        let unavailable = || RpcError::new(-32601, "method_not_found", "Prompt recall unavailable");
+        let plugin = self.prompt_history.ok_or_else(unavailable)?;
+        let root = self.library.root().to_owned();
+        let consent = (plugin.consent)(&root).ok_or_else(unavailable)?;
+        let adding = method == "prompt.history.add";
+        let valid = |key: &str| matches!(key, "profile" | "profile_id" | "generation")
+            || (adding && key == "text");
+        if !params.as_object().is_some_and(|obj| obj.keys().all(|key| valid(key))) {
+            return Err(RpcError::invalid("Unexpected prompt history parameter"));
+        }
+        if let Some(generation) = params.get("generation")
+            && generation.as_str() != Some(&consent.to_string())
+        {
+            return Err(unavailable());
+        }
+        let prompt = adding.then(|| required_string(params, "text").map(str::to_owned)).transpose()?;
+        let _admission = self.admit_operation()?;
+        tokio::task::spawn_blocking(move || {
+            if let Some(text) = prompt {
+                let ok = (plugin.add)(&root, consent, &text)
+                    .map_err(|_| RpcError::invalid("Prompt could not be recorded"))?;
+                Ok(json!({"ok":ok}))
+            } else {
+                let entries = (plugin.list)(&root, consent).map_err(|_| unavailable())?;
+                Ok(json!({"entries":entries}))
+            }
+        }).await.map_err(RpcError::internal)?
+    }
+}
+
 fn mutates_plugins(method: &str, params: &Value) -> bool {
     let action = crate::teams::actions::trimmed_action(params, "action")
         .filter(|action| !action.is_empty())

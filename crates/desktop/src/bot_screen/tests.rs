@@ -87,6 +87,58 @@ fn with_controlled_screen(test: impl FnOnce(&mut Mercury, &mut SendMouse<'_>)) {
     });
 }
 
+#[tokio::test]
+async fn queued_screen_controls_stay_with_the_pane_and_takeover_that_requested_them() {
+    use iced::futures::StreamExt;
+    use iced_runtime::task::into_stream;
+
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
+    let (mut app, _boot) = Mercury::new();
+    let home = app.library.as_ref().unwrap().root().join("queue-fixture");
+    let _ = update(&mut app, Action::OpenLive("fixture".into(), home.clone()));
+    let generation = app.bot_screen.live.as_ref().unwrap().generation;
+    let first = lease::acquire(&home, "first", "initial").unwrap();
+    let force = Action::Control(
+        generation,
+        Control::HandBack {
+            epoch: first.epoch,
+            force: true,
+        },
+    );
+    let mut queued = into_stream(update(&mut app, force)).unwrap();
+
+    // Poll the desktop worker only after another viewer took over.
+    lease::release(&home, "first", false).unwrap();
+    let second = lease::acquire(&home, "second", "replacement").unwrap();
+    let Some(iced_runtime::Action::Output(Message::BotScreen(Action::Leased(
+        at,
+        viewer,
+        Ok(current),
+    )))) = queued.next().await
+    else {
+        panic!("expected the current lease");
+    };
+    assert_eq!(at, home);
+    assert_eq!(viewer, app.bot_screen.viewer());
+    assert!(current.held_by("second"));
+    assert_eq!(current.epoch, second.epoch);
+    assert!(lease::get(&home).held_by("second"));
+
+    let _ = update(&mut app, Action::Reconnect);
+    let stale = Action::Control(
+        generation,
+        Control::HandBack {
+            epoch: second.epoch,
+            force: true,
+        },
+    );
+    assert!(into_stream(update(&mut app, stale)).is_none());
+    let take = Action::Control(generation, Control::TakeOver);
+    assert!(into_stream(update(&mut app, take)).is_none());
+}
+
 fn moved(at: Point) -> mouse::Event {
     mouse::Event::CursorMoved { position: at }
 }

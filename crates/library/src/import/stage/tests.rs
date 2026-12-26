@@ -39,10 +39,6 @@ fn persona_notes_and_skills_arrive_and_skills_wait_for_review() {
     );
     let references = fixture.root.join("skills/ops/deploy-check/references");
     write(&references.join("a/b/c/deep.md"), "Four folders down.\n");
-    write(
-        &references.join("a/b/c/d/deeper.md"),
-        "Too deep to carry.\n",
-    );
     let directory = tempfile::tempdir().unwrap();
     let library = Library::open(directory.path().join("mercury")).unwrap();
 
@@ -310,6 +306,40 @@ fn disabled_skills_accept_one_name_or_a_stringified_list() {
             .unwrap();
         assert_eq!(item.disposition, Disposition::Skip, "{disabled}");
     }
+}
+
+#[test]
+fn a_deep_reference_cannot_be_omitted_from_review_or_an_existing_skill_comparison() {
+    let fixture = profile();
+    let guide = fixture.root.join("skills/ops/deploy-check");
+    write(&guide.join("SKILL.md"), SKILL);
+    let directory = tempfile::tempdir().unwrap();
+    let library = Library::open(directory.path().join("mercury")).unwrap();
+    let store = Store::new(library.root());
+
+    let check_pending = || {
+        let report = import(&library, &fixture.root);
+        assert!(report.reviews.is_empty());
+        assert!(!report.copied.iter().any(|item| item.label == "ops/deploy-check"));
+        assert!(report.pending.iter().any(|item| {
+            item.label == "ops/deploy-check" && item.reason.contains("four folder levels")
+        }));
+    };
+    let deep = guide.join("references/a/b/c/d/notes.md");
+    write(&deep, "Keep this reference.");
+    check_pending();
+    assert!(store.reviews().unwrap().is_empty());
+
+    let shallow = guide.join("references/a/b/c/notes.md");
+    fs::rename(&deep, &shallow).unwrap();
+    fs::remove_dir(deep.parent().unwrap()).unwrap();
+    let report = import(&library, &fixture.root);
+    let review = &report.reviews[0].1;
+    store.resolve(&review.id, &review.revision, true).unwrap();
+    write(&deep, "Additional local material.");
+    check_pending();
+    assert_eq!(store.read_snapshot("deploy-check").unwrap().files.len(), 2);
+    assert_eq!(fs::read_to_string(deep).unwrap(), "Additional local material.");
 }
 
 #[test]

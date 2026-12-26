@@ -298,6 +298,16 @@ impl Connection {
     }
     pub fn close(&self) { self.stop.cancel(); self.client.close(); }
     pub fn is_open(&self) -> bool { self.client.connection_state() == ConnectionState::Open }
+    #[cfg(feature = "prompt-history")]
+    pub(super) fn recall_socket(&self) -> tokio::sync::watch::Receiver<ConnectionState> {
+        self.client.watch_state()
+    }
+    /// History is bound to this private socket. Never reconnect or retry it on another route.
+    #[cfg(feature = "prompt-history")]
+    pub(super) async fn recall_request(&self, method: &str, params: Value) -> Option<Value> {
+        if !matches!(self.route, Route::Local) { return None; }
+        self.ask_open(method, params).await.ok()
+    }
     /// Ask over the socket this connection already holds. Unlike `request`, a closed socket is
     /// refused rather than dialed: reading a machine's version must never wake it.
     pub async fn ask_open(&self, method: &str, params: Value) -> Result<Value, String> {

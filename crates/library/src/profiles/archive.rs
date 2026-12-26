@@ -18,6 +18,8 @@ fn desktop_state(name: &std::ffi::OsStr) -> bool {
         "mercury-handoff.lock",
         "desktop-running.json",
         "desktop-recovery.json",
+        ".mercury-prompt-recall",
+        ".mercury-prompt-recall.lock",
     ]
     .iter()
     .any(|local| name.eq_ignore_ascii_case(local))
@@ -34,7 +36,7 @@ pub(super) fn desktop_entry(member: &Path) -> bool {
     member.file_name().is_some_and(desktop_state) && member.parent().is_some_and(profile_root)
 }
 
-/// Old archives may carry links queued before the backup was made.
+/// Old archives may carry queued links or opt-in state from another device.
 pub(super) fn remove_device_state(home: &Path, top_level: bool) -> Result<()> {
     for entry in fs::read_dir(home)? {
         let entry = entry?;
@@ -524,6 +526,8 @@ mod tests {
             "mercury-handoff.lock",
             "desktop-running.json",
             "desktop-recovery.json",
+            ".mercury-prompt-recall",
+            ".mercury-prompt-recall.lock",
         ];
         let nested = "profiles/bot/profiles/child";
         let user_folder = "project/profiles/example";
@@ -559,7 +563,7 @@ mod tests {
             );
         }
 
-        // A profile saved by an older writer can still contain pending links.
+        // Older archives may contain queued links and another owner's recall consent.
         let old = source.path().join("old.tar.gz");
         assert!(
             Command::new("tar")

@@ -494,6 +494,46 @@ def register(ctx):
 }
 
 #[test]
+fn tool_results_with_an_error_key_keep_is_error_false() {
+    let (_fixture, mut host) = launch_plugin(r#"
+from tools.registry import tool_error
+
+def check(args):
+    if "raise" in args:
+        raise RuntimeError(args["raise"])
+    if "error" in args:
+        return tool_error(args["error"], retry=False)
+    return args["payload"]
+
+def register(ctx):
+    ctx.register_tool("check", "legacy", {"name":"check", "parameters":{"type":"object"}}, check)
+"#, false);
+    let init = host.request("initialize", json!({}));
+    assert!(init["result"].is_object(), "{init}");
+    let mut call = |args: Value| host.request("tools/call", json!({"name":"check","arguments":args}));
+    let text = |reply: &Value| reply["result"]["content"][0]["text"].as_str().unwrap().to_owned();
+
+    let declined = call(json!({"payload": {"ok": false, "error": "No board matches 'zzz'"}}));
+    assert_eq!(declined["result"]["isError"], false, "{declined}");
+    assert_eq!(serde_json::from_str::<Value>(&text(&declined)).unwrap(),
+        json!({"ok": false, "error": "No board matches 'zzz'"}));
+
+    let failed = call(json!({"error": "invalid board"}));
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    let plain = call(json!({"payload": text(&failed)}));
+    assert_eq!(plain["result"]["isError"], false, "{plain}");
+    assert_eq!(text(&plain), text(&failed));
+    assert_eq!(serde_json::from_str::<Value>(&text(&failed)).unwrap(),
+        json!({"error": "invalid board", "retry": false}));
+
+    let raised = call(json!({"raise": "board exploded"}));
+    assert_eq!(raised["result"]["isError"], true, "{raised}");
+    assert!(text(&raised).contains("board exploded"), "{raised}");
+
+    host.expect_exit();
+}
+
+#[test]
 fn legacy_helpers_preserve_a_plugins_own_tools_package() {
     let dir = tempfile::tempdir().unwrap();
     let plugin = dir.path().join("fixture");

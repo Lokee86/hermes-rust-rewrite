@@ -3,7 +3,7 @@ use a2a::error_code;
 use mercury_gateway_core::{GatewayConfig, GatewayHost, client::GatewayClient};
 use reqwest::RequestBuilder;
 use std::{fs, net::SocketAddr, path::Path};
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 
 #[test]
 fn only_one_well_formed_bearer_without_an_origin_can_select_a_binding() {
@@ -42,13 +42,17 @@ fn only_one_well_formed_bearer_without_an_origin_can_select_a_binding() {
     }
 }
 
-async fn model() -> (SocketAddr, JoinHandle<()>) {
-    async fn complete(Json(request): Json<Value>) -> impl IntoResponse {
+async fn model(started: mpsc::UnboundedSender<()>) -> (SocketAddr, JoinHandle<()>) {
+    async fn complete(
+        axum::extract::State(started): axum::extract::State<mpsc::UnboundedSender<()>>,
+        Json(request): Json<Value>,
+    ) -> impl IntoResponse {
         let prompt = &request["messages"].as_array().unwrap().last().unwrap()["content"];
         if prompt
             .as_str()
             .is_some_and(|text| text.contains("hold-for-cancel"))
         {
+            started.send(()).unwrap();
             // Keep this request open until the gateway drops it on interruption.
             std::future::pending::<()>().await;
         }
@@ -61,7 +65,9 @@ async fn model() -> (SocketAddr, JoinHandle<()>) {
     }
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
-    let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(complete));
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(complete))
+        .with_state(started);
     (
         address,
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
@@ -191,7 +197,7 @@ fn delivery() -> Value {
         "tenant":"team", "metadata":{"skillId":"chat"},
         "message":{
             "messageId":"client-message", "role":"ROLE_USER", "contextId":"ctx",
-            "parts":[{"text":"first","mediaType":"text/plain"},{"text":"second"}],
+            "parts":[{"text":"first","mediaType":"text/plain","metadata":{"source":"test"}},{"text":"second"}],
             "referenceTaskIds":[]
         },
         "configuration":{"historyLength":0, "acceptedOutputModes":["text/plain"]}
@@ -271,6 +277,35 @@ async fn check_dispatch(request: &RequestBuilder) {
     .await;
 }
 
+// Reuse the same message ID for the good request in check_task. A refused
+// part must not reserve the ID or return a receipt for different content.
+async fn check_text_parts(request: &RequestBuilder) {
+    use error_code::{CONTENT_TYPE_NOT_SUPPORTED, INVALID_PARAMS};
+
+    for parts in [
+        json!([{"text":"first"}, {"text":"second","url":"https://example.invalid/"}]),
+        json!([{"text":"x","raw":"eA=="}]),
+        json!([{"data":{"other":true},"text":"x"}]),
+        json!([{"text":"x","mediaType":["text/plain"]}]),
+        json!([{"url":"https://example.invalid/"}]),
+    ] {
+        let mut params = delivery();
+        params["message"]["parts"] = parts;
+        reject(request, "SendMessage", params, CONTENT_TYPE_NOT_SUPPORTED).await;
+    }
+    for parts in [
+        json!([]),
+        json!(null),
+        json!([{"text":12}]),
+        json!([{"text":""}]),
+        json!([{"text":"first"},{"text":" \n"}]),
+    ] {
+        let mut params = delivery();
+        params["message"]["parts"] = parts;
+        reject(request, "SendMessage", params, INVALID_PARAMS).await;
+    }
+}
+
 async fn check_task(request: &RequestBuilder) -> Value {
     let sent = call(request, "SendMessage", delivery()).await;
     let task = &sent["result"]["task"];
@@ -309,17 +344,27 @@ async fn check_task(request: &RequestBuilder) -> Value {
     lookup
 }
 
-async fn check_cancellation(request: &RequestBuilder) {
+async fn check_cancellation(request: &RequestBuilder, started: &mut mpsc::UnboundedReceiver<()>) {
     let mut pending = delivery();
     pending["message"]["messageId"] = json!("pending-message");
     pending["message"]["parts"] = json!([{"text":"hold-for-cancel"}]);
-    pending["configuration"]["returnImmediately"] = json!(true);
-    let sent = call(request, "SendMessage", pending).await;
+    let before = {
+        // Keep the blocking exchange alive until a second observer sees the running task.
+        let blocking = call(request, "SendMessage", pending.clone());
+        tokio::pin!(blocking);
+        tokio::select! {
+            reply = &mut blocking => panic!("early reply {reply}"),
+            event = started.recv() => event.unwrap(),
+            _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("missing dispatch"),
+        }
+        pending["configuration"]["returnImmediately"] = json!(true);
+        call(request, "SendMessage", pending.clone()).await
+    };
+    // Disconnect, recover the same task and cancel it.
+    let sent = call(request, "SendMessage", pending.clone()).await;
     let task = &sent["result"]["task"];
-    assert!(matches!(
-        task["status"]["state"].as_str(),
-        Some("TASK_STATE_SUBMITTED" | "TASK_STATE_WORKING")
-    ));
+    assert_eq!(task["id"], before["result"]["task"]["id"]);
+    assert_eq!(task["status"]["state"], "TASK_STATE_WORKING");
     let lookup = json!({"id":task["id"].as_str().unwrap()});
     let cancelled = call(request, "CancelTask", lookup.clone()).await;
     assert_eq!(cancelled["result"]["id"], task["id"]);
@@ -329,13 +374,16 @@ async fn check_cancellation(request: &RequestBuilder) {
     );
     let found = call(request, "GetTask", lookup).await;
     assert_eq!(found["result"], cancelled["result"]);
+    let replay = call(request, "SendMessage", pending).await;
+    assert_eq!(replay["result"]["task"], cancelled["result"]);
 }
 
 #[tokio::test]
 async fn profile_serves_only_tasks_on_its_assigned_route() {
     let home = tempfile::tempdir().unwrap();
     let token = "t".repeat(32);
-    let (address, server) = model().await;
+    let (started, mut dispatches) = mpsc::unbounded_channel();
+    let (address, server) = model(started).await;
     let host = GatewayHost::bind(([127, 0, 0, 1], 0).into()).await.unwrap();
     let (base, owner, session) = assigned_profile(&host, home.path(), address, &token).await;
     let http = reqwest::Client::builder()
@@ -350,8 +398,9 @@ async fn profile_serves_only_tasks_on_its_assigned_route() {
     let request = http.post(url).bearer_auth(&token);
     check_envelopes(&request).await;
     check_dispatch(&request).await;
+    check_text_parts(&request).await;
     let task = check_task(&request).await;
-    check_cancellation(&request).await;
+    check_cancellation(&request, &mut dispatches).await;
 
     owner
         .request("session.resume", json!({"session_id":session}))
@@ -370,5 +419,9 @@ async fn profile_serves_only_tasks_on_its_assigned_route() {
     )
     .await;
     assert!(host.stop_profile(home.path()).await.unwrap());
+    assert!(
+        dispatches.is_empty(),
+        "retry dispatched a second model call"
+    );
     server.abort();
 }

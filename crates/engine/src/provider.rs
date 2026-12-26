@@ -1196,6 +1196,10 @@ impl std::fmt::Display for ProviderFailure {
 }
 impl std::error::Error for ProviderFailure {}
 
+pub(crate) fn is_persistent_model(model: &str) -> bool {
+    responses_reasoning::persistent_model(model)
+}
+
 pub(crate) fn messages_have_pdf(messages: &[Value]) -> bool {
     messages.iter().any(|message| message["tool_media"]["parts"].as_array().is_some_and(|parts|
         parts.iter().any(|part| part["mime"] == "application/pdf")))
@@ -1211,6 +1215,10 @@ pub(crate) fn can_fallback(error: &anyhow::Error) -> bool {
 
 pub(crate) fn retry_until(error: &anyhow::Error) -> Option<Instant> {
     error.downcast_ref::<ProviderFailure>()?.retry_until
+}
+
+pub(crate) fn failed_status(error: &anyhow::Error) -> Option<reqwest::StatusCode> {
+    error.downcast_ref::<ProviderFailure>()?.status
 }
 
 pub(crate) fn failed_cooldown_identity(error: &anyhow::Error) -> Option<[u8; 32]> {
@@ -1639,6 +1647,11 @@ impl RequestCredential {
         recover: impl FnOnce(String) -> Renewal<Option<String>> + Send + 'static,
     ) -> Self {
         Self { key, grant: Some(grant), recover: Some(Box::new(recover)) }
+    }
+
+    /// The sign-in behind this credential. A borrowed one has only its token to go by.
+    pub(crate) fn identity(&self) -> String {
+        grant_identity(self.grant.as_deref(), &self.key, None)
     }
 
     async fn recover_rejected(&mut self, failure: &ProviderFailure) -> Result<bool> {
@@ -2484,9 +2497,27 @@ impl Provider {
         ensure!(bytes.len() <= 65_536, "OpenCode Go usage response exceeded the maximum size");
         let value: Value = serde_json::from_slice(&bytes)
             .context("OpenCode Go returned an invalid usage response")?;
-        let usage = value.get("usage").unwrap_or(&value);
-        serde_json::from_value(usage.clone())
-            .context("OpenCode Go returned an invalid usage response")
+        crate::models::GoUsage::from_response(&value)
+    }
+
+    /// Send one authenticated read. A managed sign-in is renewed once if its token is rejected.
+    pub(crate) async fn renewing_request(
+        credential: &mut RequestCredential,
+        request: impl Fn(&str) -> RequestBuilder,
+    ) -> Result<Response> {
+        loop {
+            let sent = Self::send_request(request(&credential.key), !credential.key.trim().is_empty(), ProviderKind::Auto).await;
+            let error = match sent {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            let renewed = match error.downcast_ref::<ProviderFailure>() {
+                Some(failure) => credential.recover_rejected(failure).await.unwrap_or(false),
+                None => false,
+            };
+            if renewed { continue; }
+            return Err(error);
+        }
     }
 
     /// Nous automatic model selection makes an authenticated catalog request before inference.
@@ -2494,21 +2525,12 @@ impl Provider {
         mut credential: RequestCredential,
         request: impl Fn(&str) -> RequestBuilder,
     ) -> Result<(Response, String)> {
-        loop {
-            match Self::send_request(request(&credential.key), !credential.key.trim().is_empty(), ProviderKind::Auto).await {
-                Ok(response) => return Ok((response, credential.key)),
-                Err(error) => {
-                    if let Some(failure) = error.downcast_ref::<ProviderFailure>() {
-                        if credential.recover_rejected(failure).await.unwrap_or(false) {
-                            continue;
-                        }
-                        if let Some(status) = failure.status {
-                            bail!("Nous model discovery returned HTTP {status}");
-                        }
-                    }
-                    bail!("Could not reach the Nous model catalog");
-                }
-            }
+        match Self::renewing_request(&mut credential, request).await {
+            Ok(response) => Ok((response, credential.key)),
+            Err(error) => match failed_status(&error) {
+                Some(status) => bail!("Nous model discovery returned HTTP {status}"),
+                None => bail!("Could not reach the Nous model catalog"),
+            },
         }
     }
 
@@ -2910,7 +2932,7 @@ impl Provider {
 }
 
 /// Workspace headers the Codex backend reads from the OAuth JWT (agent/codex_headers.py).
-fn codex_account_headers(token: &str) -> Vec<(&'static str, String)> {
+pub(crate) fn codex_account_headers(token: &str) -> Vec<(&'static str, String)> {
     use base64::Engine;
     let Some(payload) = token.split('.').nth(1) else { return vec![] };
     let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')) else { return vec![] };

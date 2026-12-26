@@ -7,6 +7,15 @@ use reliquary_governance::{PolicyCatalog, ProfileId, ScopeId, VerifiedIdentity};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Cross-chat suggestions live in an optional store. The gateway chooses the
+/// root and proves the caller owns it before any callback receives a prompt.
+#[derive(Clone, Copy)]
+pub struct PromptHistoryPlugin {
+    pub consent: fn(&Path) -> Option<uuid::Uuid>,
+    pub list: fn(&Path, uuid::Uuid) -> Result<Vec<String>>,
+    pub add: fn(&Path, uuid::Uuid, &str) -> Result<bool>,
+}
+
 /// A stock plugin owns the queue and its state transitions. The gateway
 /// alone creates sessions, selects routes, admits turns and reads receipts.
 #[derive(Clone, Copy)]

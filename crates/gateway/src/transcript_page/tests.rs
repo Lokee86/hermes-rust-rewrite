@@ -215,6 +215,38 @@ fn compare_transcript_projection() {
 }
 
 #[test]
+fn native_latest_cursor_stays_on_its_row_after_an_append_and_reopen() {
+    let mut history: History = serde_json::from_value(json!({
+        "version":1, "turns":[
+            {"prompt":"old","model":"m","entries":[],"status":{"state":"complete"}},
+            {"prompt":"middle","model":"m","entries":[],"status":{"state":"complete"}},
+            {"prompt":"new","model":"m","entries":[],"status":{"state":"complete"}}
+        ]
+    })).unwrap();
+    let authority = Authority::default();
+    let (page, next) = stored(&history, &authority, CHAT, true, 1, None).unwrap();
+    assert_eq!(page[0]["text"], "new");
+    let cursor = next.as_deref().unwrap();
+    let mut incoming = history.turns[2].clone();
+    incoming.prompt = "arrived later".into();
+    history.turns.push(incoming);
+    let reopened = serde_json::from_value(serde_json::to_value(history).unwrap()).unwrap();
+    let (older, next) = stored(&reopened, &authority, CHAT, true, 2, Some(cursor)).unwrap();
+    assert_eq!(older[0]["text"], "middle");
+    assert_eq!(older[1]["text"], "old");
+    assert!(next.is_none());
+    let (legacy, next) = stored(&reopened, &authority, CHAT, true, 1, Some("1")).unwrap();
+    assert_eq!(legacy, page);
+    assert_eq!(next.as_deref(), Some(cursor));
+    assert!(stored(&reopened, &authority, CHAT, false, 2, Some(cursor)).is_err());
+    let other = Scope { session: "branch", ..CHAT };
+    assert_eq!(
+        stored(&reopened, &authority, other, true, 2, Some(cursor)),
+        Err("cursor was not issued by this read")
+    );
+}
+
+#[test]
 fn backward_pages_cover_every_row_once_while_new_rows_arrive() {
     let mut messages = rows("t", 0, 10);
     let newest = window(&messages, CHAT, latest(4, None)).unwrap();

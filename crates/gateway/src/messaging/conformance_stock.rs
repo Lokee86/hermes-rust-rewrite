@@ -1406,6 +1406,9 @@ async fn polling_and_push_recover_the_same_topic_and_outbox_after_disconnect() {
             GatewayError::StaleConnection
         );
         offline.shutdown().await.unwrap();
+        let other_id =
+            deliver_on_second_account(&model, root.path(), shape, &event, accepted, &id, session)
+                .await;
 
         let gateway = model
             .gateway(root.path(), vec![driver.config(policy())])
@@ -1447,17 +1450,62 @@ async fn polling_and_push_recover_the_same_topic_and_outbox_after_disconnect() {
             delivery(s, &id, 0).is_some_and(|p| p["part_state"] == "sent")
         })
         .await;
-        assert_eq!(
-            input(&settled, "stable-upstream").unwrap()["session"],
-            *session
-        );
-        assert_eq!(
-            input(&settled, "stable-upstream").unwrap()["conflict"],
-            true
-        );
+        let original_input = routed_input(&settled, accepted);
+        assert_eq!(original_input["session"], *session);
+        assert_eq!(original_input["conflict"], true);
+        assert_eq!(delivery(&settled, &other_id, 0).unwrap()["part_state"], "sent");
         assert!(resumed.uncertain_deliveries().await.unwrap().is_empty());
         assert!(driver.sent.try_recv().is_err());
-        assert_eq!(model.requests().len(), 1);
+        assert_eq!(model.requests().len(), 2);
         gateway.shutdown().await.unwrap();
     }
+}
+
+fn routed_input<'a>(state: &'a Value, receipt: &IntakeReceipt) -> &'a Value {
+    let route = receipt.route.as_deref().unwrap();
+    state["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == receipt.id && row["route"] == route)
+        .unwrap()
+}
+
+async fn deliver_on_second_account(
+    model: &Model,
+    root: &Path,
+    shape: Transport,
+    event: &InboundEvent,
+    first: &IntakeReceipt,
+    first_id: &str,
+    first_session: &Value,
+) -> String {
+    // With the first adapter disabled, an independent account can receive
+    // the same event id in the same topic without inheriting its outbox.
+    let other = Driver::new(shape, "independent", true);
+    let mut config = other.config(policy());
+    config.name = "other".into();
+    let gateway = model.gateway(root, vec![config]).await;
+    let live = other.ready().await;
+    assert!(live.uncertain_deliveries().await.unwrap().is_empty());
+    let second = other.push(event.clone()).await;
+    assert_eq!(second.disposition, Disposition::Accepted);
+    assert!(!second.repeated);
+    assert_ne!(second.route, first.route);
+    let reply = other.sent().await;
+    assert_eq!(reply.attempt.payload.room, event.room);
+    let other_id = reply.attempt.delivery_id.clone();
+    assert_ne!(other_id, first_id);
+    reply.finish(confirmed("other-receipt"));
+    let active = status(&gateway, |s| {
+        delivery(s, &other_id, 0).is_some_and(|p| p["part_state"] == "sent")
+    })
+    .await;
+    let other_input = routed_input(&active, &second);
+    assert!(other_input["session"].is_string());
+    assert_ne!(other_input["session"], *first_session);
+    assert!(other.push(event.clone()).await.repeated);
+    assert!(other.sent.try_recv().is_err());
+    gateway.shutdown().await.unwrap();
+    other_id
 }

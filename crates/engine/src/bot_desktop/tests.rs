@@ -108,6 +108,41 @@ fn one_viewer_takes_over_others_are_refused_and_only_they_or_a_force_hand_back()
 }
 
 #[test]
+fn a_delayed_hand_back_cannot_release_a_replacement_viewer() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let first = lease::acquire(root, "viewer-a", "initial").unwrap();
+    let back = lease::release_observed(root, "viewer-a", first.epoch, false).unwrap();
+    assert!(!back.human());
+    let second = lease::acquire(root, "viewer-b", "replacement").unwrap();
+
+    let current = lease::release_observed(root, "operator", first.epoch, true).unwrap();
+    assert!(current.held_by("viewer-b"), "the force button was drawn for the first viewer");
+    assert_eq!(current.epoch, second.epoch);
+    assert!(lease::get(root).held_by("viewer-b"));
+    assert!(lease::release_observed(root, "operator", second.epoch, false).unwrap().held_by("viewer-b"));
+
+    let forced = lease::release_observed(root, "operator", second.epoch, true).unwrap();
+    assert!(!forced.human());
+    assert_eq!(forced.epoch, second.epoch + 1);
+    let repeated = lease::release_observed(root, "operator", forced.epoch, true).unwrap();
+    assert_eq!(repeated.epoch, forced.epoch, "the agent already has control");
+}
+
+#[test]
+fn a_queued_hand_back_does_not_revoke_a_new_takeover_by_the_same_viewer() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let old = lease::acquire(root, "viewer", "first").unwrap();
+    lease::release(root, "viewer", false).unwrap();
+    let new = lease::acquire(root, "viewer", "second").unwrap();
+    let kept = lease::release_observed(root, "viewer", old.epoch, false).unwrap();
+    assert!(kept.held_by("viewer"));
+    assert_eq!(kept.epoch, new.epoch);
+    assert_eq!(lease::get(root).epoch, new.epoch);
+}
+
+#[test]
 fn an_unreadable_lease_keeps_the_agent_out() {
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(home.path().join("bot-desktop")).unwrap();

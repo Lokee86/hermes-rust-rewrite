@@ -1,6 +1,7 @@
 use crate::i18n::tr;
 use super::{Action as ModelAction, Mercury, Message};
 use crate::appearance::text;
+use crate::focus_order::editable;
 use mercury_engine::{ProviderKind, cliproxyapi::Wire, fallback::FallbackProvider};
 use iced::{
     Element, Fill,
@@ -255,10 +256,10 @@ pub(crate) fn view(app: &Mercury) -> Element<'_, Message> {
             ))
             .placeholder(tr("Choose endpoint"))
             .text_size(12),
-            text_input(tr("Model ID"), &draft.model)
-                .size(12)
-                .padding(7)
-                .on_input_maybe((!running).then_some(|model| message(Action::Model(model)))),
+            editable(
+                text_input(tr("Model ID"), &draft.model).size(12).padding(7),
+                (!running).then_some(|model| message(Action::Model(model)))
+            ),
         ]
         .spacing(8),
     );
@@ -272,10 +273,10 @@ pub(crate) fn view(app: &Mercury) -> Element<'_, Message> {
             .collect();
         ui = ui.push(
             row![
-                text_input(tr("Provider group (optional)"), &draft.group)
-                    .size(12)
-                    .padding(7)
-                    .on_input_maybe((!running).then_some(|group| message(Action::Group(group)))),
+                editable(
+                    text_input(tr("Provider group (optional)"), &draft.group).size(12).padding(7),
+                    (!running).then_some(|group| message(Action::Group(group)))
+                ),
                 pick_list(wires, Some(draft.wire), |wire| message(Action::Protocol(
                     wire
                 )))

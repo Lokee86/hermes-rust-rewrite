@@ -1176,7 +1176,7 @@ fn the_portal_library_counts_its_kinds_and_steps_through_an_open_image_by_keyboa
     fn press(app: &mut Mercury, named: keyboard::key::Named) {
         let key = keyboard::Key::Named(named);
         let _ = app.dispatch_keyboard(keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
-            location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(), text: None, repeat: false }, iced::event::Status::Ignored);
+            location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(), text: None, repeat: false }, iced::event::Status::Ignored, iced::window::Id::unique());
     }
     let page = |app: &mut Mercury, message: artifacts::PortalMsg| { let _ = app.update(Message::Artifacts(artifacts::Message::Portal(message))); app.artifacts.portal_settle(); };
     isolated_ui_test(|| {
@@ -1930,9 +1930,7 @@ fn a_new_window_starts_in_the_scope_of_the_chat_it_opens() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_files_pane_follows_a_switch_to_another_chat() {
-    if !in_isolated_profile() {
-        return;
-    }
+    if !in_isolated_profile() { return; }
     let mut window = Window::new();
     let library = window.app.library.as_ref().unwrap();
     let chat = |name: &str| {
@@ -1946,10 +1944,13 @@ async fn an_open_files_pane_follows_a_switch_to_another_chat() {
     window.app.sessions = vec![a.clone(), b.clone()];
     window.dispatch(Message::SelectChat(a.id));
     window.dispatch(Message::Navigate(Screen::Files));
-    window.until(|app| texts(app).iter().any(|text| text == "first.txt")).await;
+    window.until(|app| app.files.root_lists("first.txt")).await;
+    assert!(texts(&window.app).iter().any(|text| text == "first.txt"));
     window.dispatch(Message::SelectChat(b.id.clone()));
     assert_eq!(window.app.current.as_ref().unwrap().id, b.id);
-    window.until(|app| texts(app).iter().any(|text| text == "second.txt")).await;
+    window.until(|app| app.files.root_lists("second.txt")).await;
+    let shown = texts(&window.app);
+    assert!(shown.iter().any(|text| text == "second.txt") && !shown.iter().any(|text| text == "first.txt"));
 }
 
 /// Agents is a rail destination in the portal shell (a page, nothing floating over it) and a card

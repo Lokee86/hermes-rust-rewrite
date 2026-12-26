@@ -202,6 +202,44 @@ pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
     Ok(items)
 }
 
+fn package_status(
+    root: &Path,
+    key: &str,
+    catalog: &Result<Vec<plugins::updates::Row>>,
+    installed: &Result<Vec<plugins::Installed>>,
+) -> &'static str {
+    let Ok(entries) = catalog else {
+        return "Cannot verify catalog withdrawals. Repair the update record before review.";
+    };
+    let Some(source) = entries
+        .iter()
+        .find(|entry| entry.name == key && entry.category == "platform")
+        .and_then(|entry| PluginSource::from_catalog(&entry.entry).ok())
+    else {
+        return "Package unavailable in this profile's catalog.";
+    };
+    let Ok(packages) = installed else {
+        return "Cannot verify the installed package index. Repair it before review.";
+    };
+    let mut matching = packages.iter().filter(|p| p.name == key);
+    let Some(package) = matching.next() else {
+        return "Package not installed in this profile.";
+    };
+    if matching.next().is_some() {
+        return "Multiple installation records for this package. Repair the index before review.";
+    }
+    if package.provenance.as_ref().map(|v| &v.source) != Some(&source)
+        || plugins::provenance_status(root, package).state != ProvenanceState::Trusted
+    {
+        return "Package unavailable for use. Check the catalog pin, provenance and profile policy.";
+    }
+    if package.enabled {
+        "Reviewed package already enabled. No messaging connection was restored."
+    } else {
+        "Reviewed package installed and disabled. It stays disabled."
+    }
+}
+
 /// Only the applying library knows the destination profile. Inspect its own
 /// installed package and policy without installing, enabling or invoking it.
 pub(in crate::import) fn report(
@@ -221,32 +259,9 @@ pub(in crate::import) fn report(
         };
         let mut row = item.clone();
         if CATALOG.iter().any(|p| p.0 == key) {
-            let entries = catalog.get_or_insert_with(|| plugins::updates::catalog(root));
+            let entries = catalog.get_or_insert_with(|| plugins::updates::catalog_for_review(root));
             let index = installed.get_or_insert_with(|| plugins::installed(root));
-            let source = entries
-                .iter()
-                .find(|entry| entry.name == key && entry.category == "platform")
-                .and_then(|entry| PluginSource::from_catalog(&entry.entry).ok());
-            let status = match (source, index) {
-                (None, _) => "Package unavailable in this profile's catalog.",
-                (_, Err(_)) => {
-                    "Cannot verify the installed package index. Repair it before review."
-                }
-                (Some(source), Ok(packages)) => match packages.iter().find(|p| p.name == key) {
-                    None => "Package not installed in this profile.",
-                    Some(p)
-                        if p.provenance.as_ref().map(|v| &v.source) != Some(&source)
-                            || plugins::provenance_status(root, p).state
-                                != ProvenanceState::Trusted =>
-                    {
-                        "Package unavailable for use. Check the catalog pin, provenance and profile policy."
-                    }
-                    Some(p) if p.enabled => {
-                        "Reviewed package already enabled. No messaging connection was restored."
-                    }
-                    Some(_) => "Reviewed package installed and disabled. It stays disabled.",
-                },
-            };
+            let status = package_status(root, key, entries, index);
             row.reason.push(' ');
             row.reason.push_str(status);
         }

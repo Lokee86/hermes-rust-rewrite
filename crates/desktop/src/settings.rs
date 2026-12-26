@@ -6,7 +6,7 @@
 //! Tabler outline icon paths are from tabler/tabler-icons (MIT).
 use crate::i18n::tr;
 use crate::appearance::text;
-use super::{Mercury, Message, Screen, ui};
+use super::{Mercury, Message, Screen, focus_order, ui};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Length, Padding,
     widget::{
@@ -29,12 +29,32 @@ pub(super) enum View {
     CustomEndpoints, Chat, Workspace, Safety, Memory, Advanced, Sessions, Appearance, Shortcuts, Notifications, Gateways, Teams, Backup, Voice, About, Vault, Billing,
 }
 
+impl View {
+    /// Where Usage leads: account billing, or the model page with its usage meters without the plugin.
+    pub(super) fn usage() -> Self {
+        if super::billing_plugin::AVAILABLE { Self::Billing } else { Self::Models }
+    }
+}
+
+/// The settings button restores the selected page without a SettingsView message.
+pub(super) fn reopen(app: &mut Mercury) -> iced::Task<Message> {
+    app.portal_connected = mercury_engine::portal::is_available();
+    if app.settings_view == View::Billing {
+        return super::billing::update(app, super::billing::Action::Refresh);
+    }
+    iced::Task::none()
+}
+
 pub(super) fn provider(app: &Mercury) -> Element<'_, Message> {
-    responsive(move |size| shell(app, size.width, false)).into()
+    page_frame(responsive(move |size| shell(app, size.width, false)))
 }
 
 pub(super) fn imports(app: &Mercury) -> Element<'_, Message> {
-    responsive(move |size| shell(app, size.width, true)).into()
+    page_frame(responsive(move |size| shell(app, size.width, true)))
+}
+
+fn page_frame<'a>(page: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(page).id(focus_order::PAGE).width(Fill).height(Fill).into()
 }
 
 pub(super) fn page(app: &Mercury, view: View, compact: bool) -> (&'static str, Element<'_, Message>) {
@@ -236,6 +256,7 @@ fn navigation<'a>(app: &'a Mercury, view: View, importing: bool) -> Element<'a, 
         (View::Advanced, "Advanced", "settings", "runtime output keep awake"),
         (View::Vault, "Credential Vault", "key", "password login credential domain"),
         (View::Notifications, "Notifications", "bell", "approval needed response ready turn failed mute sounds"),
+        #[cfg(feature = "portal-billing")]
         (View::Billing, "Billing", "card", "account credit balance spending payment method"),
     ] { nav = push(nav, glyph, name, keywords, !importing && view == page, false, Message::SettingsView(page)); }
     let providers = matches!(view, View::Accounts | View::ApiKeys | View::CustomEndpoints);
@@ -502,15 +523,13 @@ fn api_key_editor(app: &Mercury) -> Element<'_, Message> {
     } else {
         section = section.push(text(super::models::provider_label(app)).size(14).font(semibold()));
     }
-    let mut key = text_input(tr("Paste API key"), &app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
-    let mut model = text_input(tr("Model ID"), &app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
-    let mut name = text_input(tr("Endpoint name"), &app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
+    let key = text_input(tr("Paste API key"), &app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
+    let model = text_input(tr("Model ID"), &app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
+    let name = text_input(tr("Endpoint name"), &app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
     let editable = endpoint_inputs_editable(app.running);
-    if editable {
-        key = key.on_input(Message::ApiKey);
-        model = model.on_input(Message::Model);
-        name = name.on_input(|value| Message::Models(Action::Name(value)));
-    }
+    let key = focus_order::editable(key, editable.then_some(Message::ApiKey));
+    let model = focus_order::editable(model, editable.then_some(Message::Model));
+    let name = focus_order::editable(name, editable.then_some(|value| Message::Models(Action::Name(value))));
     section = section
         .push(name)
         .push(key)
@@ -615,12 +634,15 @@ fn endpoints(app: &Mercury) -> Element<'_, Message> {
     use super::models::{Action,Preset};
     let p=ui::palette(app.dark);
     let optional_key=key_is_optional(&app.config);
-    let mut endpoint=text_input("https://example.com/v1",&app.config.base_url).id(PROVIDER_BASE_URL_INPUT).padding(9).size(13);
-    let mut model=text_input(tr("Model ID, or choose one after testing"),&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
-    let mut key=text_input(if optional_key {tr("API key (optional for a local server)")} else {tr("API key")},&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
-    let mut name=text_input(tr("Endpoint name"),&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
+    let endpoint=text_input("https://example.com/v1",&app.config.base_url).id(PROVIDER_BASE_URL_INPUT).padding(9).size(13);
+    let model=text_input(tr("Model ID, or choose one after testing"),&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
+    let key=text_input(if optional_key {tr("API key (optional for a local server)")} else {tr("API key")},&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
+    let name=text_input(tr("Endpoint name"),&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
     let editable=endpoint_inputs_editable(app.running);
-    if editable {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
+    let endpoint=focus_order::editable(endpoint,editable.then_some(Message::BaseUrl));
+    let model=focus_order::editable(model,editable.then_some(Message::Model));
+    let key=focus_order::editable(key,editable.then_some(Message::ApiKey));
+    let name=focus_order::editable(name,editable.then_some(|value|Message::Models(Action::Name(value))));
     let preset=|preset:Preset,label:&'static str| button(text(label).size(12)).on_press_maybe(editable.then_some(Message::Models(Action::Preset(preset)))).padding([6,10]).style(button::secondary);
     let mut content=column![section_heading("globe",tr("Custom endpoints"),app.dark),
         text(tr("Connect Mercury to an OpenAI-compatible server, a native Anthropic Messages endpoint or a CLIProxyAPI proxy. Choose a saved endpoint to edit it, or add one.")).size(12).color(p.muted),

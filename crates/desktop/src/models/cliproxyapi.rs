@@ -197,8 +197,8 @@ fn field<'a>(
     let input = text_input(hint, value)
         .secure(secure)
         .padding(9)
-        .size(13)
-        .on_input_maybe((!running).then_some(move |value| event(action(value))));
+        .size(13);
+    let input = crate::focus_order::editable(input, (!running).then_some(move |value| event(action(value))));
     column![text(label).size(12), input].spacing(5).into()
 }
 

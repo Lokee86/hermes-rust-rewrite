@@ -289,7 +289,10 @@ fn shortened(input: &[Value]) -> Option<Vec<Value>> {
         }
     }
     wire.extend_from_slice(tail);
-    Some(wire)
+    // A repeated timing ID can hide a tighter deadline before the checkpoint.
+    // Keep the full input when shortening would change the active budget.
+    use super::responses_reasoning::turn_deadline;
+    (turn_deadline(input) == turn_deadline(&wire)).then_some(wire)
 }
 
 /// Attach a manually requested checkpoint to the reply it was sealed through: the last entry

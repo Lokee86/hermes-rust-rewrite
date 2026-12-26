@@ -1543,6 +1543,7 @@ fn an_ignored_escape_stops_a_stalled_send_and_an_ordinary_key_leaves_it_alone() 
             let _ = app.dispatch_keyboard(
                 press(keyboard::Key::Character("x".into())),
                 iced::event::Status::Ignored,
+                iced::window::Id::unique(),
             );
             assert!(app.chat.submitting, "an ordinary key leaves the stalled send waiting");
             assert!(!cancel.is_cancelled(), "an ordinary key does not cancel it");
@@ -1550,6 +1551,7 @@ fn an_ignored_escape_stops_a_stalled_send_and_an_ordinary_key_leaves_it_alone() 
             let _ = app.dispatch_keyboard(
                 press(keyboard::Key::Named(keyboard::key::Named::Escape)),
                 iced::event::Status::Ignored,
+                iced::window::Id::unique(),
             );
             assert!(!app.chat.submitting, "an ignored Escape stops the stalled send");
             assert!(cancel.is_cancelled(), "Escape cancels the local wait");

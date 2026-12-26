@@ -19,7 +19,7 @@ pub(super) fn effective(app:&Mercury)->&str{
     )
 }
 pub(super) fn short(effort:Option<&str>)->&'static str{
-    match effort.unwrap_or("medium"){"default"=>tr("Default"),"none"=>tr("Off"),"minimal"=>tr("Min"),"low"=>tr("Low"),"medium"=>tr("Med"),"high"=>tr("High"),"xhigh"=>tr("XHigh"),"max"=>tr("Max"),"ultra"=>tr("Ultra→Max"),_=>tr("Med")}
+    match effort.unwrap_or("medium"){"default"=>tr("Default"),"none"=>tr("Off"),"minimal"=>tr("Min"),"low"=>tr("Low"),"high"=>tr("High"),"xhigh"=>tr("XHigh"),"max"=>tr("Max"),"ultra"=>tr("Ultra→Max"),"persistent"=>tr("Persistent"),_=>tr("Med")}
 }
 pub(super) fn label(app: &Mercury) -> &str {
     if !app.chat.is_remote() { return tr(app.models.reasoning_label(app.config.kind)); }
@@ -48,6 +48,18 @@ fn allows_off(app:&Mercury)->bool{
     }
     !app.composer_config().model.rsplit('/').next().unwrap_or_default().starts_with("gpt-6.1-sol")
 }
+pub(super) fn persistent(app: &Mercury, model: &mercury_engine::models::Model) -> bool {
+    if app.chat.is_remote() {
+        return app.channel_model().is_none() && app.chat.remote_direct_codex
+            && mercury_engine::models::persistent_model(model);
+    }
+    mercury_engine::models::supports_persistent_reasoning(&app.composer_config(), model)
+}
+
+pub(super) fn remote_level(app: &Mercury, level: &str) -> bool {
+    supports(app) && ((level == "none" && allows_off(app)) || levels(app).iter().any(|(id, _)| *id == level))
+}
+
 fn levels(app:&Mercury)->Vec<(&'static str, &'static str)> {
     let model = app.composer_model();
     let advertised = model.as_deref().map(|model| model.reasoning_efforts.as_slice()).unwrap_or_default();
@@ -56,6 +68,9 @@ fn levels(app:&Mercury)->Vec<(&'static str, &'static str)> {
         levels.push(("default", tr("Default")));
     }
     levels.extend(LEVELS.into_iter().filter(|(wire, _)| advertised.is_empty() || advertised.iter().any(|level| level == wire)));
+    if model.as_deref().is_some_and(|model| persistent(app, model)) {
+        levels.push(("persistent", tr("Persistent")));
+    }
     levels
 }
 /// Which model the open menu belongs to: a pick made for another model or group is dropped.
@@ -70,6 +85,11 @@ impl Operation<Option<Rectangle>> for FindTrigger{
     fn container(&mut self,id:Option<&Id>,bounds:Rectangle){if id==Some(&Id::new(TRIGGER)){self.0=Some(bounds);}}
     fn finish(&self)->Outcome<Option<Rectangle>>{Outcome::Some(self.0)}
 }
+pub(super) fn apply_remote(app: &mut Mercury, changes: serde_json::Value) -> Task<Message> {
+    let changes = changes.as_object().cloned().unwrap_or_default();
+    if app.running { app.hold_remote_settings(changes) } else { app.sync_selected_settings(Some(changes)) }
+}
+
 pub(super) fn update(app:&mut Mercury,action:Action)->Task<Message>{
     match action{
         Action::Open if app.screen==Screen::Chat && supports(app)=>{
@@ -108,8 +128,7 @@ pub(super) fn update(app:&mut Mercury,action:Action)->Task<Message>{
                 return Task::none();
             };
             if app.chat.is_remote() {
-                let changes = changes.as_object().cloned().unwrap_or_default();
-                return if app.running { app.hold_remote_settings(changes) } else { app.sync_selected_settings(Some(changes)) };
+                return apply_remote(app, changes);
             }
             let old = std::mem::replace(&mut app.models.options, desired);
             if let Err(error)=app.models.save_options(&app.config){
@@ -308,6 +327,75 @@ mod tests {
             assert!(allows_off(&app));
             app.config.model = "route/gpt-6.1-sol".into();
             assert!(!allows_off(&app));
+        });
+    }
+
+    #[test]
+    fn reasoning_short_labels_distinguish_every_effort_from_the_fallback() {
+        for (effort, label) in [
+            ("default", "Default"), ("none", "Off"), ("minimal", "Min"), ("low", "Low"),
+            ("medium", "Med"), ("high", "High"), ("xhigh", "XHigh"), ("max", "Max"),
+            ("ultra", "Ultra→Max"), ("persistent", "Persistent"), ("unknown", "Med"),
+        ] {
+            assert_eq!(short(Some(effort)), label, "{effort}");
+        }
+        assert_eq!(short(None), "Med");
+    }
+
+    #[test]
+    fn persistent_is_offered_only_on_a_direct_codex_astra_route() {
+        use mercury_engine::models::Model;
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.config.kind = ProviderKind::Auto;
+            app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+            let astra = |id: &str, efforts: &[&str]| Model {
+                id: id.into(),
+                supported_parameters: vec!["reasoning_effort".into()],
+                reasoning_efforts: efforts.iter().map(|level| level.to_string()).collect(),
+                ..Default::default()
+            };
+            for id in ["gpt-6.3-astra", "gpt-6.3-astra-900k"] {
+                app.config.model = id.into();
+                app.models.catalog = vec![astra(id, &["low", "medium", "high", "persistent"])];
+                assert!(app.models.options.reasoning_effort.is_none(), "persistent is off by default");
+                assert!(levels(&app).contains(&("persistent", "Persistent")), "{id}");
+                app.reasoning.anchor = Some(Rectangle::default());
+                let _ = update(&mut app, Action::Pick("persistent"));
+                assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("persistent"), "{id}");
+                assert_eq!(label(&app), "Persistent", "{id}");
+                app.models.options.reasoning_effort = None;
+                app.reasoning.anchor = None;
+            }
+
+            app.config.model = "gpt-6.3-astra".into();
+            app.models.catalog = vec![astra("gpt-6.3-astra", &["low", "medium", "high"])];
+            assert!(!levels(&app).iter().any(|(id, _)| *id == "persistent"));
+            app.reasoning.anchor = Some(Rectangle::default());
+            let _ = update(&mut app, Action::Pick("persistent"));
+            assert!(app.models.options.reasoning_effort.is_none());
+            assert_eq!(levels(&app), [("low", "Low"), ("medium", "Medium"), ("high", "High")]);
+
+            app.config.model = "gpt-5.4".into();
+            app.models.catalog = vec![astra("gpt-5.4", &["low", "medium", "high", "persistent"])];
+            assert!(!levels(&app).iter().any(|(id, _)| *id == "persistent"));
+            let _ = update(&mut app, Action::Pick("persistent"));
+            assert!(app.models.options.reasoning_effort.is_none());
+
+            for (kind, base_url) in [
+                (ProviderKind::CliProxyApi, "https://chatgpt.com/backend-api/codex"),
+                (ProviderKind::Auto, "https://example.test/v1"),
+            ] {
+                app.config.kind = kind;
+                app.config.base_url = base_url.into();
+                app.config.model = "gpt-6.3-astra".into();
+                app.models.catalog = vec![astra("gpt-6.3-astra", &["low", "medium", "high", "persistent"])];
+                let choices = levels(&app);
+                assert!(choices.contains(&("low", "Low")), "{kind:?} keeps ordinary efforts");
+                assert!(!choices.iter().any(|(id, _)| *id == "persistent"), "{kind:?} at {base_url}");
+                let _ = update(&mut app, Action::Pick("persistent"));
+                assert!(app.models.options.reasoning_effort.is_none(), "{kind:?} at {base_url}");
+            }
         });
     }
 }

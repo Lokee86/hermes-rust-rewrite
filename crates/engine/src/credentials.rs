@@ -195,17 +195,28 @@ impl EndpointStore {
         self.configured().into_iter().find(|entry| entry.id == id)
             .map(|entry| entry.config).context("Saved endpoint no longer exists")
     }
-    pub(crate) fn pool_config(&self, id: &str) -> Result<Config> {
-        let _guard = self.lock()?;
-        let doc = self.read()?;
+    /// Pool diagnostics reach chat. Never include a store path, key or endpoint name.
+    pub(crate) fn pool_config(&self, id: &str) -> Result<Config, &'static str> {
+        let _guard = self.lock().map_err(|_| "endpoint store unavailable")?;
+        let doc = self.read().map_err(|_| "endpoint store unreadable")?;
         let record = doc.endpoints.iter().find(|record| record.id == id)
-            .context("Saved endpoint no longer exists")?;
-        ensure!(!record.pool_rejected && record.kind == ProviderKind::Auto
-            && scope_for(&record.base_url, record.kind)? == record.scope, "Saved pool credential is unavailable");
+            .ok_or("saved endpoint missing")?;
+        if record.pool_rejected {
+            return Err("saved key rejected, replace it");
+        }
+        if record.kind != ProviderKind::Auto
+            || !scope_for(&record.base_url, record.kind).is_ok_and(|scope| scope == record.scope)
+        {
+            return Err("saved endpoint scope unavailable");
+        }
+        let api_key = crate::secret::unseal(&record.api_key).map_err(|_| "saved key unreadable")?;
+        if api_key.is_empty() {
+            return Err("no saved key");
+        }
         Ok(Config {
             base_url: record.scope.clone(),
             model: record.model.clone(),
-            api_key: crate::secret::unseal(&record.api_key)?,
+            api_key,
             ..Default::default()
         })
     }
@@ -670,6 +681,39 @@ mod tests {
         assert_eq!(document["endpoints"][0]["native"]["protocol"], "messages");
         assert_eq!(store.native_route("legacy").unwrap().unwrap().reasoning_field.as_deref(), Some("reasoning_content"));
     }
+    #[test]
+    fn pool_diagnostics_refuse_a_different_provider_or_inconsistent_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let managed = Config {
+            base_url: crate::OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "managed-fixture".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        };
+        store.save(Some("managed"), "Managed", &managed).unwrap();
+        assert_eq!(store.pool_config("managed").err(), Some("saved endpoint scope unavailable"));
+
+        let direct = Config {
+            base_url: "https://private.example/v1".into(),
+            model: "fixture-model".into(),
+            api_key: "direct-fixture".into(),
+            ..Default::default()
+        };
+        store.save(Some("direct"), "Direct", &direct).unwrap();
+        assert!(store.pool_config("direct").unwrap() == direct);
+        let mut document = store.read().unwrap();
+        let record = document.endpoints.iter_mut().find(|row| row.id == "direct").unwrap();
+        record.scope = "https://other.example/v1".into();
+        store.write(&document).unwrap();
+        assert_eq!(store.pool_config("direct").err(), Some("saved endpoint scope unavailable"));
+
+        fs::write(dir.path().join("endpoints.json"), "private fixture contents").unwrap();
+        assert_eq!(store.pool_config("direct").err(), Some("endpoint store unreadable"));
+    }
+
     #[test]
     fn set_protocol_writes_a_native_route() {
         let dir = tempfile::tempdir().unwrap();

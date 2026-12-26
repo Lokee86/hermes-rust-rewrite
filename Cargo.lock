@@ -5651,7 +5651,9 @@ dependencies = [
  "mercury-engine",
  "mercury-gateway",
  "mercury-library",
+ "mercury-local-prompt-history-plugin",
  "mercury-onboarding-plugin",
+ "mercury-portal-billing-plugin",
  "mercury-reliquary-plugin",
  "mercury-telegram",
  "mercury-video-plugin",
@@ -5794,6 +5796,7 @@ dependencies = [
  "mercury-gateway-core",
  "mercury-kanban-plugin",
  "mercury-library",
+ "mercury-local-prompt-history-plugin",
  "mercury-openai-plugin",
  "mercury-optimization-plugin",
  "mercury-pdf-plugin",
@@ -5895,6 +5898,21 @@ dependencies = [
  "serde_yaml",
  "tar",
  "tempfile",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mercury-local-prompt-history-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "fs2",
+ "libc",
+ "mercury-engine",
+ "regex",
+ "tempfile",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 
@@ -5960,6 +5978,13 @@ name = "mercury-pdf-plugin"
 version = "0.5.0"
 
 [[package]]
+name = "mercury-portal-billing-plugin"
+version = "0.5.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "mercury-python-host"
 version = "0.5.0"
 dependencies = [
@@ -5996,10 +6021,12 @@ dependencies = [
  "anyhow",
  "axum",
  "futures-util",
+ "mercury-engine",
  "mercury-gateway-core",
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
 ]

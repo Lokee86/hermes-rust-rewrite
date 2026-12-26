@@ -593,6 +593,10 @@ def _module(name, **exports):
         setattr(sys.modules[parent], child, module)
 
 
+class ToolError(str):
+    """A legacy tool explicitly failed. Keep its JSON text unchanged."""
+
+
 def _install_legacy_helpers():
     """Temporary imports for existing plugins. Remove together when they use the SDK."""
     from importlib.util import find_spec
@@ -606,7 +610,7 @@ def _install_legacy_helpers():
         limit = 2048
         if len(text) > limit:
             text = text[:limit] + "… [truncated]"
-        return tool_result({**extra, "error": text})
+        return ToolError(tool_result({**extra, "error": text}))
 
     # An unrelated tools package in a plugin's dependencies must keep its imports.
     if "tools" not in sys.modules and find_spec("tools") is None:

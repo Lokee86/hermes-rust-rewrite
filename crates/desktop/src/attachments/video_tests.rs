@@ -129,6 +129,45 @@ fn only_the_original_job_can_publish_to_its_session_and_model() {
 }
 
 #[test]
+fn cancelling_a_preview_releases_only_its_own_slot_and_ignores_late_results() {
+    use crate::interaction_tests::element_texts;
+    isolated_ui_test(|| {
+        let mut app = chat(Some(true));
+        let job = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        app.draft_files.video = Some((job, cancel.clone().drop_guard()));
+        app.draft_files.pending = 2; // One other capture is in flight.
+        let button_visible = |app: &Mercury| {
+            element_texts(app.draft_files.view().map(Message::Attachment))
+                .iter().any(|text| text == tr("Cancel video preview"))
+        };
+        let request = Request {
+            job,
+            session: app.current.as_ref().unwrap().id.clone(),
+            epoch: app.run_id,
+            draft: app.draft_epoch,
+            owner: app.catalog_owner(),
+            model: app.config.model.clone(),
+            group: app.models.options.provider_group.clone(),
+        };
+        assert!(button_visible(&app));
+        let _ = app.attachment_action(Action::CancelVideo(job));
+        assert!(cancel.is_cancelled());
+        assert_eq!(app.draft_files.pending, 1);
+        assert!(!button_visible(&app));
+
+        let _work = app.attachment_action(Action::Drop("next.mp4".into()));
+        let next = app.draft_files.video.as_ref().unwrap().0;
+        let _ = app.attachment_action(Action::CancelVideo(job));
+        let _ = app.attachment_action(Action::VideoReady(request, Err("cancelled".into())));
+        assert_eq!(app.draft_files.video.as_ref().unwrap().0, next);
+        assert_eq!(app.draft_files.pending, 2);
+        assert!(button_visible(&app));
+        assert!(app.banner.is_none() && app.draft_files.files.is_empty());
+    });
+}
+
+#[test]
 fn video_reserves_one_slot_and_does_not_claim_regular_files() {
     isolated_ui_test(|| {
         let mut app = chat(Some(true));
@@ -217,60 +256,113 @@ fn a_changed_model_or_replaced_draft_cannot_accept_video_frames() {
 #[test]
 #[ignore = "requires local FFmpeg"]
 fn short_video_stays_on_the_selected_draft_as_one_reviewable_image() {
-    use iced::futures::StreamExt;
-    isolated_ui_test(|| {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let mut app = chat(Some(true));
-            let before = app.current.clone().unwrap();
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("source.mp4");
-            assert!(
-                std::process::Command::new("ffmpeg")
-                    .args([
-                        "-nostdin",
-                        "-v",
-                        "error",
-                        "-f",
-                        "lavfi",
-                        "-i",
-                        "testsrc2=size=128x72:rate=10",
-                        "-t",
-                        "0.2",
-                        "-threads",
-                        "1",
-                        "-c:v",
-                        "mpeg4"
-                    ])
-                    .arg(&path)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-            let work = app.attachment_action(Action::Drop(path));
-            let mut stream = iced_runtime::task::into_stream(work).unwrap();
-            while let Some(action) = stream.next().await {
-                if let iced_runtime::Action::Output(Message::Attachment(action)) = action {
-                    let _ = app.attachment_action(action);
-                }
-            }
-            assert_eq!(app.current.as_ref().unwrap().id, before.id);
-            assert_eq!(app.config.model, "fixture");
-            assert_eq!(app.draft_files.pending, 0);
-            let draft = DraftFiles::load(&before.directory).unwrap();
-            assert_eq!(draft.files.len(), 1);
-            assert_eq!(draft.previews.len(), 1);
-            assert_eq!(app.draft_files.previews.len(), 1);
-            assert_eq!(draft.files[0].media_type, "image/jpeg");
-            assert_eq!(draft.files[0].name, "video-1-frames-no-audio.jpg");
-            assert!(app.banner.as_ref().unwrap().text.contains("Audio"));
-            assert!(!app.running);
-            verify_payload(
-                &before.directory,
-                app.library.as_ref().unwrap().root(),
-                draft.files,
-            )
-            .await;
-        });
+    use crate::interaction_tests::{Window, in_isolated_profile, start_local_profile};
+    use base64::Engine;
+    if !in_isolated_profile() {
+        return;
+    }
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        use axum::{Json, Router, routing::post};
+        use serde_json::Value;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let router=Router::new().route("/openai/v1/responses",post(move|Json(body):Json<Value>|{
+            sent.send(body).unwrap();
+            async {([("content-type","text/event-stream")],
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n")}
+        }));
+        let config = mercury_engine::Config {
+            kind: mercury_engine::ProviderKind::OpenCodeGo,
+            api_key: "fixture".into(),
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            model: "gpt-6-luna".into(),
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let selected = config.model.clone();
+        let (_gateway, _owner) = start_local_profile(config.clone()).await;
+        let mut window = Window::new();
+        window.until(|app| app.chat.ready && app.current.is_some()).await;
+        // Preferences omit the test credential. Reapply it in memory on the same local route.
+        window.app.config = config;
+        window.app.models.options.api_protocol = Some("responses".into());
+        let before = window.app.current.clone().unwrap();
+        let request = window.app.catalog_request();
+        let model = Model { id: selected.clone(), recommended_api: Some("responses".into()), supports_vision: Some(true), ..Default::default() };
+        window.dispatch(Message::Models(models::Action::Loaded(
+            request,
+            Ok((window.app.config.base_url.clone(), vec![model])),
+        )));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.mp4");
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=128x72:rate=10",
+                    "-t",
+                    "0.2",
+                    "-threads",
+                    "1",
+                    "-c:v",
+                    "mpeg4"
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        window.dispatch(Message::Attachment(Action::Drop(path)));
+        window.until(|app| app.draft_files.pending == 0).await;
+        let app = &window.app;
+        assert_eq!(app.current.as_ref().unwrap().id, before.id);
+        assert_eq!(app.config.model, selected);
+        assert_eq!(app.draft_files.pending, 0);
+        let draft = DraftFiles::load(&before.directory).unwrap();
+        assert_eq!(draft.files.len(), 1);
+        assert_eq!(draft.previews.len(), 1);
+        assert_eq!(app.draft_files.previews.len(), 1);
+        assert_eq!(draft.files[0].media_type, "image/jpeg");
+        assert_eq!(draft.files[0].name, "video-1-frames-no-audio.jpg");
+        assert!(app.banner.as_ref().unwrap().text.contains("Audio"));
+        assert!(!app.running);
+        let reviewed = draft.files[0].data(&before.directory).unwrap();
+        assert!(received.try_recv().is_err(), "preparing the preview must not submit it");
+        window.send("Describe the frames");
+        window.until(|app| !app.running && !app.chat.submitting && !app.history.turns.is_empty()).await;
+        assert_eq!(window.app.current.as_ref().unwrap().id, before.id);
+        assert_eq!(window.app.config.model, selected);
+        let turn = window.app.history.turns.last().unwrap();
+        assert_eq!(turn.status, mercury_engine::Status::Complete);
+        let body = received.try_recv().expect("the selected Responses route must receive the image");
+        assert!(received.try_recv().is_err());
+        assert_eq!(body["model"], selected);
+        let parts: Vec<_> = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["content"].as_array())
+            .flatten()
+            .collect();
+        let images: Vec<_> = parts
+            .iter()
+            .filter(|v| v["type"] == "input_image")
+            .collect();
+        assert_eq!(images.len(), 1);
+        let url = images[0]["image_url"].as_str().unwrap();
+        let payload = url.strip_prefix("data:image/jpeg;base64,").unwrap();
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(payload).unwrap(), reviewed);
+        assert!(
+            !parts
+                .iter()
+                .any(|v| v["type"] == "input_audio" || v["type"] == "input_file")
+        );
+        server.abort();
     });
 }
 
@@ -335,71 +427,4 @@ fn reattaching_a_preview_repairs_a_damaged_snapshot_without_a_duplicate() {
     assert!(draft.files[0].validate_snapshot(temp.path()).is_ok());
     draft.replace(temp.path(), vec![]).unwrap();
     assert!(draft.previews.is_empty());
-}
-
-async fn verify_payload(directory: &Path, home: &Path, files: Vec<Attachment>) {
-    use axum::{Json, Router, routing::post};
-    use serde_json::Value;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let router=Router::new().route("/openai/v1/responses",post(move|Json(body):Json<Value>|{
-        sent.send(body).unwrap();
-        async {([("content-type","text/event-stream")],
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n")}
-    }));
-    let config = mercury_engine::Config {
-        kind: mercury_engine::ProviderKind::OpenCodeGo,
-        api_key: "fixture".into(),
-        base_url: format!("http://{}", listener.local_addr().unwrap()),
-        model: "gpt-6-luna".into(),
-        ..Default::default()
-    };
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let options = mercury_engine::models::GenerationOptions {
-        api_protocol: Some("responses".into()),
-        session_id: "ses_fixture".into(),
-        ..Default::default()
-    };
-    let mut session = mercury_engine::Session::open_for_profile(directory, None, home).unwrap();
-    let (events, _rx) = async_channel::unbounded();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        session.turn_with_options(
-            config,
-            options,
-            "Describe the frames".into(),
-            files,
-            events,
-            CancellationToken::new(),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let body = received.try_recv().unwrap();
-    assert!(received.try_recv().is_err());
-    let parts: Vec<_> = body["input"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v["content"].as_array())
-        .flatten()
-        .collect();
-    let images: Vec<_> = parts
-        .iter()
-        .filter(|v| v["type"] == "input_image")
-        .collect();
-    assert_eq!(images.len(), 1);
-    assert!(
-        images[0]["image_url"]
-            .as_str()
-            .unwrap()
-            .starts_with("data:image/jpeg;base64,")
-    );
-    assert!(
-        !parts
-            .iter()
-            .any(|v| v["type"] == "input_audio" || v["type"] == "input_file")
-    );
-    server.abort();
 }

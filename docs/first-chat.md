@@ -47,6 +47,8 @@ If Mercury confirms the selected local model accepts only text, an image stays i
 
 Open **Context usage** in the status bar to see the estimated size of the conversation. **Your messages** includes expanded file references and attached text or images. Once earlier turns are summarized, their files count toward the summary only through the summary text.
 
+A chat that runs on your saved ChatGPT sign-in also shows a **Plan allowance** there. It is the plan's own limit and is separate from the size of the conversation. Mercury checks it when you open the panel. If a check fails, the allowance is shown as unavailable, because it is unknown and not used up. A limit stays on screen until a later check of the same account confirms it has lifted. **Review fallback models** opens the model settings and changes nothing by itself. A chat on another gateway uses that gateway's sign-in, so its allowance is not shown.
+
 In the Chats sidebar, expand **Cron jobs** and choose a routine to see its five most recent runs. Each routine shows its own history.
 
 From the floating HUD, opening **Keyboard Shortcuts** or another settings page brings the main window forward. The chat model picker opens inside the HUD.
@@ -69,7 +71,7 @@ Approval uses the Google sign-in Mercury saved for the exact gateway address in 
 
 **Settings → Providers → Accounts → OpenCode Go** (or **API keys → OpenCode Go**) opens the OpenCode Go key form; saving a key for `https://opencode.ai/inference/go`, then **Discover models** lists the models that key can use. Mercury also accepts the older `https://opencode.ai/zen/go/v1` URL, but the documented `/inference/go` base is the preferred and verified route.
 
-OpenCode Go requires a stable `x-opencode-session` on every inference request; Mercury derives one from the conversation and sends it with Bearer auth and a `Mercury/<version>` user agent. The catalog also lists decision and embedding models; Mercury's chat picker shows only `chat` models. Each model names a native protocol (`chat-completions`, `responses`, or `messages`) and Mercury routes to that protocol, falling back to Chat Completions when the catalog names an unsupported one such as `interactions`. Picker rows show the native protocol. The Model page also shows the rolling, weekly, and monthly Go usage meters from `/v1/usage`.
+OpenCode Go requires a stable `x-opencode-session` on every inference request; Mercury derives one from the conversation and sends it with Bearer auth and a `Mercury/<version>` user agent. The catalog also lists decision and embedding models; Mercury's chat picker shows only `chat` models. Each model names a native protocol (`chat-completions`, `responses`, or `messages`) and Mercury routes to that protocol, falling back to Chat Completions when the catalog names an unsupported one such as `interactions`. Picker rows show the native protocol. The Model page also shows the rolling, weekly, and monthly Go usage meters from `/v1/usage`. A dash means the provider did not report a usable value. If no window reports usage or status, refresh to retry.
 
 When a model whose native API is Responses or Messages has to use the Chat Completions fallback, OpenCode translates the request and response. Tool calls keep the same Mercury contract, but protocol-specific features from the native wire may not be available on the fallback route. Mercury saves the selected native route — protocol, catalog base URL, reasoning field, and supported efforts — with the saved endpoint and the remote gateway's provider record. Sessions created without desktop options, conversation compaction, one-shot requests, and plugin structured inference all use that route, so they do not silently switch to Chat Completions. Remote gateway sessions keep the same route after a restart.
 
@@ -83,6 +85,14 @@ OpenCode Go entitlement failures are reported as-is: a rejected key, a workspace
 
 Command Code publishes no usage or balance API, so the Go-style meters are not shown; billing and usage live in Command Code Studio (`https://commandcode.ai/studio`). A `403 upgrade_required` is surfaced with that link.
 
+## See your Nous Portal billing
+
+Sign in to Nous Portal and open **Settings → Billing** to read the balance, spending cap and other details your role can see. **Usage** in the sidebar and `/usage` open the same page. Mercury reads the details when you choose **Refresh billing details**. The page has no purchase or payment action. **Manage billing in Nous Portal** opens your browser.
+
+If Portal cannot answer, the page says the balance is unknown. An account or role without billing access gets its own message, and so does a sign-in that Portal no longer accepts. Reopening Settings on Billing checks the current sign-in before showing a balance. A reply for a previous sign-in is discarded.
+
+The Desktop `portal-billing` feature includes this page and the one-time free-tier offer. It is on by default. A build without it makes no billing request and shows neither the page, `/subscription`, `/topup` nor the offer. **Usage** then opens the model settings. Portal sign-in, provider setup and chat work the same in both builds.
+
 ## Find your chats
 
 To bring chats over from Hermes, open **Import sessions**, choose your `state.db` and select **Read history**. Use **Import all** or search and choose **Import matching**. See [Switch from Hermes](migrate-to-mercury.md) for the local chat command and what gets copied.
@@ -94,6 +104,16 @@ The sidebar keeps pinned chats in their own **Pinned** section above your agents
 When a remote machine is connected, choose **All connected machines** in the sidebar. This shows active chats on this device and up to 1,000 recent chats per connected gateway. Search by title, machine or profile. Each row shows its machine and profile, even if both machines call their profile `default`. Select a row to switch to its machine and open the chat.
 
 **Refresh** updates the combined list. If a machine is unavailable, use **Retry** beside it while the other chats remain usable. **Stop** appears beside the running chat on its own machine. Choose **Back to this machine** to leave the combined view.
+
+## Reuse a prompt in another local chat
+
+In builds with the [optional prompt history plugin](../crates/gateway/README.md#owner-prompt-history), open **Settings → Chat** and turn on **Suggest sent prompts**. This is off by default, including after a named profile import. **Personality** is still available independently.
+
+If the gateway cannot load suggestions, **Retry** in **Settings → Chat** checks the same connection again. It reads history without resending any prompt.
+
+Type the start of a prompt you sent from the composer. **Use suggestion** fills in the draft. Review it and press **Send** when ready. **Dismiss** hides that suggestion until you edit the draft. These controls leave normal typing and input method shortcuts alone.
+
+This setting stores eligible prompts in a **plaintext** history file inside the current local profile. Other clients using that same file can read them. Mercury skips credential-shaped text, but a filter cannot recognize every sensitive message. Turn the setting off to clear suggestions and stop reads and writes. Existing history remains on disk. To erase it, turn the setting off, close other clients sharing the file and remove `.hermes_history` in that profile. This leaves the chat transcripts intact.
 
 ## Branch into a different project
 
@@ -109,7 +129,7 @@ A paste goes only to the terminal connection where you requested it. If another 
 
 ## Follow a local routine result
 
-In **Routines → Inbox**, select a result. **Open result chat** opens the conversation for that run. **Routine chat** takes you back to its source. **Show run** selects the run that delivered this result, even if the routine has run again. After switching profiles or choosing another result, use the links on the newly selected item.
+In **Routines → Inbox**, select a result. When new results arrive, refreshing the local Inbox keeps the selected result open while it remains in history. **Open result chat** opens the conversation for that run. **Routine chat** takes you back to its source. **Show run** selects the run that delivered this result, even if the routine has run again. After switching profiles or choosing another result, use the links on the newly selected item.
 
 ## Follow a remote routine result
 
@@ -146,6 +166,8 @@ When a turn reaches a tool requiring approval, Mercury shows **Approval required
 To attach a file from a chat, open the command palette, type **Attach file**, and press Enter. Choose a file in the system dialog or press Esc to cancel. Your draft stays in the composer.
 
 When a single **Approval required** card appears, read the tool and its arguments. Open the command palette and type the full action name, **Deny** or **Allow once**. Check the tool name beside the highlighted action and press Enter. Esc leaves the request pending. After a reconnect or a change of request, reopen the palette to review the current card. If several cards are pending, use the buttons on each card.
+
+On a settings page, press Tab to move to the next text field and Shift+Tab to go back. The page scrolls to keep the field in view, and moving past the last field returns to the first. Fields you cannot edit while a reply is running are skipped. Buttons, switches and menus are not part of this order yet.
 
 In the palette, type **Routines** or **Star map** and press Enter to open that page. **Library** and **Artifacts** find the same page in either layout. You can also search for **Cron jobs** to open Routines.
 

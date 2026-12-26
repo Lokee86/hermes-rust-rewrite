@@ -706,6 +706,18 @@ pub fn format_combo(combo: &str) -> String {
 
 #[cfg(test)]
 #[test]
+fn non_latin_layouts_follow_the_physical_w_key_and_ime_composition_is_never_a_chord() {
+    use keyboard::key::{Code, NativeCode, Physical};
+    let combo = |key: keyboard::Key, physical| combo_from_key(&key, physical, keyboard::Modifiers::COMMAND);
+    let code_w = Physical::Code(Code::KeyW);
+    assert_eq!(combo(keyboard::Key::Character("w".into()), code_w), Some("mod+w".into()));
+    assert_eq!(combo(keyboard::Key::Character("ц".into()), code_w), Some("mod+w".into()), "a Cyrillic layout falls back to KeyW");
+    assert_eq!(combo(keyboard::Key::Named(keyboard::key::Named::Process), code_w), None, "IME composition keystrokes are never chords");
+    assert_eq!(combo(keyboard::Key::Character("w".into()), Physical::Unidentified(NativeCode::Unidentified)), Some("mod+w".into()));
+}
+
+#[cfg(test)]
+#[test]
 fn shortcut_labels_use_platform_key_names() {
     if cfg!(target_os = "macos") {
         assert_eq!(format_combo("mod+enter"), "⌘↵");

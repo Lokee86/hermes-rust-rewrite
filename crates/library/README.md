@@ -71,7 +71,7 @@ A named-profile archive stores file modification times to whole seconds, includi
 
 A named-profile archive records which private workspace belongs to each session. Importing the profile in a different data directory restores those paths into the imported copy, even when the original is still present. A working directory selected outside that session keeps its saved path. Archives created before this ownership record use the existing path recovery rules.
 
-Pending desktop links, the handoff lock and desktop recovery records stay on the source device. Named-profile imports discard these entries from older archives, including those in nested profiles. Files with the same names inside a project are preserved.
+Pending desktop links, the handoff lock, desktop recovery records and the prompt recall consent and lock files stay on the source device. Named-profile imports discard these entries from older archives, including those in nested profiles. Files with the same names inside a project are preserved.
 
 Earlier versions kept a `conversation.json` per chat, `library.json` and `cron/jobs.json`. A chat
 moves when its owner next opens it, the catalog when the library opens, and routines at their next
@@ -136,7 +136,7 @@ copied into the catalog once. Its source file is retained unchanged.
 
 The branch records where it came from. `branch_origin(id)` returns the parent and the number of turns copied, and `branches(id)` lists a conversation's branches, oldest first. Both survive a restart. A branch pins its own system instructions when its first new turn starts, so it reads the project instructions of its own workspace.
 
-The gateway uses `Library::branch_session_keyed(source_id, title, count, request_key)`. An omitted or zero count copies the whole transcript. A positive count selects the first turns with a prompt, transcript entries, or attachments. Retrying with the same source and request key returns the published branch. Use a new request key if an earlier attempt left an unpublished branch directory. Supply a title if the automatic numeric suffix has reached its limit.
+The gateway uses `Library::branch_session_keyed(source_id, title, count, request_key)`. An omitted or zero count copies the whole transcript. A positive count selects the first turns with a prompt, transcript entries, or attachments. The selection can end before a running turn but cannot include it. Retrying with the same source and request key returns the published branch. Use a new request key if an earlier attempt left an unpublished branch directory. Supply a title if the automatic numeric suffix has reached its limit.
 
 ## Move a conversation
 
@@ -244,6 +244,8 @@ folder row counts toward the 20,000-row limit, including orphaned references.
 
 - **Preserve** covers projects with all folders present, persona, notes,
   eligible skill folders and supported attachments. Skills require review.
+  A skill with more than four nested folder levels or 64 files stays pending
+  as a whole. Move deeper references up before importing again.
 - **Transform** joins compression continuations, keeps available project
   folders and converts supported settings. Routines arrive paused.
 - **Skip** leaves hidden or subagent sessions, archived or unavailable
@@ -383,6 +385,10 @@ The preview checks platform sections in `config.yaml` and legacy
 `.env` variable names. The same package names work in lists and under
 `plugins/`, including `platforms/lark`, `weixin-platform` and `qqbot`.
 Feishu and Lark share one review row that lists each detected location.
+If the destination's catalog withdrawal record is unreadable or its installation
+index lists that package twice, the report asks for repair before review.
+A new profile without an update record uses the bundled catalog. The import
+leaves the index, update record and connection state untouched.
 The preview records explicit enablement, recognized chat
 policies and the sizes of user lists. It identifies private fields such
 as `home_channel` and `account_id` by name. Confirm their values in the
@@ -405,6 +411,8 @@ and [transport qualification requirements](../gateway/ADAPTER_CONTRACT.md#packag
 
 A distribution is a directory or repository whose root holds `distribution.yaml`. `Library::install_distribution` publishes a new profile from it, and `Library::update_distribution` refreshes that profile from the source the manifest records.
 
+The recorded source is visible in the install report, profile listing and export. Authenticate through a Git credential helper or SSH agent. Use `git@host:path` for shorthand remotes or `ssh://user@host/path` for other SSH usernames. Mercury refuses repository URLs containing passwords, HTTP usernames, queries or fragments. Failed clones report the process status and omit Git diagnostics, which can contain private data.
+
 ```rust
 # use mercury_library::Library;
 let library = Library::open("/srv/profiles")?;
@@ -419,7 +427,8 @@ println!("wrote {:?}, kept {:?}", report.written, report.kept);
 | `config.yaml` | Overridden | Written | Kept once the profile has one; `force_config` takes the author's copy |
 | `cron/jobs.json` | Managed | Merged by job id, stored trimmed; a newly shipped job arrives paused | Same, and each job keeps the installer's enabled or paused state and run record |
 | `skills/<category>/<name>/` | Managed | Staged as a complete folder | Refresh pristine files, retire unchanged removed files and keep local additions and edits. Refuse a collision with another installed skill before writing. |
-| `memories/`, `sessions/`, `logs/`, `workspace/`, `home/`, `backups/`, `uploads/`, `cache/`, `local/`, `plugin-data/`, `state-snapshots/` | Preserved | Never read | Never touched |
+| `memories/`, `sessions/`, `logs/`, `plans/`, `workspace/`, `home/`, `backups/`, `uploads/`, `cache/`, `local/`, `plugin-data/`, `state-snapshots/` | Preserved | Never read | Never touched |
+| `profiles/` and its children | Preserved | No child profiles installed | Child identities, configuration and data stay local even with `force_config` |
 | `.env`, `auth.json`, `accounts-oauth.json`, `.mercury-storage-key` and its `.lock`, and `state.db` / `mercury.db` with their `-wal`, `-shm` and `-journal` sidecars, at any depth | Preserved | Never read | Never touched |
 | `mercury-profile-identity.json` | Preserved | Never written: the installer mints the profile's id | Never replaced, even when the manifest claims the file |
 

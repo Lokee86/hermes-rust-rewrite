@@ -116,9 +116,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             return match item {
                 // About shows the update; the download starts at once, as upstream's Update does.
                 Item::AppUpdate => {
-                    let _ = app.update(Message::Navigate(super::Screen::Provider));
-                    let _ = app.update(Message::SettingsView(settings::View::About));
-                    app.update(Message::Updates(updates::Action::Download))
+                    app.portal_connected = mercury_engine::portal::is_available();
+                    Task::batch([
+                        app.update(Message::SettingsView(settings::View::About)),
+                        app.update(Message::Updates(updates::Action::Download)),
+                    ])
                 }
                 Item::Introduction => { app.onboarding.open = true; Task::none() }
                 Item::CheckIn => app.update(Message::Starter(super::starter::Action::CheckInReopen)),

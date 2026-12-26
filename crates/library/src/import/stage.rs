@@ -112,9 +112,10 @@ fn skill_files(folder: &Path) -> Result<BTreeMap<String, String>> {
                 kind.is_dir() || kind.is_file(),
                 "Replace linked or special entries with regular files and folders before importing"
             );
-            if kind.is_dir() && depth < 4 {
+            if kind.is_dir() {
+                ensure!(depth < 4, "the skill has more than four folder levels");
                 pending.push((entry.path(), depth + 1));
-            } else if kind.is_file() {
+            } else {
                 let path = entry.path();
                 let key = path
                     .strip_prefix(folder)?

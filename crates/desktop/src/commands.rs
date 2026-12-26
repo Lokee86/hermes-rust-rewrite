@@ -1123,14 +1123,14 @@ mod tests {
             app.voice.recording = true;
             for ((event, status), index) in events.into_iter().zip(statuses).zip([0, 0, 0, 0, 0, 0, 1, 0, 0, 0]) {
                 if let iced::Event::Keyboard(event) = event {
-                    let _ = app.dispatch_keyboard(event, status);
+                    let _ = app.dispatch_keyboard(event, status, iced::window::Id::unique());
                     assert!(app.commands.is_open());
                     assert_eq!(app.commands.selected, index);
                     assert!(app.voice.recording);
                 }
             }
             let iced::Event::Keyboard(escape) = key(Named::Escape) else { unreachable!() };
-            let _ = app.dispatch_keyboard(escape, iced::event::Status::Ignored);
+            let _ = app.dispatch_keyboard(escape, iced::event::Status::Ignored, iced::window::Id::unique());
             assert!(!app.voice.recording);
         });
     }

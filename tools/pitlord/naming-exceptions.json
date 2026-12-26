@@ -1,4 +1,5 @@
 [
+  {"path": "crates/plugins/prompt-history/src/lib.rs", "literal": ".hermes_history", "count": 1, "reason": "Prompt toolkit history file shared with the stock client", "remove_when": "Stock clients retire the shared prompt history format"},
   {"path": "crates/plugins/openai/src/lib.rs", "literal": "X-Hermes-Session-Id", "count": 1, "reason": "Published session-continuation header for OpenAI-compatible clients", "remove_when": "Stock clients retire the X-Hermes-Session-Id header"},
   {"path": "crates/plugins/openai/src/lib.rs", "literal": "x-hermes-session-id", "count": 1, "reason": "Published session-continuation header for OpenAI-compatible clients", "remove_when": "Stock clients retire the X-Hermes-Session-Id header"},
   {"path": "crates/plugins/openai/tests/openai_compat.rs", "literal": "x-hermes-session-id", "count": 1, "reason": "Published session-continuation header for OpenAI-compatible clients", "remove_when": "Stock clients retire the X-Hermes-Session-Id header"},
@@ -308,6 +309,9 @@
   {"path": "crates/gateway/tests/http_runs.rs", "literal": "__Secure-hermes_session_at_", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "crates/gateway/tests/http_runs.rs", "literal": "hermes-gateway-ticket.", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "crates/gateway/tests/http_runs.rs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/tests/openrpc_stock_behavior.rs", "literal": "\"hermes\"", "count": 3, "reason": "Stock relay handle for the default profile", "remove_when": "Stock Bot Chat retires this alias"},
+  {"path": "crates/gateway/tests/openrpc_stock_behavior.rs", "literal": "hermes-gateway-ticket.", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/tests/openrpc_stock_behavior.rs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "crates/gateway/tests/profile_host.rs", "literal": "hermes-gateway-ticket.", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "crates/gateway/tests/profile_host.rs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "crates/gateway/tests/status_report_launch.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},

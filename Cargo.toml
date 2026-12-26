@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/native-speech", "crates/engine", "crates/desktop", "crates/library", "crates/gateway", "crates/gateway/core", "crates/plugins/a2a", "crates/plugins/discord", "crates/plugins/telegram", "crates/plugins/slack", "crates/plugins/whatsapp", "crates/telegram", "crates/python-host", "crates/plugins/reliquary", "crates/support/warlock", "crates/providers/cliproxyapi", "crates/providers/cliproxyapi-launcher", "crates/plugins/teams", "crates/plugins/optimization", "crates/plugins/document", "crates/plugins/kanban", "crates/plugins/moa", "crates/plugins/pdf", "crates/plugins/openai"]
+members = ["crates/native-speech", "crates/engine", "crates/desktop", "crates/library", "crates/gateway", "crates/gateway/core", "crates/plugins/a2a", "crates/plugins/discord", "crates/plugins/telegram", "crates/plugins/slack", "crates/plugins/whatsapp", "crates/telegram", "crates/python-host", "crates/plugins/reliquary", "crates/support/warlock", "crates/providers/cliproxyapi", "crates/providers/cliproxyapi-launcher", "crates/plugins/teams", "crates/plugins/optimization", "crates/plugins/document", "crates/plugins/kanban", "crates/plugins/moa", "crates/plugins/pdf", "crates/plugins/openai", "crates/plugins/portal-billing"]
 default-members = ["crates/desktop"]
 exclude = ["vendor"]
 resolver = "2"

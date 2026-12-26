@@ -50,6 +50,8 @@ const FIELDS:&[Field]=&[
 ];
 #[derive(Clone,Debug)]
 pub(super) enum Action {
+    #[cfg(feature = "prompt-history")]
+    Recall(recall::Action),
     Approval(&'static str),
     SetMemoryProviderId(String),
     MemoryProvidersLoaded(PathBuf, uuid::Uuid, Result<serde_json::Value, String>),
@@ -73,8 +75,12 @@ pub(super) enum Action {
     Set(&'static str,String,View), Edit(&'static str,String),Apply(View),Browse,DirectoryChosen(Result<Option<PathBuf>,String>),
     Restore(String),RestoreDone(String,Result<serde_json::Value,String>),Delete(String),DeleteDone(String,Result<serde_json::Value,String>),CancelDelete,ConfirmDelete,Maintain,MaintainDone(Result<serde_json::Value,String>),
 }
+#[cfg(feature = "prompt-history")]
+pub(super) mod recall;
 #[derive(Default)]
 pub(super) struct State {
+    #[cfg(feature = "prompt-history")]
+    pub(super) recall: recall::State,
     pub saved:ProfileSettings,
     /// Another agent's settings, edited from this window: its keep-awake belongs to its own window.
     passive:bool,
@@ -198,6 +204,10 @@ impl State {
     pub fn load(root:&Path)->Self{Self::load_with(root,false)}
     fn load_with(root:&Path,passive:bool)->Self{
         let mut state=Self::default(); state.passive=passive;
+        #[cfg(feature = "prompt-history")]
+        if !passive {
+            state.recall.load(root);
+        }
         match ProfileSettings::load(root) {
             Ok(saved)=>{
                 state.saved=saved;
@@ -333,26 +343,32 @@ fn finish_memory_save(
 /// The settings the page shows: the viewed agent's on its agent page, else this window's.
 fn settings(app:&Mercury)->&State{ super::profiles::owner_settings(app).unwrap_or(&app.profile_settings) }
 
+fn change_approval(app: &mut Mercury, lib: &Library, mode: &str) -> Task<Message> {
+    let state = &mut app.profile_settings;
+    let changes = serde_json::Map::from_iter([("approval_mode".to_owned(), serde_json::json!(mode))]);
+    match ProfileSettings::update(lib, &changes) {
+        Ok(saved) => {
+            state.saved = saved;
+            state.feedback = Some(Ok(tr("Approval mode saved.").into()));
+            if !super::profiles::owner_active(app) && !app.chat.is_remote() {
+                return app.refresh_approval(true);
+            }
+        }
+        Err(error) => {
+            state.feedback = Some(Err(format!("{error:#}")));
+            app.error(tr("Could not save the approval mode."));
+        }
+    }
+    Task::none()
+}
+
 fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
     let Some(lib)=app.library.clone() else{return Task::none()};
     let state=&mut app.profile_settings;
     match action {
-        Action::Approval(mode) => {
-            let changes = serde_json::Map::from_iter([("approval_mode".to_owned(), serde_json::json!(mode))]);
-            match ProfileSettings::update(&lib, &changes) {
-                Ok(saved) => {
-                    state.saved = saved;
-                    state.feedback = Some(Ok(tr("Approval mode saved.").into()));
-                    if !super::profiles::owner_active(app) && !app.chat.is_remote() {
-                        return app.refresh_approval(true);
-                    }
-                }
-                Err(error) => {
-                    state.feedback = Some(Err(format!("{error:#}")));
-                    app.error(tr("Could not save the approval mode."));
-                }
-            }
-        }
+        Action::Approval(mode) => return change_approval(app, &lib, mode),
+        #[cfg(feature = "prompt-history")]
+        Action::Recall(action) => return recall_action(app, action),
         Action::MemoryProvidersLoaded(root, request, result)
             if root == lib.root() && state.inventory_request == Some(request) =>
         {
@@ -767,6 +783,8 @@ pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
             }
         }
     }
+    #[cfg(feature = "prompt-history")]
+    rows.extend(recall_row(app, state, page, dark));
     for f in FIELDS.iter().filter(|f|f.page==page){
         if page == View::Memory && !matches!(state.saved.memory_provider, MemoryProvider::Auto | MemoryProvider::Notes) {
             continue;
@@ -1146,4 +1164,137 @@ mod memory_picker_tests {
             assert!(labels.iter().any(|s| s == expected), "{labels:?}");
         });
     }
+}
+
+#[cfg(feature = "prompt-history")]
+fn recall_message(action: recall::Action) -> Message {
+    Message::ProfileSetting(Action::Recall(action))
+}
+
+#[cfg(feature = "prompt-history")]
+fn recall_root(app: &Mercury) -> Option<&Path> {
+    if app.profile_settings.passive || app.chat.is_remote()
+        || app.connections.config.mode != crate::connections::Mode::Local
+    {
+        return None;
+    }
+    Some(app.library.as_ref()?.root())
+}
+
+#[cfg(feature = "prompt-history")]
+fn recall_row(app: &Mercury, state: &State, page: View, dark: bool) -> Option<Element<'static, Message>> {
+    if page != View::Chat || !std::ptr::eq(state, &app.profile_settings) {
+        return None;
+    }
+    let root = recall_root(app)?.to_owned();
+    let control: Element<'static, Message> = if state.recall.saving() {
+        text(tr("Saving…")).size(13).into()
+    } else {
+        super::settings::switch(state.recall.enabled(), move |on| {
+            recall_message(recall::Action::Toggle(root.clone(), on))
+        }, dark)
+    };
+    let control = if let Some(retry) = state.recall.retry_action() {
+        let retry = button(text(tr("Retry")).size(12))
+            .padding([4, 9]).on_press(recall_message(retry)).style(ui::quiet_button);
+        row![retry, control].spacing(10).align_y(Alignment::Center).into()
+    } else {
+        control
+    };
+    Some(super::settings::card_row(tr("Suggest sent prompts"),
+        tr("Save eligible prompts in this profile’s local history. Turning this off stops reads and writes and clears suggestions."),
+        control, dark))
+}
+
+#[cfg(feature = "prompt-history")]
+pub(super) fn refresh_recall(message: &Message) -> bool {
+    matches!(message, Message::SyncTick | Message::ProfileSetting(Action::Recall(_)) | Message::Send)
+}
+
+#[cfg(feature = "prompt-history")]
+pub(super) fn sync_recall(app: &mut Mercury, refresh: bool) -> Task<Message> {
+    if !refresh && !app.profile_settings.recall.enabled() { return Task::none(); }
+    let root = recall_root(app).map(Path::to_owned);
+    let connection = app.chat.connection();
+    app.profile_settings.recall.sync(root.as_deref(), connection, refresh).map(recall_message)
+}
+
+#[cfg(feature = "prompt-history")]
+pub(super) fn recall_sent(app: &mut Mercury, id: &str, text: Option<&str>) -> Task<Message> {
+    if !app.profile_settings.recall.enabled() { return Task::none(); }
+    let (Some(root), Some(conn)) = (recall_root(app).map(Path::to_owned), app.chat.connection()) else {
+        return Task::none();
+    };
+    app.profile_settings.recall.sent(&root, conn, id, text).map(recall_message)
+}
+
+#[cfg(feature = "prompt-history")]
+fn suggested(app: &Mercury) -> Option<(recall::Ticket, &str)> {
+    if !app.profile_settings.recall.enabled() || !app.chat.ready || app.chat.submitting
+        || app.screen != crate::Screen::Chat || app.composer_menu || app.voice.recording
+    {
+        return None;
+    }
+    app.profile_settings.recall.suggestion(recall_root(app)?, &app.chat.connection()?,
+        &app.current.as_ref()?.id, app.draft_revision, &app.composer.text())
+}
+
+#[cfg(feature = "prompt-history")]
+pub(super) fn recall_hint(app: &Mercury) -> Option<Element<'_, Message>> {
+    let (ticket, suggestion) = suggested(app)?;
+    let preview = suggestion.chars().take(120).collect::<String>().replace('\n', " ");
+    Some(row![
+        text(preview).size(12).width(Fill).color(ui::palette(app.dark).muted),
+        button(text(tr("Use suggestion")).size(12))
+            .on_press(recall_message(recall::Action::Accept(ticket.clone()))),
+        button(text(tr("Dismiss")).size(12))
+            .on_press(recall_message(recall::Action::Dismiss(ticket)))
+    ].align_y(Alignment::Center).spacing(6).into())
+}
+
+#[cfg(feature = "prompt-history")]
+fn recall_action(app: &mut Mercury, action: recall::Action) -> Task<Message> {
+    use iced::widget::text_editor;
+    use recall::Action::*;
+    // The selected route can change while a local preference is being saved.
+    // Settle the matching save without reopening a connection or its history.
+    if let Saved(path, request, ok) = action {
+        if app.library.as_ref().is_some_and(|library| library.root() == path)
+            && app.profile_settings.recall.saved(&path, request) && !ok
+        {
+            app.error(tr("Could not change prompt suggestions").to_owned());
+        }
+        return Task::none();
+    }
+    let Some(root) = recall_root(app).map(Path::to_owned) else { return Task::none(); };
+    let active = app.settings_view == View::Chat && std::ptr::eq(settings(app), &app.profile_settings);
+    match action {
+        Toggle(path, enabled) if active && path == root => {
+            return app.profile_settings.recall.toggle(root, enabled).map(recall_message);
+        }
+        Retry(revision) if active => {
+            if let Some(conn) = app.chat.connection() {
+                return app.profile_settings.recall.retry(&root, conn, revision).map(recall_message);
+            }
+        }
+        Loaded(id, entries) => {
+            if let Some(conn) = app.chat.connection() {
+                app.profile_settings.recall.receive(&root, &conn, id, entries);
+            }
+        }
+        Accept(ticket) => {
+            if let Some((current, suggestion)) = suggested(app) && current == ticket {
+                let text = std::sync::Arc::new(suggestion.to_owned());
+                app.composer.perform(text_editor::Action::SelectAll);
+                return app.update_inner(Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(text))));
+            }
+        }
+        Dismiss(ticket) => {
+            if suggested(app).is_some_and(|(current, _)| current == ticket) {
+                app.profile_settings.recall.dismiss(ticket);
+            }
+        }
+        _ => {}
+    }
+    Task::none()
 }

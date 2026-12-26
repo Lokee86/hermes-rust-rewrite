@@ -208,6 +208,9 @@ async fn ask(
         result = route.complete_json_metered(system, input, "mixture_answer", &schema, meter) => result,
     };
     let answer = reply.ok().and_then(|row| {
+        if row.as_object()?.len() != 1 {
+            return None;
+        }
         row["answer"]
             .as_str()
             .filter(|s| !s.trim().is_empty() && s.len() <= 16384)

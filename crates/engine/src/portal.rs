@@ -460,16 +460,24 @@ mod tests {
             assert_eq!(image_config.model, crate::petgen::DEFAULT_MODEL);
             assert_eq!(image_config.api_key, "fixture");
 
+            let account = account_identity().unwrap();
+            assert!(!account.contains("fixture"));
+
             token.inference_base_url = WELCOME.into();
             std::fs::write(&path, serde_json::to_vec(&token).unwrap()).unwrap();
             assert_eq!(current_inference_endpoint().as_deref(), Some(WELCOME));
+            assert_eq!(account_identity().as_ref(), Some(&account));
+            let other = decode(&json!({"access_token":"fixture","expires_in":3600,
+                "scope":SCOPE,"inference_base_url":WELCOME}), None).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+            assert_ne!(account_identity().unwrap(), account, "a new sign-in is another account");
 
             token.expires_at = 0;
             std::fs::write(&path, serde_json::to_vec(&token).unwrap()).unwrap();
             assert_eq!(current_inference_endpoint(), None);
 
             std::fs::write(&path, b"invalid json").unwrap();
-            let error = billing_overview().await.unwrap_err();
+            let error = billing_state().await.err().unwrap();
             assert_eq!(error.to_string(), "Could not read the desktop Portal session");
 
             let expiry = Utc::now() + chrono::Duration::hours(1);
@@ -486,6 +494,8 @@ mod tests {
             assert!(borrowed.refresh_token.is_none());
             std::fs::write(path.with_file_name("portal-disconnected"), b"").unwrap();
             assert!(cli_session().is_none());
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(account_identity(), None);
             return;
         }
 
@@ -498,6 +508,40 @@ mod tests {
             .output().unwrap();
         assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
             "{}", String::from_utf8_lossy(&result.stdout));
+    }
+
+    #[tokio::test]
+    async fn billing_is_one_bounded_read_that_keeps_the_portals_answer() {
+        use axum::{Router, extract::Request, http::StatusCode, response::IntoResponse};
+        let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(move |request: Request| {
+            let seen = seen.clone();
+            async move {
+                let bearer = request.headers()["authorization"].to_str().unwrap().to_owned();
+                seen.send((request.method().to_string(), request.uri().to_string(), bearer.clone())).unwrap();
+                match bearer.as_str() {
+                    "Bearer large" => vec![b' '; 256 * 1024 + 1].into_response(),
+                    "Bearer member" => (StatusCode::FORBIDDEN, "{\"error\":\"role_required\"}").into_response(),
+                    "Bearer moved" => (StatusCode::FOUND, [("location", "/elsewhere")]).into_response(),
+                    _ => "{\"balanceUsd\":\"1\"}".into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        assert_eq!(read_billing(&origin, "owner").await.unwrap(), (200, b"{\"balanceUsd\":\"1\"}".to_vec()));
+        assert_eq!(read_billing(&origin, "member").await.unwrap().0, 403);
+        assert_eq!(read_billing(&origin, "moved").await.unwrap().0, 302, "the bearer never follows a redirect");
+        assert!(read_billing(&origin, "large").await.unwrap_err().to_string().contains("size limit"));
+        for bearer in ["owner", "member", "moved", "large"] {
+            assert_eq!(requests.recv().await.unwrap(), ("GET".into(), "/api/billing/state".into(), format!("Bearer {bearer}")));
+        }
+        assert!(requests.try_recv().is_err(), "one request per read");
+        server.abort();
+        let error = read_billing("http://127.0.0.1:1", "secret-bearer").await.unwrap_err();
+        assert!(!format!("{error:#}").contains("secret-bearer"));
     }
 
     #[tokio::test]
@@ -523,38 +567,39 @@ mod tests {
     }
 }
 
+/// One read of the account's billing summary and the sign-in it was read with.
+pub struct BillingReply {
+    pub account: String,
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// The sign-in in use now, as a digest that survives a token refresh. `None` when signed out.
+pub fn account_identity() -> Option<String> {
+    let path = store_path().ok()?;
+    let token = read_own(&path).ok()?.or_else(cli_session)?;
+    Some(token.grant())
+}
+
 /// The stock desktop resolves billing on the Portal origin, independently of
-/// the chosen inference provider. Only summarized display fields leave here.
-pub async fn billing_overview() -> Result<Vec<(String,String)>> {
-    let token=credentials().await?;
-    let mut response=client()?.get(format!("{PORTAL}/api/billing/state"))
-        .bearer_auth(&token.access_token).header("Accept","application/json").send().await
-        .map_err(|error| crate::privacy::redacted_request_error("Could not load Portal billing", error, &[&token.access_token]))?;
-    ensure!(response.status().is_success(),"Billing is unavailable (HTTP {}).",response.status());
-    let mut bytes=Vec::new();
-    while let Some(chunk)=response.chunk().await?{
-        ensure!(bytes.len()+chunk.len()<=256*1024,"Billing response exceeded the size limit.");
-        bytes.extend_from_slice(&chunk);
+/// the chosen inference provider. This only reads; the optional billing plugin interprets the reply.
+pub async fn billing_state() -> Result<BillingReply> {
+    let token = credentials().await?;
+    let (status, body) = read_billing(PORTAL, &token.access_token).await?;
+    Ok(BillingReply { account: token.grant(), status, body })
+}
+
+async fn read_billing(origin: &str, bearer: &str) -> Result<(u16, Vec<u8>)> {
+    let mut response = client()?.get(format!("{origin}/api/billing/state"))
+        .bearer_auth(bearer).header("Accept", "application/json").send().await
+        .map_err(|error| crate::privacy::redacted_request_error("Could not load Portal billing", error, &[bearer]))?;
+    let status = response.status().as_u16();
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(body.len() + chunk.len() <= 256 * 1024, "Billing response exceeded the size limit.");
+        body.extend_from_slice(&chunk);
     }
-    let data:Value=serde_json::from_slice(&bytes).context("Invalid billing response")?;
-    ensure!(data.is_object(),"Invalid billing response");
-    let mut rows=Vec::new();
-    for (label,path) in [("Organization","/org/name"),("Role","/org/role"),("Credit balance (USD)","/balanceUsd"),
-        ("Monthly spending cap (USD)","/monthlyCap/limitUsd"),("Auto-reload","/autoReload/enabled"),
-        ("Reload threshold (USD)","/autoReload/thresholdUsd"),("Reload to (USD)","/autoReload/reloadToUsd"),
-        ("Keep going on credits","/keepGoingOnCredits/enabled")]{
-        let display=match data.pointer(path) {
-            Some(Value::String(s)) if !s.trim().is_empty()=>s.chars().take(120).collect(),
-            Some(Value::Number(n))=>n.to_string(),
-            Some(Value::Bool(b))=>if *b{"On".into()}else{"Off".into()},
-            _=>continue,
-        }; rows.push((label.to_owned(),display));
-    }
-    if let Some(last)=data.pointer("/card/last4").and_then(Value::as_str).filter(|s|s.len()==4&&s.bytes().all(|b|b.is_ascii_digit())){
-        let brand=data.pointer("/card/brand").and_then(Value::as_str).unwrap_or("Card").chars().take(30).collect::<String>();
-        rows.push(("Payment method".into(),format!("{brand} •••• {last}")));
-    }
-    Ok(rows)
+    Ok((status, body))
 }
 
 /// A hosted Hermes Cloud agent (the trimmed DTO of the portal's GET /api/agents).

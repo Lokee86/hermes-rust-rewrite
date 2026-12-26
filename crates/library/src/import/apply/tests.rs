@@ -154,6 +154,13 @@ fn messaging_review_finds_package_directories_without_config_or_credentials() {
         assert!(bindings.iter().any(|r| r.reason.contains("plugins/feishu-platform")));
         assert!(!bindings.iter().any(|r| r.reason.contains("plugins/lark")));
     }
+    for item in preview.items.iter().filter(|item| item.reason.contains("Labs")) {
+        assert!(
+            report.pending.contains(item),
+            "Labs bindings must keep their preview unchanged without catalog advice for {}",
+            item.origin
+        );
+    }
     assert!(!target.root().join("plugins").exists());
     fs::create_dir_all(root.join("plugins/qqbot-platform")).unwrap();
     assert!(target.import_upstream_profile(root, &preview).is_err());
@@ -270,6 +277,38 @@ fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() 
         assert!(reason(&target).contains(expected));
         assert_eq!(fs::read(&index).unwrap(), bytes);
     }
+    // A trusted first entry cannot resolve conflicting installation records.
+    let mut duplicate = plugin.clone();
+    duplicate.enabled = false;
+    for entries in [[&plugin, &duplicate], [&duplicate, &plugin]] {
+        let bytes = serde_json::to_vec(&entries).unwrap();
+        fs::write(&index, &bytes).unwrap();
+        let message = reason(&target);
+        assert!(message.contains("Multiple installation records"), "{message}");
+        assert!(!message.contains("Reviewed package"));
+        assert_eq!(fs::read(&index).unwrap(), bytes);
+    }
+    // Duplicates for an unrelated plugin do not change this connection's review.
+    duplicate.name = "other".into();
+    let bytes = serde_json::to_vec(&[&plugin, &duplicate, &duplicate]).unwrap();
+    fs::write(&index, &bytes).unwrap();
+    assert!(reason(&target).contains("already enabled"));
+
+    // A missing status on a fresh install is normal. A broken one cannot
+    // show whether a previously trusted package has since been withdrawn.
+    let status = root.join("plugins/auto-update.json");
+    fs::write(&status, "private-catalog-failure").unwrap();
+    let message = reason(&target);
+    assert!(message.contains("Cannot verify catalog withdrawals"), "{message}");
+    assert!(!message.contains("private-catalog-failure"));
+    assert!(!message.contains("Reviewed package"));
+    assert_eq!(fs::read_to_string(&status).unwrap(), "private-catalog-failure");
+    fs::remove_file(&status).unwrap();
+    fs::create_dir(&status).unwrap();
+    assert!(reason(&target).contains("Cannot verify catalog withdrawals"));
+    fs::remove_dir(&status).unwrap();
+    assert!(reason(&target).contains("already enabled"));
+    assert_eq!(fs::read(&index).unwrap(), bytes);
     let (_other, other) = library();
     assert!(reason(&other).contains("Package not installed"));
     let mut previous = plugin.clone();
