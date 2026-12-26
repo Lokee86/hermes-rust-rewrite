@@ -64,6 +64,25 @@ fn a_reply_separates_a_limit_from_usage_and_from_no_answer() {
 }
 
 #[test]
+fn a_reset_time_requires_every_full_window_to_report_one() {
+    for name in ["primary_window", "secondary_window"] {
+        let mut raw = reply(100.0, 100.0, false);
+        raw["rate_limit"][name].as_object_mut().unwrap().remove("reset_at");
+        let read = allowance(&raw).unwrap();
+        assert!(read.limited);
+        assert_eq!(read.resets_at(), None, "{name} omitted the reset");
+        for invalid in [json!(null), json!(0), json!(-1), json!("later"), json!(i64::MAX)] {
+            raw["rate_limit"][name]["reset_at"] = invalid;
+            assert_eq!(allowance(&raw).unwrap().resets_at(), None, "{raw}");
+        }
+
+        raw["rate_limit"][name]["used_percent"] = json!(99.0);
+        let other = if name == "primary_window" { RESET + 500 } else { RESET };
+        assert_eq!(allowance(&raw).unwrap().resets_at(), Some(other));
+    }
+}
+
+#[test]
 fn window_and_plan_fields_accept_only_plain_values() {
     let read = window(&json!({"used_percent":0,"limit_window_seconds":59,"reset_at":0})).unwrap();
     assert_eq!(read, Window { minutes: None, used: 0.0, resets_at: None });

@@ -1092,6 +1092,7 @@
   ["Light or dark", "浅色或深色", "淺色或深色"],
   ["Limit reached. ChatGPT refuses new requests until it resets.", "已达上限。在重置之前，ChatGPT 会拒绝新请求。", "已達上限。在重設之前，ChatGPT 會拒絕新要求。"],
   ["Limit reached. Its reset time has passed. Refresh to confirm.", "已达上限。重置时间已过，请刷新以确认。", "已達上限。重設時間已過，請重新整理以確認。"],
+  ["Limit reached. Reset time unavailable. Refresh to check again.", "已达上限。重置时间未知，请刷新以重新检查。", "已達上限。重設時間未知，請重新整理以再次檢查。"],
   ["Limits", "限制", "限制"],
   ["Line limit for tool output.", "工具输出的行数上限。", "工具輸出的行數上限。"],
   ["Link PHY", "关联 PHY", "關聯 PHY"],
