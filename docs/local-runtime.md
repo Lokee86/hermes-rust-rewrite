@@ -275,6 +275,8 @@ Set `delegation.auto_resume` to `true` in the profile to try an eligible child o
 
 Continuation opens the original child conversation in its original worktree. It requires the same provider, role and permissions, at least one saved file read or search, and remaining tool rounds. A missing result, an external action with uncertain effects, a replaced folder or an older record without a workspace identity leaves the child interrupted. Inspect the result before deciding how to proceed. `delegation.list` reports attempts, successful recovery and any late result after a stop under the original ID.
 
+If Mercury cannot save a background result, the open chat marks that task as failed and reports a storage warning on the next turn. A later save by another child preserves the failure. If you restart before another save, Mercury reads the last saved checkpoint. Check the child conversation before retrying.
+
 ## Related docs
 
 - [How a chat runs](architecture.md)
