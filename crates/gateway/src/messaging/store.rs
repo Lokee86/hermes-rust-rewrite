@@ -3,7 +3,7 @@ use super::{RecipientOutcome, types::*};
 #[path = "store_effects.rs"]
 mod effect_store;
 pub(super) use effect_store::{OutboundPolicy, eligible_consent, protection_matches};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{path::Path, sync::Mutex};
@@ -197,6 +197,50 @@ pub fn optional_decode<T: DeserializeOwned>(
         return Ok(None);
     }
     decode(row, index).map(Some)
+}
+
+/// Stage an owner-supplied message and its producer's state in one transaction.
+/// Reusing a producer can only return the same destination and intent.
+pub fn queue_notification(
+    tx: &Transaction<'_>,
+    route: &str,
+    producer: &str,
+    text: String,
+) -> Result<String> {
+    ensure!(
+        super::runtime::valid_id(route) && super::runtime::valid_id(producer),
+        "Invalid messaging destination or producer"
+    );
+    let route = read_route(tx, route)?.context("Unknown messaging destination")?;
+    ensure!(!route.blocked && !route.is_background(), "Messaging destination is unavailable");
+    ensure!(
+        !text.trim().is_empty() && text.len() <= super::runtime::MAX_TEXT,
+        "Invalid messaging notification"
+    );
+    let id = key("notification", &producer)?;
+    let intent = DeliveryIntent {
+        id: id.clone(),
+        room: route.room.clone(),
+        reply_anchor: None,
+        edit_target: None,
+        body: DeliveryBody::Reply(Message::text(text)),
+    };
+    enqueue(tx, &route, None, &intent)?;
+    Ok(id)
+}
+
+pub fn read_notification_text(db: &Connection, route: &str, id: &str) -> Result<Option<String>> {
+    let intent: Option<DeliveryIntent> = db
+        .query_row(
+            "SELECT intent FROM messaging_deliveries WHERE route = ?1 AND id = ?2",
+            params![route, id],
+            |row| decode(row, 0),
+        )
+        .optional()?;
+    Ok(intent.and_then(|intent| match intent.body {
+        DeliveryBody::Reply(message) => Some(message.text),
+        _ => None,
+    }))
 }
 
 impl Store {
@@ -507,18 +551,7 @@ impl Store {
     }
 
     pub fn notification_text(&self, route: &str, id: &str) -> Result<Option<String>> {
-        let db = crate::lock(&self.0);
-        let intent: Option<DeliveryIntent> = db
-            .query_row(
-                "SELECT intent FROM messaging_deliveries WHERE route = ?1 AND id = ?2",
-                params![route, id],
-                |row| decode(row, 0),
-            )
-            .optional()?;
-        Ok(intent.and_then(|intent| match intent.body {
-            DeliveryBody::Reply(message) => Some(message.text),
-            _ => None,
-        }))
+        read_notification_text(&crate::lock(&self.0), route, id)
     }
 
     pub(super) fn existing_route_notification(
@@ -557,6 +590,7 @@ impl Store {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn enqueue(&self, route: &Route, intent: &DeliveryIntent) -> Result<()> {
         self.write(|tx| enqueue(tx, route, None, intent))
     }

@@ -12,6 +12,7 @@ name = "status_report_environment"
 harness = false
 
 [features]
+handoff = ["dep:mercury-handoff-plugin"]
 prompt-history = ["dep:mercury-local-prompt-history-plugin"]
 openai-server = ["dep:mercury-openai-plugin"]
 a2a = ["dep:mercury-a2a-plugin"]
@@ -32,6 +33,7 @@ timeline = ["dep:mercury-timeline-plugin", "dep:mercury-engine"]
 management = ["dep:mercury-management-plugin"]
 
 [dependencies]
+mercury-handoff-plugin = { path = "../plugins/handoff", optional = true }
 mercury-local-prompt-history-plugin = { path = "../plugins/prompt-history", optional = true }
 mercury-openai-plugin = { path = "../plugins/openai", optional = true }
 mercury-a2a-plugin = { path = "../plugins/a2a", optional = true }

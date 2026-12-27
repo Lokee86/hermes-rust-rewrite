@@ -650,6 +650,8 @@ The bundled executable registers Discord, Telegram, Slack, WhatsApp linked devic
 
 The optional `relay` feature adds a [separately enrolled Relay connector](../plugins/relay/README.md) for Telegram direct text. The experimental v1 connector has local fixture coverage only. Leave the feature off to keep the default registrations.
 
+The optional [channel handoff queue](#channel-handoffs) uses the same routes and outbox as `messaging.send`. Build with `--features handoff` and opt in per profile.
+
 See the [messaging plan](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) for live acceptance and future adapters. [WhatsApp Business Cloud routing and delivery status](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/305) precede Signal. Microsoft Teams messaging is planned separately from [Teams access control](#teams-member-profiles).
 
 [Package migration and Labs](ADAPTER_CONTRACT.md#package-migration-and-labs) covers installed Feishu/Lark, Weixin and QQ Bot packages and unsupported DingTalk, WeCom and Yuanbao entries. None has a bundled messaging adapter.
@@ -870,6 +872,22 @@ Every admission records who asked for it: the profile, the session, the workspac
 The backend roadmap covers wider shared-host profile routing, history workflows, service readiness and owner-backed HTTP APIs. Optional MCP servers connect through the Rust engine. [Backend parity plan](../../BACKEND_PARITY_PLAN.md)
 
 Check [native operations](#supported-operations) and the [parity inventory](../../FEATURE_PARITY.md#gateway-contract-inventory) before relying on a stock method or mutation.
+
+## Channel handoffs
+
+Build with `cargo build --locked -p mercury-gateway --features handoff`. Create an empty regular file at `<profile>/plugin-data/handoff/enabled` in the chosen private profile. Connect as its local native owner and check `rpc.discover`. Removing the file hides and disables the three methods. The gateway continues processing committed deliveries, including recovery after a restart.
+
+Use `handoff.request` with a stable `request_id`, an existing authorized `route` and explicit `text`. The gateway checks the destination and stages the message in the same transaction as the queue entry. Only the supplied text is shared. The plugin never copies a session transcript or picks a fallback channel. Retrying the same request returns the original delivery. Changing its route or text fails.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"handoff.request","params":{"request_id":"build-42","route":"<route ID>","text":"Build 42 passed"}}
+```
+
+`handoff.state` accepts `{"request_id":"build-42"}` to reconcile one entry. Each result has `request_id`, `route`, `position`, `delivery_id` and `state`. To read a channel queue, pass `route` alone for the first 50 items in order, then the same `route` and the last `position` as `after`. An empty `items` array ends the list.
+
+`handoff.fail` takes `request_id` and the matching `delivery_id`. It returns `applied: true` only when it first records a gateway rejection or discard. A late report leaves an existing result intact. A different receipt is refused. Pending, blocked and uncertain entries remain with the gateway. Check `messaging.status` and use the existing `messaging.resolve_delivery` procedure for uncertain parts. Only a confirmed send becomes `delivered`. A `partial` or `submitted` result keeps that distinction.
+
+See the [adapter contract](ADAPTER_CONTRACT.md#channel-handoff-receipts) and [owner connection tests](tests/handoff.rs).
 
 ## Messaging approval cards
 
