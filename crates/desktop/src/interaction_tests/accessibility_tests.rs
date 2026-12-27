@@ -872,17 +872,19 @@ fn secondary_viewport_events_do_not_invalidate_the_main_window_read() {
 fn a_repeated_label_stays_with_its_input_when_the_neighbour_changes() {
     isolated_ui_test(|| {
         let app = chat();
-        let frame = |first: &'static str| {
+        let frame = |first: &'static str, height: f32| {
             let view = column![
-                text(first),
-                text("Same"),
+                text(first).height(24),
+                text("Same").height(24),
+                iced::widget::Space::new().height(8),
                 text_input("", "private")
                     .id("owner")
                     .on_input(Message::BaseUrl)
             ];
-            project(&app, container(view).id(MAIN).into(), "owner").unwrap()
+            let list = iced::widget::scrollable(view).height(height).width(300);
+            project(&app, container(list).id(MAIN).into(), "owner").unwrap()
         };
-        let before = frame("Same");
+        let before = frame("Same", 140.);
         let label = focused(&before).labelled_by();
         assert_eq!(label.len(), 1);
         assert_eq!(
@@ -894,7 +896,10 @@ fn a_repeated_label_stays_with_its_input_when_the_neighbour_changes() {
                 .0,
             label[0]
         );
-        for after in [frame("Other"), frame("")] {
+        let clipped = frame("Same", 48.);
+        assert!(focused(&clipped).is_hidden());
+        assert!(focused(&clipped).value().is_none());
+        for after in [frame("Other", 140.), frame("", 140.), clipped] {
             assert_eq!(after.focus, before.focus);
             assert_eq!(focused(&after).labelled_by(), label);
             assert_eq!(

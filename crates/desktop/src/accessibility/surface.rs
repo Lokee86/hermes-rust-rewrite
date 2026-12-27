@@ -323,10 +323,10 @@ impl Operation for Read {
         }
         let focused = state.is_focused();
         let bounds = self.view.visible(bounds);
-        if bounds.is_none() && !focused {
-            return;
-        }
         if let Some(index) = self.fields.entries.iter().position(|f| Some(&f.id) == id) {
+            if bounds.is_none() && !focused {
+                return;
+            }
             // Known inputs keep the same IDs when banners appear or fields scroll out of view.
             let field_id = NodeId(2 + 2 * index as u64);
             if self.nodes.iter().any(|(key, _)| *key == field_id) {
@@ -362,9 +362,9 @@ impl Operation for Read {
             self.nodes.push((field_id, node));
         } else {
             let key = (id, id.is_none().then_some(self.anonymous));
-            let label = preceding
-                .filter(|_| bounds.is_some())
-                .and_then(|source| self.input_label(source, key));
+            // A visible label keeps its identity when only the input is clipped.
+            // Clipped text never becomes a candidate in text().
+            let label = preceding.and_then(|source| self.input_label(source, key));
             if focused {
                 // Unknown inputs never expose their value.
                 let mut node = Node::new(Role::TextInput);
