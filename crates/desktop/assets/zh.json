@@ -2330,6 +2330,7 @@
   ["The vault owner changed. Refresh before trying again.", "凭据库所有者已更改。请刷新后重试。", "認證資料庫所有者已變更。請重新整理後重試。"],
   ["Theme", "主题", "主題"],
   ["Theme and choose your Mercury artwork.", "选择主题和 Mercury 插画。", "選擇主題和 Mercury 插畫。"],
+  ["These settings changed elsewhere. Copy your edits, then select the profile again or reopen Edit bot.", "这些设置已在别处更改。请复制你的修改，然后重新选择该配置文件或重新打开“编辑机器人”。", "這些設定已在別處變更。請複製你的修改，然後重新選取該設定檔或重新開啟「編輯機器人」。"],
   ["Thinking", "思考过程", "思考過程"],
   ["Thinking…", "正在思考…", "正在思考…"],
   ["This Keychain credential is too large to open.", "此钥匙串凭据过大，无法打开。", "此鑰匙圈認證資料過大，無法開啟。"],
