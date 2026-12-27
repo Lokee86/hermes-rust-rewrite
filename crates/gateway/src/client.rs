@@ -966,15 +966,22 @@ impl Inner {
         let response = {
             let mut socket = lock(&self.connection);
             let Some(connection) = socket.as_mut() else { return };
-            let settled = connection.responses.entry(id.into()).or_default();
-            if *lock(settled) {
-                return;
-            }
+            // MCP calls are individual RPCs, not replayable questions. The peer can reuse
+            // an id on its next call, but all copies of this response still share one answer.
+            let settled = if method == "client.mcp" {
+                Arc::default()
+            } else {
+                let answered = connection.responses.entry(id.into()).or_default();
+                if *lock(answered) {
+                    return;
+                }
+                answered.clone()
+            };
             ServerResponse {
                 generation: connection.generation,
                 inner: Arc::downgrade(self),
                 id: id.into(),
-                settled: settled.clone(),
+                settled,
             }
         };
         if !self.options.server_requests || self.events.receiver_count() == 0 {
@@ -1344,6 +1351,27 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn independent_mcp_calls_can_reuse_a_completed_rpc_id() {
+        let (client, mut outgoing) = synthetic_connection_with(ClientOptions {
+            server_requests: true,
+            ..ClientOptions::default()
+        });
+        let mut events = client.subscribe();
+        for result in ["listed", "called"] {
+            client.inner.deliver_request("rpc", "client.mcp", None, false);
+            let ClientMessage::ServerRequest { response, .. } = events.try_recv().unwrap() else {
+                panic!("expected an MCP request");
+            };
+            let duplicate = response.clone();
+            response.respond(json!(result)).unwrap();
+            duplicate.fail(-1, "duplicate").unwrap();
+            assert_eq!(outgoing.try_recv().unwrap()["result"], result);
+            assert!(outgoing.try_recv().is_err());
+        }
+        assert!(lock(&client.inner.connection).as_ref().unwrap().responses.is_empty());
     }
 
     #[tokio::test]
