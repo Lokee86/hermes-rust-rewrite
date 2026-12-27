@@ -272,6 +272,25 @@ fn a_cold_send_requires_a_direct_destination_and_obeys_the_negotiated_units() {
             .len(),
         1
     );
+    // A newline after a full part must not reject the whole reply.
+    intent.body = DeliveryBody::Reply(Message::text("a😀\n"));
+    let parts = limits.prepare(&intent).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].body, DeliveryBody::Reply(Message::text("a😀")));
+    intent.body = DeliveryBody::Reply(Message::text("  \n  "));
+    assert!(limits.prepare(&intent).is_err());
+    intent.body = DeliveryBody::Reply(Message::text("abc   xyz"));
+    let parts = limits.prepare(&intent).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].body, DeliveryBody::Reply(Message::text("abc")));
+    assert_eq!(parts[1].body, DeliveryBody::Reply(Message::text("xyz")));
+
+    intent.body = DeliveryBody::Reply(Message::text("abc".repeat(128)));
+    assert_eq!(limits.prepare(&intent).unwrap().len(), 128);
+    intent.body = DeliveryBody::Reply(Message::text("abc".repeat(129)));
+    assert!(limits.prepare(&intent).is_err());
+    intent.body = DeliveryBody::Reply(Message::text("a😀b"));
+
     for (kind, chat, thread) in [
         (RoomKind::Group, "42", None),
         (RoomKind::Direct, "-42", None),

@@ -304,7 +304,11 @@ fn push_part(
     room: &Room,
     text: &str,
 ) -> Result<(), PreparationFailure> {
-    if text.trim().is_empty() || parts.len() >= 128 {
+    // Telegram cannot send blank chunks. Reject only if the whole reply was blank.
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    if parts.len() >= 128 {
         return Err(PreparationFailure::Rejected);
     }
     parts.push(DeliveryPart {
