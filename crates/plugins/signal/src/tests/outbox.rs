@@ -8,7 +8,8 @@ use mercury_gateway_core::{
         AccessPolicy, Adapter, AdapterConfig, AdapterFactory, AdapterFuture, Advance,
         CONTRACT_VERSION, Capabilities, ConnectionFailure, DeliveryIntent, Descriptor, Disposition,
         EffectIdentity, EffectObservation, Ingress, ObservationResult, PreparationFailure,
-        ProviderDeliveryState, RoomPolicy, VerifiedAdapter, test_support::Model,
+        ProviderDeliveryState, RoomPolicy, VerifiedAdapter,
+        test_support::{Model, account_retry_at_ms},
     },
 };
 use std::{collections::HashSet, sync::Arc, time::Instant};
@@ -16,10 +17,14 @@ use tokio::{sync::mpsc, time::timeout};
 
 const BACKOFF: Duration = Duration::from_secs(8);
 
+fn now_ms() -> i64 {
+    std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64
+}
+
 #[derive(Clone)]
 struct Group {
     ready: mpsc::UnboundedSender<Ingress>,
-    sent: mpsc::UnboundedSender<(Instant, SendAttempt)>,
+    sent: mpsc::UnboundedSender<(i64, SendAttempt)>,
     first: Value,
 }
 
@@ -84,7 +89,7 @@ impl Adapter for Group {
             next["result"]["timestamp"] = json!(TIME + 1);
             group_send_result(&attempt, 8, TIME + 1, &next)
         };
-        self.sent.send((Instant::now(), attempt)).unwrap();
+        self.sent.send((now_ms(), attempt)).unwrap();
         Box::pin(async move { result })
     }
 }
@@ -93,7 +98,9 @@ async fn part(owner: &RunningGateway, stage: &str) -> Value {
     let until = Instant::now() + Duration::from_secs(15);
     loop {
         let status = owner.messaging_status().await.unwrap();
-        let item = &status["deliveries"][0];
+        let [item] = status["deliveries"].as_array().unwrap().as_slice() else {
+            panic!("expected one delivery part: {status}");
+        };
         if item["part_state"] == stage {
             return item.clone();
         }
@@ -105,7 +112,7 @@ async fn part(owner: &RunningGateway, stage: &str) -> Value {
 async fn open(
     model: &Model,
     profile: &std::path::Path,
-    sent: &mpsc::UnboundedSender<(Instant, SendAttempt)>,
+    sent: &mpsc::UnboundedSender<(i64, SendAttempt)>,
     rows: &Value,
 ) -> (RunningGateway, Ingress) {
     let (ready, mut connected) = mpsc::unbounded_channel();
@@ -139,7 +146,7 @@ async fn late_receipts(owner: &RunningGateway, ingress: &Ingress, attempt: &Send
     assert_eq!(pending[0].delivery_id, attempt.delivery_id);
     let mut statuses = Vec::new();
     for (recipient, stage) in [(A, "uncertain"), (B, "sent")] {
-        let observed_at_ms = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64;
+        let observed_at_ms = now_ms();
         let observation = EffectObservation {
             event: format!("delivered-{recipient}"),
             room: attempt.payload.room.clone(),
@@ -182,7 +189,7 @@ async fn restart(
     rows: Value,
     initial: &str,
     final_stage: &str,
-) -> (Value, Value, Vec<(Instant, SendAttempt)>) {
+) -> (Value, Value, Vec<SendAttempt>) {
     let profile = tempfile::tempdir().unwrap();
     let model = Model::new().await;
     let (sent, mut attempts) = mpsc::unbounded_channel();
@@ -220,6 +227,14 @@ async fn restart(
         .unwrap();
     let before = part(&owner, initial).await;
     assert_eq!(before["attempt"], 1);
+    let deadline = account_retry_at_ms(&ingress);
+    if initial == "pending" {
+        assert_eq!(before["error"], "rate_limited");
+        let delay = BACKOFF.as_millis() as i64;
+        assert!((at + delay..=now_ms() + delay).contains(&deadline.unwrap()));
+    } else {
+        assert_eq!(deadline, None);
+    }
     owner.shutdown().await.unwrap();
     assert_eq!(first.effect.recipients, members());
     assert_eq!(first.attempt, 1);
@@ -236,20 +251,8 @@ async fn restart(
             .as_deref(),
         Some("10")
     );
-    if initial == "pending" {
-        assert_eq!(before["error"], "rate_limited");
-        let status = reopened.messaging_status().await.unwrap();
-        let held = &status["deliveries"][0];
-        assert_eq!(held["id"], first.delivery_id);
-        assert_eq!(held["attempt"], 1);
-        assert_eq!(held["part_state"], "pending");
-        assert_eq!(held["error"], "rate_limited");
-        // Leave an observable interval on the new connection before the send is due.
-        assert!(
-            at.elapsed() + Duration::from_secs(1) < BACKOFF,
-            "restart missed the cooldown"
-        );
-    }
+    // A slow restart can outlast the delay. Compare the durable deadline in either case.
+    assert_eq!(account_retry_at_ms(&ingress), deadline);
     let replay = event.submit(&ingress, vec![], None).await.unwrap();
     assert!(replay.receipts[0].repeated);
     let after = part(&reopened, final_stage).await;
@@ -266,10 +269,14 @@ async fn restart(
                 .is_err()
         );
     }
+    let final_status = reopened.messaging_status().await.unwrap();
+    assert_eq!(final_status["deliveries"].as_array().unwrap().len(), 1);
+    assert_eq!(final_status["deliveries"][0]["id"], first.delivery_id);
     reopened.shutdown().await.unwrap();
     assert_eq!(model.requests().len(), 1);
-    let mut sends = vec![(at, first)];
-    while let Ok(send) = attempts.try_recv() {
+    let mut sends = vec![first];
+    while let Ok((retried, send)) = attempts.try_recv() {
+        assert!(retried >= deadline.expect("unexpected retry"));
         sends.push(send);
     }
     (before, after, sends)
@@ -308,10 +315,9 @@ async fn a_fully_rate_limited_group_retries_once_after_the_longest_delay() {
     let rows = json!([limited(A, BACKOFF.as_secs()), limited(B, 1)]);
     let (_, after, sends) = restart(rows, "pending", "sent").await;
     assert_eq!(after["attempt"], 2);
-    let [(started, first), (retried, second)] = sends.as_slice() else {
+    let [first, second] = sends.as_slice() else {
         panic!("expected exactly two sends")
     };
-    assert!(retried.duration_since(*started) >= BACKOFF - Duration::from_millis(50));
     assert_eq!(second.attempt, 2);
     assert_eq!(second.delivery_id, first.delivery_id);
     assert_eq!(second.payload, first.payload);
