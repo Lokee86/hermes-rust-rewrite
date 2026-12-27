@@ -1168,9 +1168,17 @@ struct ProviderFailure {
     status: Option<reqwest::StatusCode>,
     retry_until: Option<Instant>,
     cooldown_route: Option<[u8; 32]>,
+    plan_limit: Option<crate::accounts::plan_allowance::TurnLimit>,
     committed: bool,
     /// What the provider reported for the reply it did not finish.
     usage: Option<crate::usage::Usage>,
+}
+
+/// Notify the active chat before fallback can hide the refusal.
+pub(crate) fn report_plan_limit(error: Option<&anyhow::Error>, events: &async_channel::Sender<crate::Event>) {
+    if let Some(limit) = error.and_then(|e| e.downcast_ref::<ProviderFailure>()).and_then(|e| e.plan_limit.as_ref()) {
+        let _ = events.try_send(crate::Event::PlanLimit(limit.clone()));
+    }
 }
 
 /// Tokens reported with a reply that ended in this error.
@@ -1186,6 +1194,7 @@ impl ProviderFailure {
             status: None,
             retry_until: None,
             cooldown_route: None,
+            plan_limit: None,
             committed: false,
             usage: None,
         }
@@ -1896,6 +1905,15 @@ impl Provider {
 
     pub(crate) fn route_identity(&self) -> [u8; 32] {
         self.identity_for(&self.endpoint, &self.key())
+    }
+
+    /// Only an actual model response can report a limit. A local cooldown may instead
+    /// have come from a temporary outage with Retry-After.
+    fn plan_limit(&self, kind: FailureKind, credential: &RequestCredential) -> Option<crate::accounts::plan_allowance::TurnLimit> {
+        if !matches!(kind, FailureKind::RateLimit | FailureKind::Quota) {
+            return None;
+        }
+        crate::accounts::turn_limit(self.unresolved.as_ref()?, credential)
     }
 
     pub(crate) fn cooldown_identity(&self) -> [u8; 32] {
@@ -2785,6 +2803,7 @@ impl Provider {
                 member.reject(&self.config)?;
             }
             failure.message = self.error_message(&failure.message);
+            failure.plan_limit = self.plan_limit(failure.kind, &credential);
             let error = failure.into();
             crate::fallback::note_failure(self, &error);
             return Err(error);

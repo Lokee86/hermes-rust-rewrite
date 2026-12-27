@@ -17,6 +17,7 @@ pub(crate) struct Parent {
     pub processes: Option<crate::processes::Terminals>,
     pub runtime: Arc<crate::plugins::PluginRuntime>,
     pub controls: DelegationControls,
+    pub on_background_plan_limit: Option<crate::PlanLimitHandler>,
     /// Keep the conversation lock while its child ledger is being updated.
     pub writer: Arc<ConversationWriter>,
     pub settings: crate::settings::ProfileSettings,
@@ -607,6 +608,7 @@ mod tests {
             processes: None,
             runtime: crate::plugins::PluginRuntime::new(profile.into(), None),
             controls: DelegationControls::open(&path).unwrap(),
+            on_background_plan_limit: None,
             writer: Arc::new(writer),
             settings,
             grant: None,

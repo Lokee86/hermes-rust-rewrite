@@ -856,6 +856,13 @@ fn usage_fields(model: &str, usage: &mercury_engine::usage::Usage) -> Value {
     }
     fields
 }
+fn latest_usage(record: mercury_engine::usage::Record) -> Value {
+    let mut usage = usage_fields(&record.model, &record.usage);
+    if let Some(tier) = record.cache_ttl {
+        usage["cache_ttl"] = json!(tier);
+    }
+    json!({"usage": usage, "latest": true})
+}
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -4148,6 +4155,7 @@ impl Shared {
             }) || admission.channel.as_ref().is_some_and(|channel| channel.model_route_pinned),
             delegate_wire: None,
             channel_policy: admission.channel.as_ref().map(|channel| channel.policy.clone()).unwrap_or_default(),
+            on_background_plan_limit: self.background_plan_limit(&session, hosted, restricted),
             on_approval_mode: Some(Box::new({
                 let shared = self.clone();
                 let session = session.clone();
@@ -4296,6 +4304,8 @@ impl Shared {
             )
         };
         feedback_stop.cancel();
+        // Cancelled children may still forward events. Reject new sends before the final drain.
+        rx.close();
         while let Ok(event) = rx.try_recv() {
             if !restricted {
                 self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
@@ -4613,13 +4623,8 @@ impl Shared {
             Event::Subagent(progress) => self.emit(session, "subagent.progress", serde_json::to_value(&progress).unwrap_or_default()),
             Event::MemoryRecall(status) => self.emit(session, "memory.recall", serde_json::to_value(status).unwrap_or_default()),
             // The stock gateway sends `session.usage` with a `usage` object; this one describes the latest request.
-            Event::Usage(record) => {
-                let mut usage = usage_fields(&record.model, &record.usage);
-                if let Some(tier) = record.cache_ttl {
-                    usage["cache_ttl"] = json!(tier);
-                }
-                self.emit(session, "session.usage", json!({"usage": usage, "latest": true}))
-            }
+            Event::Usage(record) => self.emit(session, "session.usage", latest_usage(record)),
+            Event::PlanLimit(limit) => self.emit(session, "session.plan_limit", json!(limit)),
             Event::Warning(message) => self.emit(session, "message.warning", json!({"message":message})),
             Event::Clarification { question, choices, answer } => {
                 if stream.unattended {

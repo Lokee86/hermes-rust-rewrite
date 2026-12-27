@@ -339,6 +339,7 @@
   ["Chat settings", "聊天设置", "聊天設定"],
   ["Chat settings applied", "聊天设置已生效", "聊天設定已生效"],
   ["Chat titles must contain 1-200 characters.", "聊天标题长度应为 1 至 200 个字符。", "聊天標題長度須為 1 到 200 個字元。"],
+  ["ChatGPT limited a request. Refresh to check the plan allowance.", "ChatGPT 限制了一次请求。请刷新以查看套餐额度。", "ChatGPT 限制了一次要求。請重新整理以查看方案額度。"],
   ["ChatGPT or Codex Subscription", "ChatGPT 或 Codex 订阅", "ChatGPT 或 Codex 訂閱"],
   ["Chats", "聊天", "聊天"],
   ["Check GitHub for a newer Mercury release.", "在 GitHub 上检查 Mercury 是否有新版本。", "在 GitHub 上檢查 Mercury 是否有新版本。"],
