@@ -125,7 +125,8 @@ fn feed_limits_apply_to_files_and_custom_fetchers_before_replacing_pins() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
     let mut body = feed_document();
-    body.push_str(&" ".repeat(MAX_FEED_BYTES - body.len()));
+    // Keep the documented 16 MiB boundary independent of the implementation.
+    body.push_str(&" ".repeat(16_777_216 - body.len()));
     let path = feed_file(root, &body);
     refresh(root, "alpha", &path, &Https).unwrap();
     let installed = root.join(managed::REMOTE_DOCUMENT);
@@ -172,11 +173,13 @@ fn the_feed_client_bounds_a_response_without_a_content_length() {
         std::io::copy(&mut body, &mut stream).unwrap();
     });
     let result = Https.get(&format!("http://{address}/feed.json?key={SECRET}"));
-    peer.join().unwrap();
+    // A client that returns without connecting leaves the peer in accept().
+    // Check the client outcome before waiting for a completed transfer.
     let Err(error) = result else { panic!("An oversized response was accepted") };
     let diagnostic = format!("{error:#}");
     assert!(diagnostic.contains("too large"));
     assert!(!diagnostic.contains(SECRET));
+    peer.join().unwrap();
 }
 
 #[test]
