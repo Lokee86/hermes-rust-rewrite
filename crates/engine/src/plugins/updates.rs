@@ -729,6 +729,14 @@ mod tests {
     }
 
     #[test]
+    fn review_rejects_metadata_errors_other_than_not_found() {
+        // An embedded NUL gives a deterministic lookup error even as an administrator.
+        let invalid = Path::new("bad\0profile");
+        assert!(review_record(invalid).is_err());
+        assert!(catalog_for_review(invalid).is_err());
+    }
+
+    #[test]
     fn review_bounds_both_cached_records_before_parsing() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path();
