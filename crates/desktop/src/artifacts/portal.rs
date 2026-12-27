@@ -92,11 +92,11 @@ impl State {
             self.full = None;
             return;
         }
-        // Retry only images referenced by the finished turn. Leave an open picture in place.
+        // Reload changed bytes in place without resetting selection or zoom.
         for id in updated {
             self.thumbs.remove(id);
         }
-        if let Some((id, None | Some(Err(_)))) = &self.full && updated.contains(id) {
+        if let Some((id, _)) = &self.full && updated.contains(id) {
             self.full = None;
         }
     }

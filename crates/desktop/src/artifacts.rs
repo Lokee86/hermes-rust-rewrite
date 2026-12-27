@@ -119,6 +119,8 @@ pub(super) struct Artifacts {
     refreshing: bool,
     pending_refresh: Option<RefreshKind>,
     requested: Option<(String, usize)>,
+    retrying: bool,
+    rescan_images: bool,
     error: Option<String>,
     generation: u64,
     preview_generation: u64,
@@ -128,8 +130,29 @@ pub(super) struct Artifacts {
     portal: portal::State,
 }
 
+// The gateway cannot rewind the settled prefix while the same admitted turn
+// is running. Tool updates to its tail need no comparison of prior payloads.
+fn continuing_turn(
+    previous: Option<&str>,
+    current: Option<&str>,
+    before: &History,
+    after: &History,
+) -> bool {
+    previous.is_some_and(|id| !id.is_empty())
+        && previous == current
+        && before.turns.len() == after.turns.len()
+        && [before, after].iter().all(|history| {
+            history.turns.last().is_some_and(|turn| turn.status == mercury_engine::Status::Running)
+        })
+}
+
 // A busy gateway can send committed history with or without a running tail.
-pub(super) fn on_snapshot(app: &mut crate::Mercury, history: &History, was_running: bool) -> Task<crate::Message> {
+pub(super) fn on_snapshot(
+    app: &mut crate::Mercury,
+    history: &History,
+    was_running: bool,
+    previous_admission: Option<&str>,
+) -> Task<crate::Message> {
     if app.screen != crate::Screen::Artifacts || app.chat.is_remote() {
         return Task::none();
     }
@@ -138,7 +161,9 @@ pub(super) fn on_snapshot(app: &mut crate::Mercury, history: &History, was_runni
     let Some(session) = app.current.as_ref() else { return Task::none() };
     if (!was_running || app.running)
         && app.artifacts.requested.as_ref().is_some_and(|(id, end)| *id == session.id && *end == model::settled_end(history))
-        && model::latest_settled(&app.history) == model::latest_settled(history)
+        && ((was_running && continuing_turn(
+            previous_admission, app.chat.active_admission.as_deref(), &app.history, history,
+        )) || model::latest_settled(&app.history) == model::latest_settled(history))
     {
         return Task::none();
     }
@@ -147,6 +172,18 @@ pub(super) fn on_snapshot(app: &mut crate::Mercury, history: &History, was_runni
 }
 
 impl Artifacts {
+    // A reconnect or missed execution can hide a rewind and replay with
+    // exactly the same final turn. Only a normal start preserves the prefix.
+    pub(super) fn observe_generation(&mut self, previous: Option<u64>, current: u64, running: bool) {
+        let continuous = previous.is_some_and(|old| {
+            old == current || (running && old.checked_add(1) == Some(current))
+        });
+        if !continuous {
+            self.requested = None;
+            self.rescan_images = true;
+        }
+    }
+
     /// The Library's item count once a check has read it.
     pub(super) fn count(&self) -> Option<usize> { self.index.as_ref().filter(|_| !self.refreshing).map(|index| index.artifacts.len()) }
     pub(super) fn refresh(
@@ -165,8 +202,10 @@ impl Artifacts {
     ) -> Task<Message> {
         self.requested = live.as_ref().map(|(session, history)| (session.id.clone(), model::settled_end(history)));
         if self.refreshing {
-            // A new visit or a finished turn can supersede the in-flight snapshot.
-            self.pending_refresh = Some(kind);
+            // Use the newest snapshot without losing a queued manual reload.
+            if self.pending_refresh != Some(RefreshKind::Explicit) {
+                self.pending_refresh = Some(kind);
+            }
             return Task::none();
         }
         let Some(library) = library else {
@@ -175,6 +214,7 @@ impl Artifacts {
             return Task::none();
         };
         self.refreshing = true;
+        self.retrying = false;
         self.error = None;
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -182,7 +222,7 @@ impl Artifacts {
         // last applied index, not the last request.
         let live = live.map(|(session, history)| {
             let since = self.index.as_ref().and_then(|index| index.applied.as_ref())
-                .filter(|(id, _)| *id == session.id).map_or(0, |(_, end)| *end);
+                .filter(|(id, _)| !self.rescan_images && *id == session.id).map_or(0, |(_, end)| *end);
             (session, history, since)
         });
         Task::perform(
@@ -215,6 +255,13 @@ impl Artifacts {
         if let Some(pending) = self.pending_refresh.take() {
             return (self.scan(library, live, pending), None);
         }
+        // A completion can be the last gateway event. Retry it directly once,
+        // retaining the last good index until this attempt finishes.
+        if !self.retrying && library.is_some() && result.as_ref().map_or(true, |index| index.live_failed) {
+            let task = self.scan(library, live, kind);
+            self.retrying = true;
+            return (task, None);
+        }
         if kind == RefreshKind::Explicit {
             self.image_page = 1;
             self.file_page = 1;
@@ -222,6 +269,7 @@ impl Artifacts {
         self.portal.failed = result.is_err();
         match result {
             Ok(index) => {
+                self.rescan_images = index.live_failed;
                 self.portal.reload(kind, &index.updated_images);
                 self.portal.checked = Some(Local::now());
                 #[cfg(feature = "ui-test")]
@@ -241,7 +289,6 @@ impl Artifacts {
                 }
             }
             Err(error) => {
-                self.requested = None;
                 self.error = Some(crate::tr_format!("Artifacts failed to load: {error}", "无法加载产物：{error}", "無法載入成果：{error}"));
             }
         }

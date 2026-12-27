@@ -191,6 +191,8 @@ In the composer, use the reference picker to include a file’s contents or a fo
 
 You can leave **Library** (called **Artifacts** in the other layout) open while a local reply finishes. New files from that turn appear automatically. To inspect a file, select it in the list. If you were already reading another file, its preview stays open.
 
+If the scan fails or the current chat can't be read, Desktop retries once. If a file is still missing, check that the chat and its files are available, then choose **Refresh**. When a reply rewrites an image you're viewing in Library, the viewer reloads the image and keeps your zoom.
+
 If a file has both staged and unstaged edits, open **Review**, select the file, and use **Staged** or **Unstaged** to inspect each change.
 
 ## Check a messaging connection

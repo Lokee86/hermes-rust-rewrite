@@ -140,7 +140,8 @@ async fn check_queued_library_snapshot(app: &mut crate::Mercury) {
 
     // When the next turn is already running, the gateway can include its
     // synthetic tail or send only the committed history.
-    let mut committed = app.history.clone();
+    let before = app.history.clone();
+    let mut committed = before.clone();
     committed.turns[0].entries.push(Entry::Assistant {
         text: "./chart.png".into(),
         continuation: None,
@@ -151,49 +152,44 @@ async fn check_queued_library_snapshot(app: &mut crate::Mercury) {
     app.history = committed.clone();
     app.artifacts.requested = None;
     app.screen = crate::Screen::Chat;
-    let hidden = on_snapshot(app, &committed, true);
+    let hidden = on_snapshot(app, &committed, true, None);
     assert!(iced_runtime::task::into_stream(hidden).is_none());
     assert!(!app.artifacts.refreshing && app.artifacts.requested.is_none());
     app.screen = crate::Screen::Artifacts;
     let library = app.library.take();
-    let unavailable = on_snapshot(app, &committed, true);
+    let unavailable = on_snapshot(app, &committed, true, None);
     assert!(iced_runtime::task::into_stream(unavailable).is_none());
     assert!(app.artifacts.error.is_some());
     app.library = library;
-    for failure in [true, false] {
-        let task = on_snapshot(app, &committed, true);
-        let mut stream = iced_runtime::task::into_stream(task).unwrap();
-        let Some(iced_runtime::Action::Output(crate::Message::Artifacts(message))) =
-            stream.next().await
-        else {
-            panic!("no retry for the same snapshot");
-        };
-        let loaded = if failure {
-            Message::Loaded(
-                app.artifacts.generation,
-                RefreshKind::Turn,
-                Err("fixture".into()),
-            )
-        } else {
-            message
-        };
-        let _ = app.artifacts.update(loaded, app.library.clone(), None);
-        assert_eq!(app.artifacts.error.is_some(), failure);
-    }
-    let unchanged = on_snapshot(app, &committed, true);
+    let scan = on_snapshot(app, &committed, true, None);
+    assert!(iced_runtime::task::into_stream(scan).is_some());
+    // The completion may be the last gateway event. A retry must run by itself.
+    let failed = Message::Loaded(app.artifacts.generation, RefreshKind::Turn, Err("fixture".into()));
+    let live = Some((app.current.clone().unwrap(), committed.clone()));
+    let (retry, _) = app.artifacts.update(failed, app.library.clone(), live.clone());
+    let mut stream = iced_runtime::task::into_stream(retry).expect("missing automatic retry");
+    let Some(iced_runtime::Action::Output(loaded)) = stream.next().await else {
+        panic!("retry produced no result");
+    };
+    let (done, _) = app.artifacts.update(loaded, app.library.clone(), live);
+    assert!(iced_runtime::task::into_stream(done).is_none());
+    assert!(app.artifacts.error.is_none() && app.artifacts.index.is_some());
+    let unchanged = on_snapshot(app, &committed, true, None);
     assert!(iced_runtime::task::into_stream(unchanged).is_none());
     app.running = false;
-    let idle = on_snapshot(app, &committed, false);
+    let idle = on_snapshot(app, &committed, false, None);
     assert!(iced_runtime::task::into_stream(idle).is_none());
     assert!(!app.artifacts.refreshing);
     app.running = true;
     for with_tail in [false, true] {
-        // message.complete may already have updated the old live turn's status.
-        app.history = committed.clone();
+        // A completed turn can gain an output without changing the settled count.
+        // Being busy with another turn must not hide that correction.
+        app.history = before.clone();
         if with_tail {
             app.history.turns[0].status = Status::Running;
         }
-        app.artifacts.requested = Some((app.current.as_ref().unwrap().id.clone(), 0));
+        let end = model::settled_end(&app.history);
+        app.artifacts.requested = Some((app.current.as_ref().unwrap().id.clone(), end));
         let mut snapshot = committed.clone();
         if with_tail {
             let mut tail = app.history.turns[0].clone();
@@ -204,7 +200,7 @@ async fn check_queued_library_snapshot(app: &mut crate::Mercury) {
             }];
             snapshot.turns.push(tail);
         }
-        let task = on_snapshot(app, &snapshot, true);
+        let task = on_snapshot(app, &snapshot, true, None);
         let mut stream = iced_runtime::task::into_stream(task).unwrap();
         let Some(iced_runtime::Action::Output(crate::Message::Artifacts(message))) =
             stream.next().await
@@ -230,6 +226,151 @@ async fn check_queued_library_snapshot(app: &mut crate::Mercury) {
             [chart.id.clone()].into_iter().collect()
         );
     }
+    check_replayed_snapshot(app, committed).await;
+}
+
+async fn check_replayed_snapshot(app: &mut crate::Mercury, mut history: History) {
+    use iced::futures::StreamExt;
+    let mut last = history.turns[0].clone();
+    last.entries.clear();
+    last.prompt = "same ending".into();
+    history.turns.push(last);
+    app.running = false;
+    app.chat.ready = true;
+    app.chat.generation = 4;
+    app.history = history.clone();
+    app.artifacts.requested = Some((app.current.as_ref().unwrap().id.clone(), 2));
+    let snapshot = |generation, history| crate::remote::Update::Snapshot {
+        fields: serde_json::json!({"info":{"execution_generation":generation}, "running":false}),
+        history: Ok(Box::new(history)),
+    };
+    app.terminal.clear_context();
+    let _ = app.gateway_update(snapshot(4, history.clone()));
+    assert!(app.terminal.local(), "an idle snapshot restores the local terminal context");
+    assert!(!app.artifacts.refreshing);
+
+    // Another window rewound and replayed both turns while we were away.
+    // The overall length, final turn and path of the overwritten chart agree.
+    history.turns[0].prompt = "rebuild".into();
+    let task = app.gateway_update(snapshot(7, history.clone()));
+    assert!(app.artifacts.refreshing, "missed a rewind with an identical final turn");
+    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+    while let Some(action) = stream.next().await {
+        if let iced_runtime::Action::Output(crate::Message::Artifacts(loaded)) = action {
+            let _ = app.artifacts.update(loaded, app.library.clone(), None);
+            break;
+        }
+    }
+    assert!(!app.artifacts.refreshing);
+    let index = app.artifacts.index.as_ref().unwrap();
+    let chart = index.artifacts.iter().find(|a| a.value == "./chart.png").unwrap();
+    assert!(index.updated_images.contains(&chart.id));
+    let _ = app.gateway_update(snapshot(7, history.clone()));
+    assert!(!app.artifacts.refreshing);
+
+    // A normal start and repeated updates to its running tail keep the index.
+    for _ in 0..2 {
+        let _ = app.gateway_update(crate::remote::Update::Snapshot {
+            fields: serde_json::json!({
+                "execution_generation":8, "info":{"execution_generation":7}, "running":true,
+                "pending":[{"status":"started","turn_index":2,"text":"more",
+                            "admission_id":"next","execution_generation":8}]
+            }),
+            history: Ok(Box::new(history.clone())),
+        });
+        assert_eq!(app.chat.active_admission.as_deref(), Some("next"));
+        assert_eq!(app.chat.generation, 8);
+        assert_eq!(app.history.turns.last().unwrap().status, mercury_engine::Status::Running);
+        assert!(!app.artifacts.refreshing);
+    }
+}
+
+#[test]
+fn only_a_live_next_generation_preserves_the_indexed_prefix() {
+    for (generation, running, refresh) in [(5, true, false), (5, false, true), (6, true, true)] {
+        let mut library = Artifacts { requested: Some(("chat".into(), 2)), ..Default::default() };
+        library.observe_generation(Some(4), generation, running);
+        assert_eq!(library.requested.is_none(), refresh);
+        assert_eq!(library.rescan_images, refresh);
+    }
+}
+
+#[test]
+fn an_unchanged_snapshot_only_skips_a_scan_for_the_same_chat_and_settled_length() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = crate::Mercury::new();
+        let session = app.library.as_ref().unwrap().create_session(None, Some("Report")).unwrap();
+        let id = session.id.clone();
+        app.current = Some(session);
+        app.screen = crate::Screen::Artifacts;
+        app.history = History::default();
+        for (chat, end, refresh) in [(id.as_str(), 0, false), ("other", 0, true), (id.as_str(), 1, true)] {
+            app.artifacts = Artifacts { requested: Some((chat.into(), end)), ..Default::default() };
+            let scan = on_snapshot(&mut app, &History::default(), false, None);
+            assert_eq!(iced_runtime::task::into_stream(scan).is_some(), refresh, "{chat} {end}");
+        }
+    });
+}
+
+#[test]
+fn repeated_library_failures_retry_once_per_unchanged_snapshot() {
+    crate::interaction_tests::isolated_ui_test(|| check_scan_retry(false));
+}
+
+#[test]
+fn an_unreadable_active_session_gets_one_retry_even_if_the_index_loads() {
+    crate::interaction_tests::isolated_ui_test(|| check_scan_retry(true));
+}
+
+fn check_scan_retry(partial: bool) {
+    let (mut app, _) = crate::Mercury::new();
+    let library = app.library.clone().unwrap();
+    let session = library.create_session(None, Some("Report")).unwrap();
+    let live = (session.clone(), History::default());
+    app.current = Some(session);
+    app.screen = crate::Screen::Artifacts;
+    let failure = if partial {
+        let archive = mercury_library::upstream_archive_path(&live.0.directory);
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(archive, b"invalid archive").unwrap();
+        let index = model::load(&library, Some((live.0.clone(), live.1.clone(), 0))).unwrap();
+        assert_eq!(index.failures.len(), 1);
+        Ok(Arc::new(index))
+    } else {
+        Err("library unavailable".to_string())
+    };
+    let _ = on_snapshot(&mut app, &live.1, false, None);
+    for retry in [true, false] {
+        assert!(app.artifacts.refreshing);
+        let loaded = Message::Loaded(app.artifacts.generation, RefreshKind::Turn, failure.clone());
+        let (task, _) = app.artifacts.update(loaded, Some(library.clone()), Some(live.clone()));
+        assert_eq!(iced_runtime::task::into_stream(task).is_some(), retry);
+        assert_eq!(app.artifacts.refreshing, retry);
+    }
+    let _ = on_snapshot(&mut app, &live.1, false, None);
+    assert!(!app.artifacts.refreshing, "identical snapshots must stop retrying");
+    let _ = app.artifacts.refresh(Some(library), Some(live));
+    assert!(app.artifacts.refreshing, "manual refresh must remain available");
+}
+
+#[tokio::test]
+async fn a_queued_manual_refresh_survives_a_later_turn() {
+    use iced::futures::StreamExt;
+    let temp = tempfile::tempdir().unwrap();
+    let library = Library::open(temp.path()).unwrap();
+    let mut state = Artifacts { file_page: 3, image_page: 2, ..Default::default() };
+    let _ = state.scan(Some(library.clone()), None, RefreshKind::Turn);
+    let _ = state.refresh(Some(library.clone()), None);
+    let _ = state.scan(Some(library.clone()), None, RefreshKind::Turn);
+    let loaded = Message::Loaded(state.generation, RefreshKind::Turn, Ok(Arc::new(Index::default())));
+    let (pending, _) = state.update(loaded, Some(library.clone()), None);
+    let mut stream = iced_runtime::task::into_stream(pending).unwrap();
+    let Some(iced_runtime::Action::Output(result)) = stream.next().await else {
+        panic!("no queued scan");
+    };
+    let _ = state.update(result, Some(library), None);
+    assert_eq!((state.file_page, state.image_page), (1, 1));
+    assert!(!state.refreshing);
 }
 
 #[tokio::test]
@@ -278,6 +419,12 @@ async fn a_turn_during_a_scan_rechecks_once_without_reopening_the_preview() {
     queued.turns.push(active);
     assert_eq!(model::settled_end(&history), 1);
     assert_eq!(model::settled_end(&queued), 2);
+    assert!(continuing_turn(Some("run"), Some("run"), &queued, &queued));
+    assert!(!continuing_turn(Some("prior"), Some("run"), &queued, &queued));
+    assert!(!continuing_turn(None, Some("run"), &queued, &queued));
+    assert!(!continuing_turn(Some(""), Some(""), &queued, &queued));
+    assert!(!continuing_turn(Some("run"), Some("run"), &history, &history));
+    assert!(!continuing_turn(Some("run"), Some("run"), &history, &queued));
     let mut state = Artifacts {
         file_page: 3,
         image_page: 2,
@@ -327,8 +474,7 @@ async fn a_turn_during_a_scan_rechecks_once_without_reopening_the_preview() {
     ));
     assert!(!state.preview_loading);
 
-    // Only the last settled turn can have changed in the same snapshot.
-    // The earlier chart must stay cached when the report is rechecked.
+    // An identical history keeps earlier images cached.
     let same = state.scan(Some(library.clone()), Some(snapshot), RefreshKind::Turn);
     let _ = state.update(result(same).await, None, None);
     assert!(state.index.as_ref().unwrap().updated_images.is_empty());

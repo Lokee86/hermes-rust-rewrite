@@ -1464,20 +1464,19 @@ impl Mercury {
                     let task=super::bots::update_remote(self,super::bots::Action::RemoteRefresh); self.chat.tasks.push(task);
                 }
                 if !was_running { self.sync_terminal_context(); }
-                self.chat.generation = snapshot["execution_generation"]
-                    .as_u64()
-                    .or(snapshot["info"]["execution_generation"].as_u64())
-                    .unwrap_or_default();
+                let previous_generation = was_ready.then_some(self.chat.generation);
+                let fallback = remote::frame_generation(&snapshot["info"], 0);
+                self.chat.generation = remote::frame_generation(&snapshot, fallback);
                 self.running = snapshot["running"].as_bool().unwrap_or(false);
+                self.artifacts.observe_generation(previous_generation, self.chat.generation, self.running);
                 self.chat.pause.snapshot(self.chat.generation, self.running);
                 let pending = snapshot["pending"].as_array().into_iter().flatten();
-                self.chat.active_admission = pending
-                    .clone()
-                    .find(|row| row["status"] == "started")
+                let previous_admission = self.chat.active_admission.take().filter(|_| was_ready);
+                let active = pending.clone().find(|row| row["status"] == "started");
+                self.chat.active_admission = active
                     .and_then(|row| row["admission_id"].as_str())
                     .map(str::to_owned);
                 self.chat.pending_queue = pending
-                    .clone()
                     .filter_map(|p| {
                         let status = p["status"].as_str()?;
                         if status == "started" {
@@ -1491,7 +1490,7 @@ impl Mercury {
                         })
                     })
                     .collect();
-                if let Some(active) = pending.into_iter().find(|p| p["status"] == "started")
+                if let Some(active) = active
                     && active["turn_index"].as_u64() == Some(history.turns.len() as u64)
                     && let Some(prompt) = active["text"].as_str()
                 {
@@ -1523,7 +1522,7 @@ impl Mercury {
                         self.refresh_sessions();
                     }
                 }
-                let library = super::artifacts::on_snapshot(self, &history, was_running);
+                let library = super::artifacts::on_snapshot(self, &history, was_running, previous_admission.as_deref());
                 self.accept_snapshot(history);
                 let plugin= self.chat.sid.clone().map(|sid|self.dispatch_pending_plugin(&sid)).unwrap_or_else(Task::none);
                 if was_running && !self.running && let Some(sid) = self.chat.sid.clone()
