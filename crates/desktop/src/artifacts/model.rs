@@ -625,6 +625,10 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     }
     serde_json::from_reader(file.take(SAFE_LOAD_BYTES + 1)).map_err(|error| error.to_string())
 }
+fn exceeds_artifact_limit(indexed: usize, incoming: usize) -> bool {
+    indexed + incoming > MAX_ARTIFACTS
+}
+
 pub fn load(library: &Library, live: Option<(SessionSummary, History, usize)>) -> Result<Index, String> {
     let sessions = library
         .sessions(None)
@@ -665,7 +669,7 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History, usize)>) -
             {
                 return Err(tr("Session artifact index exceeds the Desktop safe-load limit").to_owned());
             }
-            if index.artifacts.len() + artifacts.len() > MAX_ARTIFACTS {
+            if exceeds_artifact_limit(index.artifacts.len(), artifacts.len()) {
                 return Err(tr("Artifact count exceeds the Desktop safe-load limit").to_owned());
             }
             // The index deduplicates paths, so an overwritten image need not be a new row.

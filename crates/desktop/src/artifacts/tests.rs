@@ -140,7 +140,8 @@ async fn check_queued_library_snapshot(app: &mut crate::Mercury) {
 
     // When the next turn is already running, the gateway can include its
     // synthetic tail or send only the committed history.
-    let mut committed = app.history.clone();
+    let before = app.history.clone();
+    let mut committed = before.clone();
     committed.turns[0].entries.push(Entry::Assistant {
         text: "./chart.png".into(),
         continuation: None,
@@ -181,12 +182,14 @@ async fn check_queued_library_snapshot(app: &mut crate::Mercury) {
     assert!(!app.artifacts.refreshing);
     app.running = true;
     for with_tail in [false, true] {
-        // message.complete may already have updated the old live turn's status.
-        app.history = committed.clone();
+        // A completed turn can gain an output without changing the settled count.
+        // Being busy with another turn must not hide that correction.
+        app.history = before.clone();
         if with_tail {
             app.history.turns[0].status = Status::Running;
         }
-        app.artifacts.requested = Some((app.current.as_ref().unwrap().id.clone(), 0));
+        let end = model::settled_end(&app.history);
+        app.artifacts.requested = Some((app.current.as_ref().unwrap().id.clone(), end));
         let mut snapshot = committed.clone();
         if with_tail {
             let mut tail = app.history.turns[0].clone();
@@ -241,7 +244,9 @@ async fn check_replayed_snapshot(app: &mut crate::Mercury, mut history: History)
         fields: serde_json::json!({"info":{"execution_generation":generation}, "running":false}),
         history: Ok(Box::new(history)),
     };
+    app.terminal.clear_context();
     let _ = app.gateway_update(snapshot(4, history.clone()));
+    assert!(app.terminal.local(), "an idle snapshot restores the local terminal context");
     assert!(!app.artifacts.refreshing);
 
     // Another window rewound and replayed both turns while we were away.
@@ -277,6 +282,16 @@ async fn check_replayed_snapshot(app: &mut crate::Mercury, mut history: History)
         assert_eq!(app.chat.generation, 8);
         assert_eq!(app.history.turns.last().unwrap().status, mercury_engine::Status::Running);
         assert!(!app.artifacts.refreshing);
+    }
+}
+
+#[test]
+fn only_a_live_next_generation_preserves_the_indexed_prefix() {
+    for (generation, running, refresh) in [(5, true, false), (5, false, true), (6, true, true)] {
+        let mut library = Artifacts { requested: Some(("chat".into(), 2)), ..Default::default() };
+        library.observe_generation(Some(4), generation, running);
+        assert_eq!(library.requested.is_none(), refresh);
+        assert_eq!(library.rescan_images, refresh);
     }
 }
 

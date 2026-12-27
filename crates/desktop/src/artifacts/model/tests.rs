@@ -505,6 +505,13 @@ fn native_written_files_use_owner_workspace_and_global_index_ignores_selected_pr
 }
 
 #[test]
+fn the_index_accepts_an_exact_fit_and_rejects_the_first_excess_artifact() {
+    assert!(!exceeds_artifact_limit(MAX_ARTIFACTS - 2, 2));
+    assert!(exceeds_artifact_limit(MAX_ARTIFACTS - 1, 2));
+    assert!(!exceeds_artifact_limit(MAX_ARTIFACTS, 0));
+}
+
+#[test]
 fn corrupt_session_is_discarded_and_other_sessions_continue_indexing() {
     let temp = tempfile::tempdir().unwrap();
     let library = Library::open(temp.path()).unwrap();
