@@ -196,11 +196,15 @@ fn review_record(path: &Path) -> Result<Option<Vec<u8>>> {
     };
     ensure!(metadata.is_file(), "Expected a regular plugin catalog record");
     ensure!(metadata.len() <= MAX_LIVE_BYTES as u64, "The plugin catalog record is too large");
+    read_record_bytes(fs::File::open(path)?).map(Some)
+}
+
+// A record can grow between the metadata check and the read.
+fn read_record_bytes(reader: impl std::io::Read) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    let file = fs::File::open(path)?;
-    std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_LIVE_BYTES as u64 + 1), &mut bytes)?;
+    std::io::Read::read_to_end(&mut reader.take(MAX_LIVE_BYTES as u64 + 1), &mut bytes)?;
     ensure!(bytes.len() <= MAX_LIVE_BYTES, "The plugin catalog record is too large");
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 fn parse_cache(bytes: &[u8]) -> Result<CatalogTable> {
@@ -730,10 +734,22 @@ mod tests {
         let root = home.path();
         fs::create_dir_all(dir(root)).unwrap();
         for path in [cache(root), status_path(root)] {
-            fs::File::create(&path).unwrap().set_len(MAX_LIVE_BYTES as u64 + 1).unwrap();
+            let record = fs::File::create(&path).unwrap();
+            record.set_len(MAX_LIVE_BYTES as u64).unwrap();
+            assert_eq!(review_record(&path).unwrap().unwrap().len(), MAX_LIVE_BYTES);
+            record.set_len(MAX_LIVE_BYTES as u64 + 1).unwrap();
+            drop(record);
             assert!(catalog_for_review(root).unwrap_err().to_string().contains("too large"));
             fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn a_growing_record_stops_at_the_first_excess_byte() {
+        use std::io::Read;
+        let mut record = std::io::repeat(0).take(MAX_LIVE_BYTES as u64 + 2);
+        assert!(read_record_bytes(&mut record).unwrap_err().to_string().contains("too large"));
+        assert_eq!(record.limit(), 1);
     }
 
     #[test]
