@@ -1416,10 +1416,9 @@ impl Mercury {
     fn update_synced(&mut self, message: Message) -> Task<Message> {
         if let Message::WindowInput(id, window_keys::Input::Read) = message { return self.read_surface(id); }
         if let Message::WindowInput(id, window_keys::Input::Viewport) = message {
-            if self.webview.window == Some(id) { accessibility::changed(); }
+            if self.webview.window == Some(id) { accessibility::changed(|id| self.read_surface(id)); }
             return Task::none();
         }
-        accessibility::changed();
         let bounds = matches!(message, Message::WebviewBounds(_) | Message::WindowId(_));
         let now = if let Message::Motion(event) = message { self.reveal.update(event) } else { std::time::Instant::now() };
         let task = self.update(message);
@@ -1432,6 +1431,7 @@ impl Mercury {
             true
         });
         self.reveal.sync(self.floating_surface(), now);
+        accessibility::changed(|id| self.read_surface(id));
         if bounds { return task; }
         let wake = overlays::sync_wake(self);
         Task::batch([task, self.sync_webview(), wake])

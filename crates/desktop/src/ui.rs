@@ -199,7 +199,7 @@ impl Mercury {
             .push(text(tr("This page runs without network access or access to your chats and files.")).size(11).color(p.muted)).into()
     }
 
-    pub(super) fn read_surface(&self, id: iced::window::Id) -> Task<Message> {
+    pub(super) fn read_surface<M: Send + 'static>(&self, id: iced::window::Id) -> Task<M> {
         if self.webview.window != Some(id) || !accessibility::active(id) { return Task::none(); }
         accessibility::read(id, self.appearance.preferences.ui_scale as f32 / 100.0, self.reader_fields())
     }

@@ -24,34 +24,40 @@ pub(crate) fn reading() -> bool {
 
 #[cfg(test)]
 pub(crate) fn simulate_reader() {
-    Wake::subscribe().0.request_initial_tree();
+    Wake::subscribe(window::Id::unique(), |_| ())
+        .0
+        .request_initial_tree();
 }
 
 #[derive(Clone)]
 struct Wake {
     initial: async_channel::Sender<()>,
-    refresh: async_channel::Sender<()>,
+    refresh: async_channel::Sender<Task<()>>,
 }
 
 impl Wake {
-    fn subscribe() -> (Self, impl iced::futures::Stream<Item = ()> + Send + 'static) {
-        use iced::futures::{StreamExt, stream};
+    fn subscribe<M: Send + 'static>(id: window::Id, read: fn(window::Id) -> M) -> (Self, Task<M>) {
+        use iced::futures::StreamExt;
         let (initial, activations) = async_channel::bounded(1);
-        let (refresh, updates) = async_channel::bounded(1);
-        // Activation must be delivered even when a stream of changes filled
-        // the update queue. Idle adapters have neither a timer nor a poll loop.
-        let changes = updates.then(|()| tokio::time::sleep(std::time::Duration::from_millis(32)));
-        (
-            Self { initial, refresh },
-            stream::select(activations, changes),
-        )
+        let (refresh, updates) = async_channel::bounded::<Task<()>>(1);
+        // Only activation needs a message to request the first snapshot. Sending
+        // a message for every refresh would rebuild and repaint every window.
+        let activate = Task::run(activations, move |()| read(id));
+        let latest = updates.clone();
+        let changes = updates.then(move |first| {
+            let latest = latest.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(32)).await;
+                latest.try_recv().unwrap_or(first)
+            }
+        });
+        let observe = Task::stream(changes).then(Task::discard);
+        (Self { initial, refresh }, Task::batch([activate, observe]))
     }
 
-    fn changed(&self) {
-        if reading() {
-            // At most one pass waiting behind the pass in progress.
-            let _ = self.refresh.try_send(());
-        }
+    fn changed(&self, read: Task<()>) {
+        // Keep only the most recent snapshot queued behind an in-flight read.
+        let _ = self.refresh.force_send(read);
     }
 }
 
@@ -129,7 +135,7 @@ pub(crate) fn open<M: Send + 'static>(
         visible: false,
         ..settings
     });
-    let (wake, requests) = Wake::subscribe();
+    let (wake, observe) = Wake::subscribe(id, read);
     let install = open.then(move |id| {
         let wake = wake.clone();
         window::run(id, move |w| {
@@ -139,7 +145,6 @@ pub(crate) fn open<M: Send + 'static>(
         })
         .then(move |_| window::set_mode(id, window::Mode::Windowed).chain(Task::done(ready(id))))
     });
-    let observe = Task::run(requests, move |_| read(id));
     (id, Task::batch([install, observe]))
 }
 
@@ -152,13 +157,15 @@ pub(crate) fn revision() -> u64 {
     REVISION.get()
 }
 
-pub(crate) fn changed() {
+pub(crate) fn changed(read: impl FnOnce(window::Id) -> Task<()>) {
     REVISION.set(revision().wrapping_add(1));
-    SESSION.with_borrow(|slot| {
-        if let Some(session) = slot {
-            session.wake.changed();
-        }
-    });
+    if reading() {
+        SESSION.with_borrow(|slot| {
+            if let Some(session) = slot {
+                session.wake.changed(read(session.id));
+            }
+        });
+    }
 }
 
 pub(crate) fn active(id: window::Id) -> bool {
@@ -216,13 +223,28 @@ pub(super) fn present(id: window::Id, tree: TreeUpdate, origin: iced::Point) {
 #[tokio::test(start_paused = true)]
 async fn initial_activation_bypasses_a_full_update_queue_and_its_debounce() {
     use iced::futures::{FutureExt, StreamExt};
-    let (wake, requests) = Wake::subscribe();
-    let mut requests = std::pin::pin!(requests);
-    wake.refresh.try_send(()).unwrap();
+    use iced_runtime::{Action, task, window::Action::GetScaleFactor};
+    let id = window::Id::unique();
+    let (wake, observe) = Wake::subscribe(id, |window| window);
+    let mut requests = task::into_stream(observe).unwrap();
+    let stale = window::Id::unique();
+    wake.changed(window::scale_factor(stale).discard());
     assert!(requests.next().now_or_never().is_none());
-    wake.refresh.try_send(()).unwrap();
-    assert!(wake.refresh.try_send(()).is_err());
+    wake.changed(window::scale_factor(stale).discard());
+    wake.changed(window::scale_factor(id).discard());
     wake.initial.try_send(()).unwrap();
-    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    assert!(matches!(requests.next().now_or_never(), Some(Some(Action::Output(w))) if w == id));
+    assert!(requests.next().now_or_never().is_none());
+
+    // A burst produces one direct read of the latest snapshot, no second
+    // application message (which would schedule a redraw on every window).
+    tokio::time::advance(std::time::Duration::from_millis(32)).await;
+    let Some(Action::Window(GetScaleFactor(w, reply))) = requests.next().await else {
+        panic!("a refresh must query the window without dispatching a message");
+    };
+    assert_eq!(w, id);
+    reply.send(1.5).unwrap();
+    assert!(requests.next().now_or_never().is_none());
+    tokio::time::advance(std::time::Duration::from_millis(64)).await;
     assert!(requests.next().now_or_never().is_none());
 }
