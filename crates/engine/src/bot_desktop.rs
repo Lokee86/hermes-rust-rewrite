@@ -222,6 +222,16 @@ impl Desktop {
         let dir = self.dir();
         if !dir.is_dir() { return Ok(self.status()); }
         let _start_lock = lock_file(&dir.join("start.lock"))?;
+        self.stop_locked();
+        lease::release(&self.home, "", true)?;
+        Ok(self.status())
+    }
+
+    /// Ends the launcher's process group and clears the published files. The caller holds the
+    /// screen's start lock; the lease is left to the caller.
+    fn stop_locked(&self) {
+        let dir = self.dir();
+        if !dir.is_dir() { return; }
         if let Some(pid) = self.launcher_pid() {
             signal_group(pid, "TERM");
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -231,9 +241,38 @@ impl Desktop {
             if self.launcher_pid() == Some(pid) { signal_group(pid, "KILL"); }
         }
         self.clear_runtime_files();
-        lease::release(&self.home, "", true)?;
-        Ok(self.status())
     }
+
+    /// Sends one input exchange to the running screen only while the agent still holds the
+    /// lease at `epoch`: connects and handshakes first, then the lease lock validates the epoch
+    /// and the pointer or key messages are written under it. A takeover claimed during the
+    /// handshake (even one handed back since) leaves the exchange stale and unsent; returns
+    /// whether it was written.
+    #[cfg(unix)]
+    pub fn send_input_observed(&self, epoch: u64, bytes: &[u8]) -> Result<bool> {
+        let mut stream = self.connect()?;
+        rfb::handshake(&mut stream)?;
+        lease::while_agent_epoch(&self.home, epoch, || {
+            use std::io::Write;
+            stream.write_all(bytes)?;
+            Ok(())
+        })
+    }
+
+    /// Bot screens run on Linux hosts only, so there is nothing to send input to here.
+    #[cfg(not(unix))]
+    #[cfg_attr(test, mutants::skip)]
+    pub fn send_input_observed(&self, _epoch: u64, _bytes: &[u8]) -> Result<bool> { bail!("Bot screens run on Linux hosts") }
+
+    /// One JPEG of the screen when it is running and the agent holds it (see [`Self::thumbnail`]),
+    /// or `None` here: bot screens run on Linux hosts.
+    #[cfg(unix)]
+    pub fn screenshot(&self) -> Result<Option<Vec<u8>>> { self.thumbnail() }
+
+    /// Bot screens run on Linux hosts only, so there is no screen to picture here.
+    #[cfg(not(unix))]
+    #[cfg_attr(test, mutants::skip)]
+    pub fn screenshot(&self) -> Result<Option<Vec<u8>>> { Ok(None) }
 
     /// Connects to the running screen.
     #[cfg(unix)]
@@ -265,6 +304,22 @@ pub fn jpeg(frame: &rfb::Frame, max: (u32, u32)) -> Result<Vec<u8>> {
     let mut out = std::io::Cursor::new(Vec::new());
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 72).encode_image(&image)?;
     Ok(out.into_inner())
+}
+
+/// Retires this agent's desktop only while the agent still holds the screen lease at `epoch`:
+/// the screen's start lock is held, then the lease lock validates the epoch and hands control
+/// back to the agent at a new epoch, and the launcher's process group stops under both locks.
+/// A takeover claimed before this call makes the retirement stale: nothing stops, the lease
+/// stays with its holder, and this returns false.
+pub fn retire_screen(home: &Path, epoch: u64) -> Result<bool> {
+    let desktop = Desktop::new(home, "");
+    let dir = desktop.dir();
+    if !dir.is_dir() { return Ok(true); }
+    let _start_lock = lock_file(&dir.join("start.lock"))?;
+    lease::retire_observed(home, epoch, || {
+        desktop.stop_locked();
+        Ok(())
+    })
 }
 
 fn terminate_child(child: &mut std::process::Child) {

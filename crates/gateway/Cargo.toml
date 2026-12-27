@@ -21,6 +21,7 @@ signal-delivery = ["dep:mercury-signal-plugin"]
 relay = ["dep:mercury-relay-plugin"]
 warlock = ["mercury-gateway-core/warlock"]
 default = ["reliquary", "optimization", "kanban-github", "document", "image-generation"]
+computer-use = ["dep:mercury-computer-use-plugin"]
 document = ["dep:mercury-pdf-plugin"]
 image-generation = ["dep:mercury-image-plugin"]
 kanban-github = ["mercury-kanban-plugin/github-checks"]
@@ -36,6 +37,7 @@ mercury-a2a-plugin = { path = "../plugins/a2a", optional = true }
 mercury-acp-plugin = { path = "../plugins/acp", optional = true }
 mercury-codex-runtime-plugin = { path = "../plugins/codex-runtime", optional = true }
 mercury-pdf-plugin = { path = "../plugins/pdf", optional = true }
+mercury-computer-use-plugin = { path = "../plugins/computer-use", optional = true }
 mercury-image-plugin = { path = "../plugins/image", optional = true }
 mercury-optimization-plugin = { path = "../plugins/optimization", optional = true }
 mercury-management-plugin = { path = "../plugins/management", optional = true }

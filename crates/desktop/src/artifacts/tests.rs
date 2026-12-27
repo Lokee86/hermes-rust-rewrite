@@ -14,6 +14,335 @@ fn artifact(path: &str, base: PathBuf, kind: Kind) -> Artifact {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_open_library_shows_the_first_tool_output_when_the_turn_finishes() {
+    use crate::{
+        Message as Ui, Screen, attachments,
+        interaction_tests::{Window, in_isolated_profile, start_local_profile},
+        onboarding,
+    };
+    use axum::{Json, Router, http::header, routing::post};
+    use serde_json::{Value, json};
+    if !in_isolated_profile() {
+        return;
+    }
+    let root = PathBuf::from(std::env::var_os("MERCURY_DATA_DIR").unwrap());
+    let folder = tempfile::tempdir().unwrap();
+    let library = Library::open(&root).unwrap();
+    let project = library.add_project(folder.path()).unwrap();
+    library.select_project(Some(&project.id)).unwrap();
+    let mut settings = serde_json::Map::new();
+    settings.insert("approval_mode".into(), json!("manual"));
+    mercury_engine::settings::ProfileSettings::update(&root, &settings).unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let config = mercury_engine::Config {
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        model: "report-fixture".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let provider = tokio::spawn(async move {
+        let route = post(move |Json(body): Json<Value>| {
+            let written = body["messages"].as_array().unwrap().last().unwrap()["role"] == "tool";
+            sent.send(body).unwrap();
+            async move {
+                let (delta, reason) = if written {
+                    (json!({"content":"The report is ready."}), "stop")
+                } else {
+                    let args = json!({"path":"report.md", "content":"Total: 42"});
+                    (
+                        json!({"tool_calls":[{"index":0,"id":"report","type":"function",
+                        "function":{"name":"write_file","arguments":args.to_string()}}]}),
+                        "tool_calls",
+                    )
+                };
+                let frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {frame}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        });
+        axum::serve(listener, Router::new().route("/v1/chat/completions", route))
+            .await
+            .unwrap();
+    });
+    let (_host, _owner) = start_local_profile(config).await;
+    let mut window = Window::new();
+    window.until(|app| app.chat.ready).await;
+    window.dispatch(Ui::Onboarding(onboarding::Action::Close));
+    let session = window.app.current.as_ref().unwrap().id.clone();
+    let input = folder.path().join("sales.txt");
+    std::fs::write(&input, "Sales for June: 42").unwrap();
+    window.dispatch(Ui::Attachment(attachments::Action::Drop(input)));
+    window.until(|app| app.draft_files.pending == 0).await;
+    assert_eq!(window.app.draft_files.files.len(), 1);
+    window.send("Write the report");
+    window.until(|app| !app.approvals.is_empty()).await;
+    let request = requests.try_recv().unwrap();
+    assert_eq!(request["model"], "report-fixture");
+    assert!(
+        request["messages"]
+            .to_string()
+            .contains("Sales for June: 42")
+    );
+    let pending = &window.app.approvals[0];
+    assert_eq!(pending.call.name, "write_file");
+    let approved = Ui::Approve(pending.call.id.clone(), pending.generation, true);
+    window.dispatch(Ui::Navigate(Screen::Artifacts));
+    window.until(|app| app.artifacts.count() == Some(0)).await;
+    window.dispatch(approved);
+    window
+        .until(|app| {
+            !app.running
+                && app
+                    .history
+                    .turns
+                    .last()
+                    .is_some_and(|turn| turn.status == mercury_engine::Status::Complete)
+        })
+        .await;
+    assert_eq!(window.app.screen, Screen::Artifacts);
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("report.md")).unwrap(),
+        "Total: 42"
+    );
+    window.until(|app| app.artifacts.count() == Some(1)).await;
+    assert_eq!(window.app.artifacts.count(), Some(1));
+    let output = &window.app.artifacts.index.as_ref().unwrap().artifacts[0];
+    assert_eq!(output.session_id, session);
+    assert_eq!(output.label, "report.md");
+    let id = output.id.clone();
+    let (_, effect) =
+        window
+            .app
+            .artifacts
+            .update(Message::Portal(PortalMsg::OpenItem(id.clone())), None, None);
+    let Some(Effect::OpenFile(path)) = effect else {
+        panic!("missing Library open action")
+    };
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "Total: 42");
+    window.dispatch(Ui::Artifacts(Message::Open(id)));
+    window.until(|app| !app.artifacts.preview_loading).await;
+    assert!(
+        matches!(window.app.artifacts.preview.as_deref(), Some(Preview::Text { text, .. }) if text == "Total: 42")
+    );
+    provider.abort();
+    check_queued_library_snapshot(&mut window.app).await;
+}
+
+async fn check_queued_library_snapshot(app: &mut crate::Mercury) {
+    use iced::futures::StreamExt;
+    use mercury_engine::{Entry, Status};
+
+    // When the next turn is already running, the gateway can include its
+    // synthetic tail or send only the committed history.
+    let mut committed = app.history.clone();
+    committed.turns[0].entries.push(Entry::Assistant {
+        text: "./chart.png".into(),
+        continuation: None,
+        calls: vec![],
+    });
+    app.running = true;
+    // An unavailable library or a failed scan must not consume a completion.
+    app.history = committed.clone();
+    app.artifacts.requested = None;
+    app.screen = crate::Screen::Chat;
+    let hidden = on_snapshot(app, &committed, true);
+    assert!(iced_runtime::task::into_stream(hidden).is_none());
+    assert!(!app.artifacts.refreshing && app.artifacts.requested.is_none());
+    app.screen = crate::Screen::Artifacts;
+    let library = app.library.take();
+    let unavailable = on_snapshot(app, &committed, true);
+    assert!(iced_runtime::task::into_stream(unavailable).is_none());
+    assert!(app.artifacts.error.is_some());
+    app.library = library;
+    for failure in [true, false] {
+        let task = on_snapshot(app, &committed, true);
+        let mut stream = iced_runtime::task::into_stream(task).unwrap();
+        let Some(iced_runtime::Action::Output(crate::Message::Artifacts(message))) =
+            stream.next().await
+        else {
+            panic!("no retry for the same snapshot");
+        };
+        let loaded = if failure {
+            Message::Loaded(
+                app.artifacts.generation,
+                RefreshKind::Turn,
+                Err("fixture".into()),
+            )
+        } else {
+            message
+        };
+        let _ = app.artifacts.update(loaded, app.library.clone(), None);
+        assert_eq!(app.artifacts.error.is_some(), failure);
+    }
+    let unchanged = on_snapshot(app, &committed, true);
+    assert!(iced_runtime::task::into_stream(unchanged).is_none());
+    app.running = false;
+    let idle = on_snapshot(app, &committed, false);
+    assert!(iced_runtime::task::into_stream(idle).is_none());
+    assert!(!app.artifacts.refreshing);
+    app.running = true;
+    for with_tail in [false, true] {
+        // message.complete may already have updated the old live turn's status.
+        app.history = committed.clone();
+        if with_tail {
+            app.history.turns[0].status = Status::Running;
+        }
+        app.artifacts.requested = Some((app.current.as_ref().unwrap().id.clone(), 0));
+        let mut snapshot = committed.clone();
+        if with_tail {
+            let mut tail = app.history.turns[0].clone();
+            tail.entries = vec![Entry::Assistant {
+                text: "./unfinished.png".into(),
+                continuation: None,
+                calls: vec![],
+            }];
+            snapshot.turns.push(tail);
+        }
+        let task = on_snapshot(app, &snapshot, true);
+        let mut stream = iced_runtime::task::into_stream(task).unwrap();
+        let Some(iced_runtime::Action::Output(crate::Message::Artifacts(message))) =
+            stream.next().await
+        else {
+            panic!("no settled index");
+        };
+        let _ = app.artifacts.update(message, app.library.clone(), None);
+        let index = app.artifacts.index.as_ref().unwrap();
+        assert_eq!(index.artifacts.len(), 2);
+        assert!(
+            index
+                .artifacts
+                .iter()
+                .any(|item| item.value == "./report.md")
+        );
+        let chart = index
+            .artifacts
+            .iter()
+            .find(|item| item.value == "./chart.png")
+            .unwrap();
+        assert_eq!(
+            index.updated_images,
+            [chart.id.clone()].into_iter().collect()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_turn_during_a_scan_rechecks_once_without_reopening_the_preview() {
+    use iced::futures::StreamExt;
+    async fn result(task: Task<Message>) -> Message {
+        let mut stream = iced_runtime::task::into_stream(task).unwrap();
+        let Some(iced_runtime::Action::Output(msg)) = stream.next().await else {
+            panic!("the index task produced no result");
+        };
+        msg
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let library = Library::open(temp.path()).unwrap();
+    let session = library.create_session(None, Some("Report")).unwrap();
+    let mut history = History::default();
+    history.turns.push(mercury_engine::Turn {
+        message_times: vec![],
+        context: String::new(),
+        attachments: vec![],
+        prompt: "Report".into(),
+        model: "fixture".into(),
+        entries: vec![mercury_engine::Entry::Assistant {
+            text: "./chart.png".into(),
+            continuation: None,
+            calls: vec![],
+        }],
+        status: mercury_engine::Status::Complete,
+    });
+    // A second turn finishes before the chart scan can be applied.
+    let mut queued = history.clone();
+    let mut active = history.turns[0].clone();
+    active.entries = vec![mercury_engine::Entry::Assistant {
+        text: "./report.md".into(),
+        continuation: None,
+        calls: vec![],
+    }];
+    queued.turns.push(active.clone());
+    active.status = mercury_engine::Status::Running;
+    active.entries = vec![mercury_engine::Entry::Assistant {
+        text: "./still-writing.md".into(),
+        continuation: None,
+        calls: vec![],
+    }];
+    queued.turns.push(active);
+    assert_eq!(model::settled_end(&history), 1);
+    assert_eq!(model::settled_end(&queued), 2);
+    let mut state = Artifacts {
+        file_page: 3,
+        image_page: 2,
+        preview_id: Some(format!("{}:./report.md", session.id)),
+        preview: Some(Arc::new(Preview::Binary { bytes: 7 })),
+        ..Default::default()
+    };
+    let (refresh, _) = state.update(Message::Refresh, Some(library.clone()), Some((session.clone(), history)));
+    let old = result(refresh).await;
+    for _ in 0..2 {
+        let pending = state.scan(
+            Some(library.clone()),
+            Some((session.clone(), queued.clone())),
+            RefreshKind::Turn,
+        );
+        assert!(iced_runtime::task::into_stream(pending).is_none());
+    }
+    let snapshot = (session, queued);
+    let (retry, _) = state.update(old.clone(), Some(library.clone()), Some(snapshot.clone()));
+    assert!(state.refreshing && state.index.is_none());
+    // A delayed result from the previous generation cannot replace the in-flight scan.
+    let _ = state.update(old, None, None);
+    assert!(state.refreshing && state.index.is_none());
+    let (task, effect) = state.update(result(retry).await, None, None);
+    assert!(iced_runtime::task::into_stream(task).is_none() && effect.is_none());
+    assert_eq!(state.count(), Some(2));
+    let index = state.index.as_ref().unwrap();
+    assert!(
+        index
+            .artifacts
+            .iter()
+            .any(|item| item.value == "./report.md")
+    );
+    let chart = index
+        .artifacts
+        .iter()
+        .find(|item| item.value == "./chart.png")
+        .unwrap();
+    assert_eq!(
+        index.updated_images,
+        [chart.id.clone()].into_iter().collect()
+    );
+    assert_eq!((state.file_page, state.image_page), (3, 2));
+    assert!(matches!(
+        state.preview.as_deref(),
+        Some(Preview::Binary { bytes: 7 })
+    ));
+    assert!(!state.preview_loading);
+
+    // Only the last settled turn can have changed in the same snapshot.
+    // The earlier chart must stay cached when the report is rechecked.
+    let same = state.scan(Some(library.clone()), Some(snapshot), RefreshKind::Turn);
+    let _ = state.update(result(same).await, None, None);
+    assert!(state.index.as_ref().unwrap().updated_images.is_empty());
+
+    // A new visit also supersedes an older load if a turn finished off-screen.
+    let old = result(state.scan(Some(library.clone()), None, RefreshKind::Turn)).await;
+    let _ = state.refresh(Some(library.clone()), None);
+    let (revisit, _) = state.update(old, Some(library), None);
+    assert!(matches!(
+        result(revisit).await,
+        Message::Loaded(_, RefreshKind::Explicit, Ok(_))
+    ));
+}
+
 #[test]
 fn automatic_navigation_waits_for_an_html_preview() {
     use crate::{Mercury, Screen, interaction_tests::in_profile_with};

@@ -10,6 +10,8 @@ type Requests = Arc<Mutex<Vec<Value>>>;
 
 #[path = "turn/channel_attachment.rs"]
 mod channel_attachment;
+#[path = "turn/plugin_tool.rs"]
+mod plugin_tool;
 
 #[tokio::test]
 async fn external_connector_revocation_keeps_the_advertised_prefix_until_refresh() {

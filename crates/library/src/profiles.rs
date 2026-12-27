@@ -11,6 +11,8 @@ use std::{fs, io::Write, path::{Path, PathBuf}, process::Command};
 mod archive;
 mod backup_archive;
 mod backup_identity;
+pub(super) mod soul;
+use soul::write_soul;
 pub(crate) use backup_identity::open_backup_directory;
 #[cfg(test)]
 mod delete_tests;
@@ -374,34 +376,6 @@ impl Library {
             .with_context(|| format!("Deleting {name} finished, but its record could not be removed. Delete {name} again to clear it"))?;
         Ok(())
     }
-    /// Read the editor's contents and identity together under the same lock as profile mutations.
-    pub fn profile_soul_snapshot(&self, name: &str) -> Result<(String, Option<String>)> {
-        let _lock = self.lock_soul(name)?;
-        let path = self.profile_path(name)?;
-        Library::refuse_incomplete_deletion(&path)?;
-        let identity = named_home_identity(&path)?;
-        let file = path.join("SOUL.md");
-        let soul = match fs::read_to_string(&file) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error).with_context(|| format!("Could not read {}", file.display())),
-        };
-        Ok((soul, identity))
-    }
-    pub fn profile_soul(&self, name: &str) -> Result<String> {
-        self.profile_soul_snapshot(name).map(|(text, _)| text)
-    }
-    /// Save a profile's SOUL.md. `expected` is the id the editor read when it opened the profile, or
-    /// `None` for a caller that read nothing; either way a home that no longer exists is refused,
-    /// and the whole decision runs under the profile mutation lock so a delete cannot land between
-    /// the check and the write.
-    pub fn set_profile_soul(&self, name: &str, text: &str, expected: Option<&str>) -> Result<()> {
-        let path = self.profile_path(name)?;
-        let _lock = self.lock_soul(name)?;
-        Library::refuse_incomplete_deletion(&path)?;
-        mercury_engine::profile_home::ensure_live(&path, expected)?;
-        write_soul(&path, text)
-    }
     /// Run a local edit on the profile this handle opened. Do not make network
     /// requests or call another registry operation while this guard is held.
     pub fn with_profile_write<T>(&self, edit: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
@@ -590,13 +564,6 @@ fn bind_projection_at(profile: &Path, home: &Path) -> Result<()> {
 /// finished after its old name is reused.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RenameRecord { from: String, to: String }
-
-fn write_soul(home: &Path, text: &str) -> Result<()> {
-    let file = tempfile::NamedTempFile::new_in(home)?;
-    fs::write(file.path(), text)?;
-    file.persist(home.join("SOUL.md"))?;
-    Ok(())
-}
 
 /// Hold the registry through named-home initialization and recovery. Export already owns it.
 pub(crate) fn lock_named_open(home: &Path, held: Option<&fs::File>) -> Result<Vec<fs::File>> {

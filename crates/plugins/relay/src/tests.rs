@@ -372,6 +372,39 @@ async fn two_profiles_replay_once_and_resume_a_private_notification_on_a_cold_so
 }
 
 #[tokio::test]
+async fn a_failure_with_a_receipt_holds_the_reply_for_review() {
+    let mut server = Connector::new().await;
+    let home = tempfile::tempdir().unwrap();
+    let model = Model::new().await.with_stock_adapter(STOCK_ADAPTER);
+    let owner = model.gateway(home.path(), vec![]).await;
+    let mut socket = server.attach(&owner, "alpha", "42").await;
+    submit(&mut socket, "42", "one", "apple").await;
+    let outbound = read(&mut socket).await;
+    assert_eq!(outbound["type"], "outbound");
+    send(
+        &mut socket,
+        json!({
+            "type": "outbound_result",
+            "requestId": outbound["requestId"],
+            "result": {"success": false, "message_id": "71"}
+        }),
+    )
+    .await;
+    let held = status(&owner, |state| {
+        state["deliveries"][0]["part_state"] == "uncertain"
+    })
+    .await;
+    assert_eq!(held["deliveries"][0]["attempt"], 1);
+    submit(&mut socket, "42", "replay", "apple").await;
+    assert_eq!(
+        owner.messaging_status().await.unwrap()["deliveries"],
+        held["deliveries"]
+    );
+    assert_eq!(model.requests().len(), 1);
+    owner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_lost_reply_is_uncertain_and_a_revoked_connection_stops() {
     let mut server = Connector::new().await;
     let home = tempfile::tempdir().unwrap();

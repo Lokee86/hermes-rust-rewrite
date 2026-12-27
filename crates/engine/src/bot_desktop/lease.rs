@@ -113,6 +113,43 @@ pub fn while_held(home: &Path, viewer: &str, epoch: u64, write: impl FnOnce() ->
     Ok(())
 }
 
+/// The lease epoch while the agent may drive `home`'s screen; refused while a person holds it
+/// (or the lease is unreadable). Work admitted here is bound to this one acquisition.
+pub fn agent_epoch(home: &Path) -> Result<u64> {
+    let lease = get(home);
+    if lease.human() { bail!("A human holds the screen"); }
+    Ok(lease.epoch)
+}
+
+/// Runs `write` only while the agent still holds the lease at exactly `epoch`, under the lease
+/// lock: a takeover claimed after admission (even one handed back since) makes the work stale
+/// and nothing is written. Returns whether `write` ran.
+pub fn while_agent_epoch(home: &Path, epoch: u64, write: impl FnOnce() -> Result<()>) -> Result<bool> {
+    let path = path(home);
+    super::private_dir(path.parent().expect("lease path has a folder"))?;
+    let _lock = super::lock_file(&path.with_extension("lock"))?;
+    let lease = read(&path);
+    if lease.human() || lease.epoch != epoch { return Ok(false); }
+    write()?;
+    Ok(true)
+}
+
+/// Claims one retirement of `home`'s screen while the agent still holds the lease at `epoch`:
+/// under the lease lock it hands the lease back to the agent at a new epoch and runs `stop`.
+/// A takeover claimed before this call makes the retirement stale and nothing runs; returns
+/// whether it ran.
+pub fn retire_observed(home: &Path, epoch: u64, stop: impl FnOnce() -> Result<()>) -> Result<bool> {
+    let path = path(home);
+    super::private_dir(path.parent().expect("lease path has a folder"))?;
+    let _lock = super::lock_file(&path.with_extension("lock"))?;
+    let lease = read(&path);
+    if lease.human() || lease.epoch != epoch { return Ok(false); }
+    let next = Lease { epoch: lease.epoch + 1, ..Lease::default() };
+    write(&path, &next)?;
+    stop()?;
+    Ok(true)
+}
+
 /// Take over: this viewer gets control. Refused while another viewer holds it.
 pub fn acquire(home: &Path, viewer: &str, reason: &str) -> Result<Lease> {
     if viewer.trim().is_empty() { bail!("a viewer id is required"); }

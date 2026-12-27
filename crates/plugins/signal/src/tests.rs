@@ -5,12 +5,19 @@ use mercury_gateway_core::messaging::{
 use serde_json::json;
 use std::collections::BTreeSet;
 
+mod outbox;
+
 const A: &str = "01234567-89ab-4def-8123-0123456789ab";
 const B: &str = "12345678-9012-4123-8abc-abcdef012345";
+const GROUP: &str = "Z3JvdXA=";
 const TIME: i64 = 1_800_000_000_000;
 
+fn members() -> BTreeSet<String> {
+    [A, B].map(|id| format!("aci:{id}")).into_iter().collect()
+}
+
 fn attempt() -> SendAttempt {
-    let recipients: BTreeSet<_> = [A, B].map(|id| format!("aci:{id}")).into_iter().collect();
+    let recipients = members();
     SendAttempt {
         delivery_id: "delivery".into(),
         part: 0,
@@ -19,7 +26,7 @@ fn attempt() -> SendAttempt {
         payload: DeliveryPart {
             room: Room {
                 kind: RoomKind::Group,
-                chat: "Z3JvdXA=".into(),
+                chat: GROUP.into(),
                 thread: None,
             },
             body: DeliveryBody::Reply(Message::text("test")),
@@ -40,7 +47,7 @@ fn attempt() -> SendAttempt {
 }
 
 fn row(id: &str, kind: &str) -> Value {
-    json!({"groupId":"Z3JvdXA=","recipientAddress":{"uuid":id},"type":kind})
+    json!({"groupId":GROUP,"recipientAddress":{"uuid":id},"type":kind})
 }
 
 fn reply(results: Value, error: bool) -> Value {
@@ -101,7 +108,7 @@ fn ambiguous_network_and_missing_recipient_do_not_erase_accepted_members() {
         json!([row(A, "SUCCESS")]),
         json!([row(A, "SUCCESS"), row(B, "NETWORK_FAILURE")]),
         json!([row(A, "SUCCESS"), row(B, "UNKNOWN")]),
-        json!([row(A,"SUCCESS"), {"groupId":"Z3JvdXA=","recipientAddress":{"number":"123"},"type":"SUCCESS"}]),
+        json!([row(A,"SUCCESS"), {"groupId":GROUP,"recipientAddress":{"number":"123"},"type":"SUCCESS"}]),
     ] {
         assert_eq!(
             outcomes(rows, false),

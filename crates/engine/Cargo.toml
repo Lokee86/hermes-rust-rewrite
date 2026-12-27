@@ -24,6 +24,7 @@ base64 = "0.22"
 chrono-tz = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 directories = "6"
+dom_query = { version = "0.29", default-features = false }
 cap-std = "4"
 eventsource-stream = "0.2"
 fs2 = "0.4"

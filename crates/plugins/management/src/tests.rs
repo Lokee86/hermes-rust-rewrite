@@ -314,6 +314,37 @@ fn the_feed_lists_its_distributions_and_installs_one_by_name() {
     assert_eq!(format!("{error:#}"), "The feed does not offer a distribution named absent");
 }
 
+#[test]
+fn install_requires_a_unique_match_before_opening_the_store() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store");
+    let distribution = home.path().join("dist");
+    fs::create_dir_all(&distribution).unwrap();
+    fs::write(distribution.join("distribution.yaml"), "name: plain\nversion: 1.0.0\n").unwrap();
+    fs::write(distribution.join("SOUL.md"), "Plain.\n").unwrap();
+    let make_feed = |first: &str, last: &str| {
+        feed_file(home.path(), &json!({
+            "version": 1,
+            "distributions": [
+                {"name": "research", "source": first},
+                {"name": "plain", "source": junction(&distribution)},
+                {"name": "research", "source": last}
+            ]
+        }).to_string())
+    };
+    for (first, last) in [("private-a", "private-b"), ("private-b", "private-a")] {
+        let feed = make_feed(first, last);
+        let error = install(&store, &feed, "research", &Https).unwrap_err();
+        assert_eq!(format!("{error:#}"), "The feed offers multiple distributions named research");
+        let args = ["install".to_owned(), feed, "research".to_owned()];
+        let command_error = execute(&args, &Https).unwrap_err();
+        assert_eq!(format!("{command_error:#}"), format!("{error:#}"));
+        assert!(!store.exists());
+    }
+    let feed = make_feed("private-a", "private-b");
+    assert_eq!(install(&store, &feed, "plain", &Https).unwrap().name, "plain");
+}
+
 fn junction(path: &Path) -> String {
     path.display().to_string()
 }
