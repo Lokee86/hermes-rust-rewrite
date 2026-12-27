@@ -248,7 +248,9 @@ over the remote layer, and both win over the profile's own settings. Disabling t
 layer never rewrites the profile's stored settings, so the operator's values return.
 
   --data-dir PATH  Use the profile store at PATH instead of the current profile.
-  --profile NAME   Act on the named profile instead of default.";
+  --profile NAME   Act on the named profile instead of default.
+
+This command exists only in a gateway built with --features management.";
 
 /// Run one management command against a store or the current profile.
 pub fn execute(args: &[String], fetch: &dyn Fetch) -> Result<String> {
