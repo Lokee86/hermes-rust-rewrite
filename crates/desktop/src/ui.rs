@@ -358,11 +358,10 @@ impl Mercury {
         if self.flipped && self.sidebar_open { panes = panes.push(hairline(p)).push(self.sidebar()); }
         }
         // Above the panes of every screen, so a window that opens on a settings page shows it too.
-        let mut parts: Vec<Element<'_, Message>> = self.recovery_notice.as_deref()
-            .map(|notice| self.recovery_notice_view(notice)).into_iter().collect();
-        parts.push(panes.into());
-        if !portal { parts.push(self.statusbar()); }
-        let base = container(iced::widget::Column::with_children(parts)).width(Fill).height(Fill)
+        let recovery = column![].extend(self.recovery_notice.as_deref().map(|notice| self.recovery_notice_view(notice)));
+        let mut parts = column![recovery, panes];
+        if !portal { parts = parts.push(self.statusbar()); }
+        let base = container(parts).width(Fill).height(Fill)
             .style(move |_| container::Style { background: (!portal).then(|| p.background.into()), text_color: Some(p.foreground), ..Default::default() });
         let mut layers = stack![];
         if portal && let Some(artwork) = self.artwork { layers = layers.push(shell_art::layer(shell_art::for_mode(artwork, dark), dark)); }
@@ -1012,17 +1011,19 @@ impl Mercury {
     }
 
     fn chat(&self) -> Element<'_, Message> {
-        let mut content = column![].height(Fill);
-        if let Some(banner) = &self.banner { content = content.push(self.banner_view(banner)); }
-        content = content.extend(self.workspace_repair_bar());
+        // Iced keeps focus and input method state by child position. Give notices and
+        // controls stable slots so inserting a row never replaces the editor or transcript.
+        let notices = column![].extend(self.banner.as_ref().map(|banner| self.banner_view(banner)))
+            .extend(self.workspace_repair_bar());
         #[cfg(feature = "onboarding-guide")]
-        // Keep the editor at the same child index when a delayed guide reply arrives.
-        { content = content.push(column![].extend(onboarding::guide_panel(self))); }
+        let notices = notices.extend(onboarding::guide_panel(self));
+        let mut stage = column![notices].height(Fill);
         let portal = self.artwork.is_some();
         // The redesign's new chat is the composer alone, centred on the artwork.
         let fresh = self.history.turns.is_empty() && !self.running;
-        if !(portal && fresh) { content = content.push(if self.history.turns.is_empty() { welcome::view(self) } else { self.transcript(false) }); }
-        else { content = content.push(Space::new().height(Fill)); }
+        if !(portal && fresh) { stage = stage.push(if self.history.turns.is_empty() { welcome::view(self) } else { self.transcript(false) }); }
+        else { stage = stage.push(Space::new().height(Fill)); }
+        let mut content = column![];
         if self.attach_menu {
             let p = palette(self.dark);
             content = content.push(container(column![
@@ -1065,12 +1066,12 @@ impl Mercury {
                     None => {}
                 }
             }
-            content = content.push(container(container(self.composer_view()).max_width(width + 32.0)).center_x(Fill));
-            if fresh && let Some(ideas) = super::starter::ideas_view(self) { content = content.push(ideas); }
-            if fresh { content = content.push(Space::new().height(iced::Length::FillPortion(1))); }
-            return content.into();
+            stage = stage.push(content).push(container(container(self.composer_view()).max_width(width + 32.0)).center_x(Fill));
+            if fresh && let Some(ideas) = super::starter::ideas_view(self) { stage = stage.push(ideas); }
+            if fresh { stage = stage.push(Space::new().height(iced::Length::FillPortion(1))); }
+            return stage.into();
         }
-        content.push(self.composer_view()).into()
+        stage.push(content).push(self.composer_view()).into()
     }
 
     pub(super) fn banner_view<'a>(&self, banner: &'a Banner) -> Element<'a, Message> {
@@ -1108,9 +1109,8 @@ impl Mercury {
                 p,
             )]
             .spacing(6).align_y(Alignment::Center)).padding([0, 8]).height(30).width(Fill)).on_press(Message::Hud(super::hud::Action::Drag));
-        let mut band = column![strip].spacing(4);
-        if let Some(banner) = &self.banner { band = band.push(self.banner_view(banner)); }
-        band = band.push(container(self.composer_view()).padding([0, 10]));
+        let top = column![strip].spacing(4).extend(self.banner.as_ref().map(|banner| self.banner_view(banner)));
+        let mut band = column![top, container(self.composer_view()).padding([0, 10])].spacing(4);
         // The composer's + menu opens under it, as the main window's opens above it.
         if self.attach_menu {
             band = band.push(container(container(column![
