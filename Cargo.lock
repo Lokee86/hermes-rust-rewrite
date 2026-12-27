@@ -5758,6 +5758,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "directories",
+ "dom_query",
  "eventsource-stream",
  "fancy-regex 0.16.2",
  "flate2",

@@ -69,6 +69,10 @@ In an eligible native Reliquary chat, ask the assistant to remember something an
 
 The [backend parity plan](../BACKEND_PARITY_PLAN.md) gives contributors the implementation order and acceptance checks for Mercury’s gateway, runtime, and clients.
 
+## Reading a public page
+
+Include `@url:https://example.com/guide` in a prompt to attach the page text and its source. Mercury decodes HTML character references once, keeps table cells separated and preserves indentation in preformatted examples. It skips scripts, styles and document metadata. A page that needs JavaScript to show its contents may return little or no text. The extracted page is limited to 400 KiB, with a notice when the text is cut.
+
 ## Local video previews
 
 Build Desktop with `cargo build --locked -p mercury-desktop --features video-frames`. For the desktop launcher use the same feature on `mercury-cliproxyapi-launcher`. Install FFmpeg on PATH. Both builds leave video support off by default.
