@@ -330,12 +330,14 @@ folder's `manifest.json`. Restore leaves the current provider, persona and
 notes untouched. Archives created before a deletion can still contain the old
 text. Protect those archives and remove them separately if necessary.
 
-A skill disabled in the source stays behind. Each enabled skill folder becomes
-a managed-skill review, listed in `reviews`. Nothing
-in it is used until that review is accepted. A skill Mercury already has with
-the same files counts as copied. A skill with a different version, or one that
-breaks the managed-skill rules (frontmatter, supporting folders, size), comes
-back in `pending` with the reason.
+A skill disabled in the source stays behind. New enabled skills appear in
+`reviews` and stay inactive until approved. If Mercury has an active managed skill
+with the same name, the report identifies its revision and origin.
+Matching files count as `copied` without another review. Different files stay
+in `pending`. To keep both versions, make a copy with a new folder name and
+a matching `name` in `SKILL.md` before importing again. Neither outcome
+changes the existing skill or its origin. Invalid folders also appear in
+`pending` with a reason.
 
 Supported prompt routines in `cron/jobs.json` appear in `routines` with a
 Mercury id and a pending review. The preview shows the schedule, time zone,

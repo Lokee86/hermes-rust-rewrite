@@ -196,6 +196,166 @@ async fn media_refuses_revoked_reads_and_verifies_content_before_staging() {
     gateway.shutdown().await.unwrap();
 }
 
+const PEER_FILES: [(&str, &str); 2] = [("one.txt", "first payload"), ("two.txt", "second payload")];
+
+async fn peer_media(ingress: &Ingress) -> InboundEvent {
+    let mut event = dm("peer-message", "peer-17", "keep this order");
+    for (name, data) in PEER_FILES {
+        let grant = ingress
+            .authorize_media(
+                MediaSource::from(&event),
+                manifest(name, data.len(), None),
+                MediaPurpose::Attachment,
+                LEASE,
+            )
+            .await
+            .unwrap();
+        let file = ingress
+            .stage_attachment(grant, || async { Ok(data.as_bytes()) })
+            .await
+            .unwrap();
+        add_attachment(&mut event, file);
+    }
+    event
+}
+
+#[tokio::test]
+async fn a_peer_replay_with_restaged_media_keeps_one_ordered_turn_and_delivery() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let driver = Driver::new(Transport::Poll, "peer-account", true);
+    let gateway = model
+        .gateway(root.path(), vec![driver.config(policy())])
+        .await;
+    let event = peer_media(&driver.ready().await).await;
+    let result = driver
+        .frame(vec![event.clone()], Some(advance(None, "after-media")))
+        .await
+        .unwrap();
+    let receipt = &result.receipts[0];
+    assert_eq!(receipt.disposition, Disposition::Accepted);
+    assert!(receipt.route.is_some() && !receipt.repeated);
+    let sent = driver.sent().await;
+    assert_eq!(sent.attempt.payload.room, event.room);
+    assert_eq!(
+        sent.attempt.reply_anchor.as_deref(),
+        Some(event.id.as_str())
+    );
+    let id = sent.attempt.delivery_id.clone();
+    sent.finish(confirmed("peer-receipt"));
+    let before = status(&gateway, |s| {
+        input(s, &event.id).is_some_and(|row| row["state"] == "done")
+            && delivery(s, &id, 0)
+                .is_some_and(|row| row["state"] == "sent" && row["part_state"] == "sent")
+    })
+    .await;
+    let session = input(&before, &event.id).unwrap()["session"]
+        .as_str()
+        .unwrap();
+    let requests = model.requests();
+    let turn = requests[0]["messages"].as_array().unwrap().last().unwrap();
+    let parts = turn["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 3);
+    assert!(
+        parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("keep this order")
+    );
+    assert_eq!(parts[1]["text"], "Attached file \"one.txt\"\nfirst payload");
+    assert_eq!(
+        parts[2]["text"],
+        "Attached file \"two.txt\"\nsecond payload"
+    );
+    gateway.shutdown().await.unwrap();
+
+    // No adapter, media reference or in-memory receipt is reused to produce the replay.
+    let resumed = Driver::new(Transport::Poll, "peer-account", true);
+    let gateway = model
+        .gateway(root.path(), vec![resumed.config(policy())])
+        .await;
+    let ingress = resumed.ready().await;
+    assert_eq!(
+        ingress.checkpoint("inbox".into()).await.unwrap().as_deref(),
+        Some("after-media")
+    );
+    let mut replay = peer_media(&ingress).await;
+    assert_eq!(replay.body, event.body);
+    let repeat = resumed.push(replay.clone()).await;
+    assert!(repeat.repeated);
+    assert_eq!(repeat.disposition, Disposition::Accepted);
+    assert_eq!(repeat.route, receipt.route);
+    let route = ingress
+        .store
+        .route(repeat.route.as_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(route.room, event.room);
+    assert_eq!(route.session.as_deref(), Some(session));
+    let InboundBody::Message(message) = &mut replay.body else {
+        unreachable!()
+    };
+    assert_eq!(message.attachments.len(), PEER_FILES.len());
+    for (file, (name, bytes)) in message.attachments.iter().zip(PEER_FILES) {
+        assert_eq!(file.name(), name);
+        assert_eq!(
+            ingress.store.attachment(&route.connection, file).unwrap(),
+            bytes.as_bytes()
+        );
+    }
+    message.attachments.reverse();
+    assert_eq!(
+        resumed.push(replay).await.disposition,
+        Disposition::Conflict
+    );
+    let assert_committed = |state: &Value| {
+        let original = input(state, &event.id).unwrap();
+        assert_eq!(original["state"], "done");
+        assert_eq!(original["session"], session);
+        assert_eq!(state["deliveries"].as_array().unwrap().len(), 1);
+        let row = delivery(state, &id, 0).unwrap();
+        assert_eq!(row["route"], route.id);
+        assert_eq!(row["connection"], route.connection);
+        assert_eq!(row["state"], "sent");
+        assert_eq!(row["part_state"], "sent");
+        assert_eq!(row["attempt"], 1);
+    };
+    let state = gateway.messaging_status().await.unwrap();
+    assert_eq!(state["connections"][0]["identity"], route.connection);
+    assert_committed(&state);
+
+    gateway.enable_adapter("fixture", false).await.unwrap();
+    assert_eq!(
+        ingress
+            .submit(vec![dm("later", "peer-17", "disabled")], None)
+            .await
+            .unwrap_err(),
+        GatewayError::StaleConnection
+    );
+    gateway.shutdown().await.unwrap();
+    let disabled = Driver::new(Transport::Poll, "peer-account", true);
+    let (answer, _response) = oneshot::channel();
+    disabled
+        .frames
+        .try_send(Frame {
+            events: vec![dm("queued", "peer-17", "after restart")],
+            checkpoint: None,
+            answer,
+        })
+        .unwrap();
+    let gateway = model
+        .gateway(root.path(), vec![disabled.config(policy())])
+        .await;
+    let stopped = gateway.messaging_status().await.unwrap();
+    assert_eq!(stopped["connections"][0]["enabled"], false);
+    assert_committed(&stopped);
+    assert!(input(&stopped, "later").is_none() && input(&stopped, "queued").is_none());
+    gateway.shutdown().await.unwrap();
+    assert_eq!(disabled.frames.len(), 1);
+    assert!(disabled.ingress.is_empty() && disabled.sent.is_empty() && resumed.sent.is_empty());
+    assert_eq!(model.requests().len(), 1);
+}
+
 #[tokio::test]
 async fn staged_attachment_identity_and_scope_survive_restart() {
     let root = TempDir::new().unwrap();

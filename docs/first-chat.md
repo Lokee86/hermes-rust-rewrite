@@ -129,7 +129,7 @@ A paste goes only to the terminal connection where you requested it. If another 
 
 ## Follow a local routine result
 
-In **Routines → Inbox**, select a result. **Open result chat** opens the conversation for that run. **Routine chat** takes you back to its source. **Show run** selects the run that delivered this result, even if the routine has run again. After switching profiles or choosing another result, use the links on the newly selected item.
+In **Routines → Inbox**, select a result. When new results arrive, refreshing the local Inbox keeps the selected result open while it remains in history. **Open result chat** opens the conversation for that run. **Routine chat** takes you back to its source. **Show run** selects the run that delivered this result, even if the routine has run again. After switching profiles or choosing another result, use the links on the newly selected item.
 
 ## Follow a remote routine result
 

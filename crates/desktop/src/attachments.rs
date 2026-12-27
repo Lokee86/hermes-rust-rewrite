@@ -38,6 +38,8 @@ pub(super) enum Action {
     Choose,
     #[cfg(feature = "video-frames")]
     VideoReady(Request, Result<Storyboard, String>),
+    #[cfg(feature = "video-frames")]
+    CancelVideo(Uuid),
     Selected(String, u64, u64, Result<Option<PathBuf>, String>),
     Drop(PathBuf),
     /// A clipboard image: `Drop` plus removing the temporary copy the paste wrote.
@@ -45,6 +47,12 @@ pub(super) enum Action {
     Captured(String, u64, u64, Result<Selection, String>),
     Remove(usize),
 }
+impl Action {
+    fn discard_paste(self) {
+        if let Self::Pasted(path) = self { let _ = std::fs::remove_file(path); }
+    }
+}
+
 impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Attachment action")
@@ -123,6 +131,15 @@ impl DraftFiles {
         Ok(())
     }
 
+    #[cfg(feature = "video-frames")]
+    fn end_video(&mut self, job: Uuid) -> bool {
+        // Dropping this job's guard cancels its decoder. A delayed click or
+        // completion must not release the next job's slot.
+        if self.video.take_if(|(id, _)| *id == job).is_none() { return false; }
+        self.pending = self.pending.saturating_sub(1);
+        true
+    }
+
     pub(super) fn view(&self) -> Element<'_, Action> {
         let mut list = column![].spacing(2);
         for (index, file) in self.files.iter().enumerate() {
@@ -149,6 +166,11 @@ impl DraftFiles {
         }
         if self.pending > 0 {
             list = list.push(text(tr("Adding attachment…")).size(11));
+        }
+        #[cfg(feature = "video-frames")]
+        if let Some((job, _)) = &self.video {
+            list = list.push(button(text(tr("Cancel video preview")).size(12))
+                .on_press(Action::CancelVideo(*job)).style(button::text));
         }
         #[cfg(feature = "video-frames")]
         if !self.previews.is_empty() {
@@ -313,7 +335,7 @@ impl super::Mercury {
         use super::Message;
         use iced::Task;
         let Some(chat) = self.current.as_ref() else {
-            if let Action::Pasted(path) = action { let _ = std::fs::remove_file(path); }
+            action.discard_paste();
             return Task::none();
         };
         let id = chat.id.clone();
@@ -323,7 +345,7 @@ impl super::Mercury {
             && let Some(reason) = self.capture_block(&id, epoch)
         {
             // A paste's copy is ours to remove: nothing will capture it now.
-            if let Action::Pasted(path) = &action { let _ = std::fs::remove_file(path); }
+            action.discard_paste();
             self.note(reason);
             return Task::none();
         }
@@ -332,6 +354,8 @@ impl super::Mercury {
             Action::Drop(path) if video::is_mp4(&path) => return start_video(self, path),
             #[cfg(feature = "video-frames")]
             Action::VideoReady(request, result) => finish_video(self, request, result),
+            #[cfg(feature = "video-frames")]
+            Action::CancelVideo(job) => { self.draft_files.end_video(job); }
             Action::Choose => {
                 self.attach_menu = false;
                 // One picker at a time: a second would replace the marker that holds archiving.
@@ -501,16 +525,7 @@ fn start_video(app: &mut Mercury, path: PathBuf) -> Task<Message> {
 
 #[cfg(feature = "video-frames")]
 fn finish_video(app: &mut Mercury, request: Request, result: Result<Storyboard, String>) {
-    if !app
-        .draft_files
-        .video
-        .as_ref()
-        .is_some_and(|(id, _)| *id == request.job)
-    {
-        return;
-    }
-    app.draft_files.video = None;
-    app.draft_files.pending = app.draft_files.pending.saturating_sub(1);
+    if !app.draft_files.end_video(request.job) { return; }
     let Some(chat) = app.current.as_ref() else {
         return;
     };

@@ -185,6 +185,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             ("Fireworks", tr("Fast open models with one API key"), Message::SettingsView(settings::View::ApiKeys)),
             ("OpenRouter", tr("One key, hundreds of models — a solid default"), Message::SettingsView(settings::View::ApiKeys)),
             ("Google AI Studio", tr("Gemini models with one API key"), Message::Models(super::models::Action::Preset(super::models::Preset::GoogleAiStudio))),
+            ("MartLLM", tr("One API key for chat, image, video and speech models"), Message::Models(super::models::Action::Preset(super::models::Preset::MartLlm))),
             ("OpenCode Go", tr("An OpenCode Go subscription — paste its API key"), Message::Models(super::models::Action::Preset(super::models::Preset::OpenCodeGo))),
             ("Command Code", tr("Paste your Command Code API key"), Message::Models(super::models::Action::Preset(super::models::Preset::CommandCode))),
         ] {
