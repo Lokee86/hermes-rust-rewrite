@@ -204,3 +204,22 @@ fn authorization(grant: &Grant, now: u64) -> Result<HeaderValue, Failure> {
     header.set_sensitive(true);
     Ok(header)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::http::Response;
+
+    #[test]
+    fn socket_refusals_stop_credentials_and_redirects_but_retry_outages() {
+        for (status, expected) in [
+            (401, Failure::Credentials),
+            (403, Failure::Credentials),
+            (307, Failure::Configuration),
+            (503, Failure::Retryable),
+        ] {
+            let response = Response::builder().status(status).body(None).unwrap();
+            assert_eq!(connect_error(Error::Http(Box::new(response))), expected);
+        }
+    }
+}

@@ -154,6 +154,13 @@ pub(super) async fn apply(
     Ok(())
 }
 
+fn owner_options() -> ClientOptions {
+    ClientOptions {
+        request_timeout: Duration::from_secs(35),
+        ..Default::default()
+    }
+}
+
 /// Run the optional Relay command using the executable's native profile client.
 pub async fn run(
     args: impl Iterator<Item = String>,
@@ -177,10 +184,7 @@ pub async fn run(
     } else {
         Operation::Disable
     };
-    let client = GatewayClient::new(ClientOptions {
-        request_timeout: Duration::from_secs(35),
-        ..Default::default()
-    });
+    let client = GatewayClient::new(owner_options());
     connect(&root, &client).await?;
     let result = apply(
         &opts.name,
@@ -229,6 +233,8 @@ mod tests {
         for command in [
             "enroll --token private",
             "enroll --data-dir profile",
+            "enroll --data-dir profile --name a --data-dir other",
+            "disable --name a\x01b --data-dir profile",
             "disable --name office",
             "enroll --name a --name b --data-dir profile",
             "private",
@@ -241,5 +247,51 @@ mod tests {
             .unwrap();
         assert!(!format!("{err:#}").contains("private"));
         assert!(Enrollment::read(io::repeat(0)).is_err());
+    }
+
+    #[test]
+    fn input_limits_reject_a_valid_prefix_and_nonprinting_credentials() {
+        let mut document = json!({
+            "settings": {
+                "identity": {"connector":"https://connector.example", "tenant":"team-1",
+                             "gateway_id":"desktop", "bot_id":"12345"},
+                "users":["42"]
+            },
+            "access_token":"private",
+            "enrollment_token":"single-use"
+        });
+        document["access_token"] = json!("a".repeat(16_384));
+        let mut bytes = serde_json::to_vec(&document).unwrap();
+        bytes.resize(65_536, b' ');
+        assert!(Enrollment::read(bytes.as_slice()).is_ok());
+        bytes.push(b' ');
+        assert!(Enrollment::read(bytes.as_slice()).is_err());
+        for value in ["".into(), "private\nvalue".into(), "a".repeat(16_385)] {
+            document["access_token"] = json!(value);
+            let error = Enrollment::read(document.to_string().as_bytes())
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "Invalid Relay enrollment tokens");
+        }
+    }
+
+    #[tokio::test]
+    async fn disable_requires_a_running_owner_for_the_selected_profile() {
+        assert_eq!(owner_options().request_timeout, Duration::from_secs(35));
+        let profile = tempfile::tempdir().unwrap();
+        let args = [
+            "disable",
+            "--name",
+            "desk",
+            "--data-dir",
+            profile.path().to_str().unwrap(),
+        ];
+        let error = run(args.into_iter().map(str::to_owned), async |root, _| {
+            assert_eq!(root, profile.path().canonicalize().unwrap());
+            anyhow::bail!("owner unavailable")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "owner unavailable");
     }
 }

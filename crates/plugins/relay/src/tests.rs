@@ -125,7 +125,11 @@ async fn upgrade(
         if gateway == "misrouted" {
             offer["tenant"] = json!("other")
         }
-        send(&mut socket, json!({"type":"descriptor","descriptor":offer})).await;
+        let mut frame = json!({"type":"descriptor","descriptor":offer});
+        if gateway == "foreign" {
+            frame["gatewayId"] = json!("other");
+        }
+        send(&mut socket, frame).await;
         let _ = service.sessions.send((gateway, socket));
     })
 }
@@ -325,6 +329,8 @@ async fn two_profiles_replay_once_and_resume_a_private_notification_on_a_cold_so
     let second = model.gateway(b.path(), vec![]).await;
     let mut left = server.attach(&first, "alpha", "42").await;
     let mut right = server.attach(&second, "bravo", "73").await;
+    // Invalid buffer IDs must not enter the ledger or steal a later valid event.
+    send(&mut left, input("42", "", "invalid")).await;
     submit(&mut left, "42", "one", "apple").await;
     submit(&mut right, "73", "two", "pear").await;
     accept(&mut left, "42", "answer apple", "21").await;
@@ -349,6 +355,8 @@ async fn two_profiles_replay_once_and_resume_a_private_notification_on_a_cold_so
         .unwrap();
     accept(&mut left, "42", "scheduled", "23").await;
     sent(&resumed, 2).await;
+    // Only the matching replay may advance the connector buffer.
+    send(&mut left, input("42", "conflict", "different")).await;
     submit(&mut left, "42", "replay", "apple").await;
     let after = resumed.messaging_status().await.unwrap();
     assert_eq!(after["input"].as_array().unwrap().len(), 1);

@@ -35,6 +35,10 @@ fn only_the_intended_secure_connector_can_receive_credentials() {
     let mut id = identity();
     id.gateway_id = "other:tenant".into();
     assert!(id.endpoint().is_err());
+    id.gateway_id.clear();
+    assert!(id.endpoint().is_err());
+    id.gateway_id = "x".repeat(129);
+    assert!(id.endpoint().is_err());
 }
 
 #[test]
@@ -120,7 +124,7 @@ async fn enrollment_refuses_redirects_wrong_tenants_and_oversized_responses() {
         assert!(error.to_string().contains(expected));
         assert!(!format!("{error:#}").contains("private-response"));
     }
-    for label in ["unsupported", "misrouted"] {
+    for label in ["unsupported", "misrouted", "foreign"] {
         let id = server.identity(label);
         let grant = id
             .enroll("owner-access", &format!("once-{label}"))
@@ -179,6 +183,8 @@ fn gateway_dials_are_staggered_within_the_owner_retry_window() {
 fn descriptors_require_v1_and_send_but_allow_the_legacy_operation_list() {
     for (key, value) in [
         ("contract_version", json!(2)),
+        ("label", json!(" ")),
+        ("markdown_dialect", json!("")),
         ("platform", json!("discord")),
         ("supported_ops", json!(["edit"])),
         ("len_unit", json!("bytes")),
@@ -235,12 +241,94 @@ fn private_text_rejects_conflicting_identities_threads_and_mixed_media() {
         ("media", json!([{"kind":"image"}])),
         ("message_type", json!("command")),
         ("prompt_response", json!({})),
+        ("message_id", json!("0")),
+        ("message_id", json!("8:7")),
+        ("text", json!(" \n")),
         ("message_id", json!(null)),
     ] {
         let mut invalid = frame.clone();
         invalid["event"][key] = value;
         assert!(wire::inbound(&invalid, &id).is_none(), "{key}");
     }
+    let mut empty_media = frame;
+    empty_media["event"]["media_urls"] = json!([]);
+    empty_media["event"]["source"]["gateway_id"] = json!("alpha");
+    empty_media["event"]["source"]["message_id"] = json!("8");
+    assert_eq!(wire::inbound(&empty_media, &id), Some(received));
+}
+
+#[tokio::test]
+async fn queued_replies_must_still_fit_the_reconnected_socket() {
+    use mercury_gateway_core::messaging::{PreparationFailure, ResolvedEffect, SendAttempt};
+
+    let mut descriptor = descriptor();
+    descriptor["max_message_length"] = json!(2);
+    let two = wire::negotiate(&descriptor).unwrap();
+    descriptor["max_message_length"] = json!(1);
+    let one = wire::negotiate(&descriptor).unwrap();
+    let mut intent = DeliveryIntent {
+        id: "reply".into(),
+        room: Room {
+            kind: RoomKind::Direct,
+            chat: "42".into(),
+            thread: None,
+        },
+        body: DeliveryBody::Reply(Message::text("😀")),
+        reply_anchor: Some("8".into()),
+        edit_target: None,
+    };
+    assert_eq!(one.prepare(&intent), Err(PreparationFailure::Rejected));
+    let mut attempt = SendAttempt {
+        delivery_id: intent.id.clone(),
+        part: 0,
+        attempt: 1,
+        reply_anchor: intent.reply_anchor.clone(),
+        payload: two.prepare(&intent).unwrap().remove(0),
+        effect: ResolvedEffect {
+            retransmission: false,
+            transport: None,
+            dependencies: vec![],
+            marker: None,
+            recipients: BTreeSet::new(),
+        },
+    };
+    let (socket, _peer) = socket_pair().await;
+    let session = session::Session::new(
+        socket,
+        &identity(),
+        "https://connector.example".into(),
+        wire::negotiate(&descriptor).unwrap(),
+    );
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        timeout(WAIT, session.queue(attempt.clone(), cancelled))
+            .await
+            .unwrap(),
+        DeliveryResult::Retryable { .. }
+    ));
+    let send = |attempt: &SendAttempt| two.outbound(attempt, "12345", "request");
+    let frame = send(&attempt).unwrap();
+    assert_eq!(frame["action"]["reply_to"], "8");
+    assert_eq!(frame["action"]["content"], "😀");
+    assert!(one.outbound(&attempt, "12345", "request").is_none());
+    attempt.reply_anchor = Some("invalid".into());
+    assert!(send(&attempt).is_none());
+    attempt.reply_anchor = None;
+    attempt.payload.edit_target = Some("7".into());
+    assert!(send(&attempt).is_none());
+    attempt.payload.edit_target = None;
+    intent.edit_target = Some("7".into());
+    assert_eq!(two.prepare(&intent), Err(PreparationFailure::Unsupported));
+    intent.edit_target = None;
+    let media = serde_json::from_value(json!({"text":"a","attachments":[{"id":"1","name":"one"}]}))
+        .unwrap();
+    intent.body = DeliveryBody::Reply(media);
+    attempt.payload.body = intent.body.clone();
+    assert_eq!(two.prepare(&intent), Err(PreparationFailure::Unsupported));
+    assert!(send(&attempt).is_none());
+    attempt.payload.body = DeliveryBody::Reply(Message::text(" "));
+    assert!(send(&attempt).is_none());
 }
 
 #[test]
@@ -330,18 +418,82 @@ fn only_unambiguous_success_with_a_receipt_is_confirmed() {
     );
 }
 
-#[tokio::test]
-async fn a_silent_socket_is_probed_and_a_missing_pong_reconnects() {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message as WsFrame};
-
+async fn socket_pair() -> (
+    wire::Socket,
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) {
+    use tokio_tungstenite::{accept_async, connect_async};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/relay", listener.local_addr().unwrap());
-    let (client, mut peer) = tokio::join!(connect_async(url), async {
+    let (client, peer) = tokio::join!(connect_async(url), async {
         let (tcp, _) = listener.accept().await.unwrap();
         accept_async(tcp).await.unwrap()
     });
-    let (mut socket, _) = client.unwrap();
+    (client.unwrap().0, peer)
+}
+
+#[tokio::test]
+async fn socket_limits_count_serialized_bytes_and_skip_control_frames() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsFrame;
+
+    let (mut socket, mut peer) = socket_pair().await;
+    const LIMIT: usize = 262_144;
+    // JSON quotes are part of the payload.
+    let full = json!("x".repeat(LIMIT - 2));
+    let (_, received) = tokio::join!(
+        async { wire::write(&mut socket, full).await.unwrap() },
+        timeout(WAIT, peer.next())
+    );
+    assert_eq!(received.unwrap().unwrap().unwrap().len(), LIMIT);
+    assert_eq!(
+        wire::write(&mut socket, json!("x".repeat(LIMIT - 1))).await,
+        Err(ConnectionFailure::Configuration)
+    );
+    peer.send(WsFrame::Ping(Default::default())).await.unwrap();
+    peer.send(WsFrame::Pong(Default::default())).await.unwrap();
+    peer.send(WsFrame::Text("{}".into())).await.unwrap();
+    assert_eq!(
+        timeout(WAIT, wire::next(&mut socket))
+            .await
+            .unwrap()
+            .unwrap(),
+        json!({})
+    );
+    peer.send(WsFrame::Binary(Default::default()))
+        .await
+        .unwrap();
+    assert_eq!(
+        wire::next(&mut socket).await,
+        Err(ConnectionFailure::Configuration)
+    );
+}
+
+#[tokio::test]
+async fn a_normal_close_reconnects_instead_of_revoking_the_enrollment() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::{
+        Message as WsFrame,
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    };
+    let (mut socket, mut peer) = socket_pair().await;
+    peer.send(WsFrame::Close(Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "restart".into(),
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        wire::next(&mut socket).await,
+        Err(ConnectionFailure::Retryable)
+    );
+}
+
+#[tokio::test]
+async fn a_silent_socket_is_probed_and_a_missing_pong_reconnects() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsFrame;
+    let (mut socket, mut peer) = socket_pair().await;
     let (liveness, ()) = tokio::join!(wire::read_frame(&mut socket, Duration::ZERO, WAIT), async {
         let probe = timeout(WAIT, peer.next()).await.unwrap().unwrap().unwrap();
         assert!(matches!(probe, WsFrame::Ping(_)));

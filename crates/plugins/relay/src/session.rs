@@ -42,6 +42,24 @@ fn retry() -> DeliveryResult {
     }
 }
 
+fn admission_failure(error: GatewayError) -> Failure {
+    match error {
+        GatewayError::StaleConnection => Failure::Stopped,
+        _ => Failure::Retryable,
+    }
+}
+
+fn recheck_failure(error: GatewayError) -> DeliveryResult {
+    match error {
+        GatewayError::Forbidden | GatewayError::Invalid => DeliveryResult::Rejected,
+        _ => retry(),
+    }
+}
+
+fn abandoned(cancel: &CancellationToken, reply: &oneshot::Sender<DeliveryResult>) -> bool {
+    cancel.is_cancelled() || reply.is_closed()
+}
+
 impl Session {
     pub(super) fn new(
         socket: wire::Socket,
@@ -102,10 +120,7 @@ impl Session {
         let result = ingress
             .submit(vec![event], None)
             .await
-            .map_err(|error| match error {
-                GatewayError::StaleConnection => Failure::Stopped,
-                _ => Failure::Retryable,
-            })?;
+            .map_err(admission_failure)?;
         // A repeat still has a durable receipt. A conflicting payload with
         // the same ID must not advance the connector's buffer.
         if let (Some(buffer), [receipt]) = (buffer, result.receipts.as_slice())
@@ -136,14 +151,10 @@ impl Session {
             return Ok(None);
         };
         if let Err(error) = ingress.recheck_send(&attempt).await {
-            let result = match error {
-                GatewayError::Forbidden | GatewayError::Invalid => DeliveryResult::Rejected,
-                _ => retry(),
-            };
-            let _ = reply.send(result);
+            let _ = reply.send(recheck_failure(error));
             return Ok(None);
         }
-        if cancel.is_cancelled() || reply.is_closed() {
+        if abandoned(&cancel, &reply) {
             let _ = reply.send(retry());
             return Ok(None);
         }
@@ -208,20 +219,63 @@ impl Adapter for Session {
         _: Ingress,
         cancel: CancellationToken,
     ) -> AdapterFuture<'_, DeliveryResult> {
-        Box::pin(async move {
-            let (reply, response) = oneshot::channel();
-            let dispatch = Dispatch {
-                attempt,
-                cancel: cancel.clone(),
-                reply,
-            };
-            if cancel.is_cancelled() || self.tx.try_send(dispatch).is_err() {
-                return retry();
-            }
-            tokio::select! {
-                result = response => result.unwrap_or(DeliveryResult::Uncertain),
-                _ = cancel.cancelled() => DeliveryResult::Uncertain,
-            }
-        })
+        Box::pin(self.queue(attempt, cancel))
+    }
+}
+
+impl Session {
+    pub(super) async fn queue(
+        &self,
+        attempt: SendAttempt,
+        cancel: CancellationToken,
+    ) -> DeliveryResult {
+        let (reply, response) = oneshot::channel();
+        let dispatch = Dispatch {
+            attempt,
+            cancel: cancel.clone(),
+            reply,
+        };
+        if cancel.is_cancelled() || self.tx.try_send(dispatch).is_err() {
+            return retry();
+        }
+        tokio::select! {
+            result = response => result.unwrap_or(DeliveryResult::Uncertain),
+            _ = cancel.cancelled() => DeliveryResult::Uncertain,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_obsolete_listener_stops_and_denied_sends_do_not_retry() {
+        assert_eq!(
+            admission_failure(GatewayError::StaleConnection),
+            Failure::Stopped
+        );
+        assert_eq!(
+            admission_failure(GatewayError::TemporarilyUnavailable),
+            Failure::Retryable
+        );
+        for error in [GatewayError::Invalid, GatewayError::Forbidden] {
+            assert_eq!(recheck_failure(error), DeliveryResult::Rejected);
+        }
+        assert_eq!(
+            recheck_failure(GatewayError::TemporarilyUnavailable),
+            retry()
+        );
+    }
+
+    #[test]
+    fn cancellation_or_a_dropped_receiver_stops_a_queued_write() {
+        let cancel = CancellationToken::new();
+        let (tx, rx) = oneshot::channel();
+        assert!(!abandoned(&cancel, &tx));
+        cancel.cancel();
+        assert!(abandoned(&cancel, &tx));
+        drop(rx);
+        assert!(abandoned(&CancellationToken::new(), &tx));
     }
 }
