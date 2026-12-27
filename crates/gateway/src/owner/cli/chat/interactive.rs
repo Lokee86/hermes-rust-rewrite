@@ -158,6 +158,9 @@ fn render_transcript(mut out: impl Write, snapshot: &Value) -> io::Result<()> {
         let text = message["text"].as_str().unwrap_or_default();
         writeln!(out, "{}  {}  {}", single_line(id), role, single_line(text))?;
     }
+    if let Some(state) = snapshot["restart"]["state"].as_str() {
+        writeln!(out, "Gateway restart: {}", single_line(state))?;
+    }
     Ok(())
 }
 
@@ -294,7 +297,7 @@ impl<'a> Terminal<'a> {
         }
     }
 
-    fn snapshot(&mut self, snapshot: Value) -> Result<()> {
+    fn snapshot(&mut self, mut snapshot: Value) -> Result<()> {
         self.cursor = Cursor::from_snapshot(&snapshot)?;
         self.approvals.clear();
         self.rewind = None;
@@ -315,8 +318,10 @@ impl<'a> Terminal<'a> {
                 ))
             })
             .collect();
-        self.output(&json!({"type":"session.resume","session_id":self.session,
-            "seq":self.cursor.seq,"replay_epoch":self.cursor.epoch,"payload":snapshot}))
+        self.target.write_resume(&self.session, &mut snapshot, |payload| {
+            self.output(&json!({"type":"session.resume","session_id":self.session,
+                "seq":self.cursor.seq,"replay_epoch":self.cursor.epoch,"payload":payload}))
+        })
     }
 
     async fn replace(&mut self, session: Option<&str>) -> Result<()> {

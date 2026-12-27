@@ -98,7 +98,9 @@ fn matching_rows(reply: &Value, rpc_id: u64, sent: i64) -> Option<&[Value]> {
     }
     let result = match (reply.get("result"), reply.get("error")) {
         (Some(result), None) => result,
-        (None, Some(error)) if error["code"].is_i64() => &error["data"]["response"],
+        (None, Some(error)) if error["code"].is_i64() && error["message"].is_string() => {
+            &error["data"]["response"]
+        }
         _ => return None,
     };
     if result["timestamp"].as_i64()? != sent {

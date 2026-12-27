@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>io.github.itsflownium.mercury.gateway.{profile}</string>
+<key>ProgramArguments</key><array>
+    <string>{exe}</string>
+    <string>gateway</string>
+    <string>run</string>
+    <string>--supervised</string>
+    <string>launchd</string>
+    <string>--port</string>
+    <string>0</string>
+    <string>--data-dir</string>
+    <string>{root}</string>
+</array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict>
+    <key>SuccessfulExit</key><false/>
+</dict>
+<key>ExitTimeOut</key><integer>90</integer>
+</dict></plist>

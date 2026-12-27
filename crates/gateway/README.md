@@ -54,6 +54,12 @@ The owner sends a version 1 beat immediately and then every 120 seconds with 10%
 
 The report includes a per-start ID and sequence number, native readiness and bounded stock messaging platform states. An explicit profile drain sends one final `draining` beat when the receiver permits it, with a three-second deadline. Ordinary process shutdown cancels reporting. The upstream `goodbye` event describes a gateway suspending its own machine, which Mercury currently does not do. Named profiles and shared local listeners do not run a sender. [Upstream receiver fixtures](https://github.com/NousResearch/hermes-agent/tree/e39c86af8e84f3935c5cc5bc8dab8944c25cc06a/tests/fixtures/status_report/v1)
 
+### Managed configuration
+
+A profile's effective settings resolve in a fixed order: a local administrator pin in `managed/config.json` wins over the remote layer an optional management plugin installs in `managed/remote.json`, which wins over `agent-settings.json` and the typed defaults. Pins name one dotted setting leaf; a damaged layer or a pin the typed settings refuse is reported by document and key name and never carries a value. Every write surface refuses a pinned setting and names the source that pins it, and an edit under a pin leaves the operator's own stored value in place.
+
+`mercury-gateway profile settings <name> [--key KEY] [--json]` reports every effective setting with the source that decides it. The opt-in `management` feature of this executable, enabled by building with `--features management`, adds `mercury-gateway management feed|refresh|disable|enable|install` for a fleet feed: `refresh` installs one profile's service pins, `disable` stops applying them without touching the operator's settings, and `install` hands a feed-named distribution to the registry. Without that feature the gateway works unchanged and installs nothing. [Managed configuration](../../docs/managed-configuration.md)
+
 ### Readiness and orderly restart
 
 ```sh
@@ -68,6 +74,50 @@ When a streamed reply fails to commit, the affected owner reports `degraded` eve
 The warning clears after the last affected chat for that cause is durably resolved or deleted. A replacement owner starts with fresh health observations and still reconciles interrupted work from the saved receipts. A delayed catalog update alone leaves the reply saved.
 
 Drain fences new work for the selected profile while existing turns, approvals and committed deliveries settle. The grace period defaults to 15 seconds and can be set from 0 to 60 seconds. Repeating the request keeps the first deadline. The command succeeds after that owner releases the profile lock. A supervisor can then start the replacement. Other profiles on a shared listener keep serving.
+
+### Run a supervised profile
+
+Use the installed `mercury` executable (or substitute `mercury-gateway` on a headless install). Set `home` to an absolute, private profile directory. Configure the provider in that profile or in the service's environment, not in a command line. Stop any existing owner first. The service starts the owner directly on a loopback port chosen by the OS. No desktop, public endpoint or optional plugin is required.
+
+**Linux, systemd user service:**
+
+```sh
+home="$HOME/.mercury"
+mkdir -p "$HOME/.config/systemd/user"
+mercury gateway service systemd --data-dir "$home" > "$HOME/.config/systemd/user/mercury-gateway.service"
+systemctl --user daemon-reload
+systemctl --user enable --now mercury-gateway.service
+```
+
+Startup waits for private readiness from the unit's main PID. To run without a login session, arrange user lingering with the system administrator. Use `systemctl --user stop mercury-gateway.service` before upgrading and `systemctl --user start mercury-gateway.service` afterwards.
+
+**macOS, launchd user agent:**
+
+```sh
+home="$HOME/.mercury"
+agent="$HOME/Library/LaunchAgents/mercury-gateway.plist"
+mkdir -p "$HOME/Library/LaunchAgents"
+mercury gateway service launchd --data-dir "$home" > "$agent"
+plutil -lint "$agent"
+launchctl bootstrap "gui/$(id -u)" "$agent"
+mercury gateway service ready --data-dir "$home"
+```
+
+A LaunchAgent runs in the user's login session. `bootstrap` alone does not prove readiness. Use `launchctl bootout "gui/$(id -u)" "$agent"` before upgrading, then bootstrap and check readiness again. Regenerate definitions if the executable or profile moves. Use separate filenames per profile.
+
+Both managers allow 90 seconds for SIGTERM drain and teardown. They relaunch after failure, not after a clean `gateway drain`. `gateway status` and `gateway service ready` use private discovery, independent of external status publication. Check the returned `pid` and `supervisor` when diagnosing an existing owner.
+
+To request a supervised restart from a saved local chat, use its `session_id` as `session`:
+
+```sh
+mercury gateway restart --data-dir "$home" --session "$session"
+mercury gateway service ready --data-dir "$home"
+mercury gateway chat --data-dir "$home" --session "$session" --resume
+```
+
+The restart journal stays on this installation. Named-profile backups omit it, and restoring an older archive discards its restart receipts.
+
+`restart` acknowledges the operation before the owner drains and exits nonzero to request relaunch. For long drains, retry the 30-second readiness check. The first local resume of that chat reports `payload.restart` with the same `operation_id` and a `completed` or `failed` state. A different manager, an unhealthy replacement or a replacement that died during startup cannot report success. If no owner returns, collect the failure after three minutes with `mercury gateway restart-result --data-dir "$home" --session "$session"`. This consumes the same result as resume. The profile's `gateway-restarts.sqlite3` stores at most 64 uncollected operations; subsequent requests prune entries 30 days past deadline. Output failures roll back collection. Consumers recovering from a crash between output and acknowledgement can deduplicate by operation ID.
 
 ### Chat and administration from a terminal
 
@@ -169,6 +219,8 @@ With `--json` a completed batch prints `imported`, `already_imported`, `failed`,
 ### Install and update a profile distribution
 
 `profile install` and `profile update` work on the profile store before any gateway starts, so they need no running owner. `profile show` prints the distribution a profile came from.
+
+Use a repository address without embedded credentials, a query or a fragment. Use a Git credential helper or SSH agent for private repositories. If an older profile records credentials in `source`, remove them from its `distribution.yaml` and rotate them before running `profile show` or `profile update`. Mercury leaves the original file untouched when it refuses the address.
 
 ```sh
 mercury-gateway profile install github.com/acme/research-bot --name research
@@ -697,6 +749,8 @@ To pool API keys, save each account as a separate endpoint in this profile. Set 
 
 The pool applies only to unpinned primary turns on the selected direct API-key route. Each turn starts at the front of the list, skips cooling accounts before catalog discovery, and checks the saved scope, model, capabilities and profile routing policy. The provider must list that model. When no member qualifies the turn fails. An authentication rejection takes that key out of the pool until replaced. A late rejection cannot disable a new key. Removing an endpoint also prevents its reuse on a later model request in the same turn.
 
+If the pool runs out of eligible keys, the error identifies skipped entries by their position in `endpoints`, starting at 1. Check the saved endpoint for a missing key, replace a rejected key, or wait for a rate limit to clear. If a provider refused a request, the review keeps its HTTP status when available. It omits the response body, endpoint names, addresses and key values. If another key qualifies, the turn continues without prompting for sign-in.
+
 A pooled usage row carries an opaque suffix derived from the endpoint ID, so a switch of account stays visible without recording display names or key material. Other routes retain their existing fallback policy. Managed sign-ins keep their grant-based cooldown across token renewal.
 
 ### Model fallbacks
@@ -975,7 +1029,7 @@ Choose a provider in Desktop under **Settings → Memory & Context**, or set `me
 
 | Setting | Behavior |
 | --- | --- |
-| `auto` (default) | Use the Reliquary stock plugin when the profile is already enrolled. Otherwise, use the profile's existing Markdown notes. Automatic never enrolls a profile. |
+| `auto` (default) | Use the Reliquary stock plugin when the profile is already enrolled. Otherwise, use the profile's existing Markdown notes. Automatic never enrolls a profile. Desktop shows which provider the gateway last reported and keeps the selection on Automatic. |
 | `reliquary` | Enroll the profile and use its Reliquary owners for capture and agent-requested queries. Requires a build with the `reliquary` feature. |
 | `notes` | Use Mercury's existing `MEMORY.md`, `USER.md`, and `memory` tool. The agent and user note controls apply independently. |
 | `external` | Expose the designated external provider's MCP tools to the agent. Configure the HTTP MCP endpoint under **Capabilities → Connectors**, select **Use as external memory provider**, and enable memory and MCP tools. The provider defines its tools and storage behavior. |
@@ -1171,7 +1225,7 @@ Obsolete generic body-only signatures (`X-Webhook-Signature` or `X-Hermes-Signat
 
 ## Verification
 
-For long chats, `session.transcript` and `GET /api/sessions/{id}/messages` turn only the selected rows into message JSON. A REST request with `before_cursor` also projects the cursor row to verify its content. Hidden turns keep their original row numbers. Reads of a closed chat still load the saved history from disk. Native pages use decimal offsets and reverse the rows for `order=latest`. REST pages keep chronological order within each page.
+For long chats, `session.transcript` and `GET /api/sessions/{id}/messages` turn only the selected rows into message JSON. An anchored read also projects the cursor row to verify its content. Hidden turns keep their original row numbers. Reads of a closed chat still load the saved history from disk. Native oldest-first pages use decimal offsets. For `order=latest`, send `next_cursor` back as `cursor` with the same session and order. Rows arrive newest first and new appends do not shift the next page. Older numeric cursors are still accepted as offsets. REST pages keep chronological order within each page.
 
 `session.stats` counts stored prompts and entries, including compacted turns. It borrows the history without copying message text, attachments or tool results into JSON. Its timestamps follow the same rules as the transcript. Per-session token information remains unavailable.
 

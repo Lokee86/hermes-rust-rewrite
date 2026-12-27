@@ -168,6 +168,14 @@ impl Files {
             file_version: 0,
         }
     }
+    #[cfg(test)]
+    pub(super) fn root_lists(&self, name: &str) -> bool {
+        self.branches
+            .get(Path::new(""))
+            .and_then(|branch| branch.listing.as_deref())
+            .is_some_and(|listing| listing.rows.iter().any(|row| row.title == name))
+    }
+
     pub fn reset(&mut self, root: Option<PathBuf>) -> Task<Action> {
         if self.root == root && self.workspace.is_some() {
             return Task::none();

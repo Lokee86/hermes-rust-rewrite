@@ -235,6 +235,9 @@ impl State {
     pub fn stock_profile(&self) -> &str {
         self.stock_profile.as_deref().unwrap_or("default")
     }
+    pub fn is_renaming(&self) -> bool {
+        self.renaming.is_some()
+    }
 
     pub fn load(root: &Path) -> Self {
         // Protect a token saved by a version that stored it as text.

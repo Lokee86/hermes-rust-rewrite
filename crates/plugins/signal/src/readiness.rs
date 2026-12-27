@@ -104,7 +104,7 @@ impl Readiness {
         Some(match self {
             Self::Checking | Self::Ready { .. } => return None,
             Self::DaemonUnavailable => {
-                "Start signal-cli with its HTTP daemon at the configured address."
+                "Check that the signal-cli HTTP daemon is running at the configured address and answering RPC requests."
             }
             Self::UnsupportedVersion { .. } => {
                 "Install signal-cli 0.14.10 or a later 0.14 release, then restart the daemon."
@@ -204,8 +204,7 @@ impl Link {
         Some(self.state.borrow_and_update().clone())
     }
 
-    /// Check again now instead of waiting for the next retry. An open stream stays open unless its
-    /// account is gone, and the one task behind this link never opens a second.
+    /// Check again now. A transient RPC failure does not replace a working receive stream.
     pub fn repair(&self) {
         self.repair.notify_one();
     }
@@ -316,9 +315,11 @@ impl Worker {
                 () = self.repair.notified() => {}
             }
             check_at = Instant::now() + timing.recheck;
-            // Only a definite answer ends a stream that still delivers.
-            if let Ok(false) = self.daemon.lists_account().await {
-                return Some(Readiness::AccountMissing);
+            // RPC health and the receive stream can fail independently.
+            match self.daemon.recheck().await {
+                Ok(version) => self.publish(Readiness::Ready { version }),
+                Err(Readiness::DaemonUnavailable) => self.publish(Readiness::DaemonUnavailable),
+                Err(problem) => return Some(problem),
             }
         }
     }
@@ -348,9 +349,16 @@ impl Daemon {
         }
     }
 
+    async fn recheck(&self) -> Result<String, Readiness> {
+        if !self.lists_account().await? {
+            return Err(Readiness::AccountMissing);
+        }
+        self.version().await
+    }
+
     async fn version(&self) -> Result<String, Readiness> {
         let reply = self.rpc("version").await?;
-        let found = reply["result"]["version"].as_str().unwrap_or_default();
+        let found = reply["result"]["version"].as_str().ok_or(Readiness::DaemonUnavailable)?;
         if supported(found) {
             Ok(found.to_owned())
         } else {
