@@ -109,8 +109,9 @@ pub fn transcode_bmp_to_png(data: &[u8]) -> Option<Vec<u8>> {
     let size = stride.checked_mul(height as usize)?;
     if size == 0 { return None; }
     let raster = data.get(offset..)?.get(..size)?;
-    if bits == 8 && colors < 256 && raster.chunks_exact(stride)
-        .any(|row| row[..width as usize].iter().any(|&index| u32::from(index) >= colors)) {
+    // A full palette covers every byte. Only a shorter table has a first invalid index.
+    if bits == 8 && let Ok(limit) = u8::try_from(colors)
+        && raster.chunks_exact(stride).any(|row| row[..width as usize].iter().any(|&index| index >= limit)) {
         return None;
     }
     let picture = image::DynamicImage::from_decoder(decoder).ok()?;
@@ -487,11 +488,18 @@ mod tests {
     fn bitmap_palette_defaults_and_boundaries_are_checked_before_decode() {
         let mut data = bmp_2x1_24();
         assert_eq!(bmp_layout(&data), Some((54, 24, 0)));
+        // The decoder also rejects short headers. Check the earlier layout guard directly.
+        let mut short = data.clone();
+        short[14..18].copy_from_slice(&39u32.to_le_bytes());
+        assert!(bmp_layout(&short).is_none());
         data[28..30].copy_from_slice(&8u16.to_le_bytes());
         data[10..14].copy_from_slice(&1078u32.to_le_bytes());
         data.resize(1082, 0);
+        data[1076] = 255; // Red component of the last palette entry.
+        data[1078] = 255;
         assert_eq!(bmp_layout(&data), Some((1078, 8, 256)));
-        assert!(transcode_bmp_to_png(&data).is_some());
+        let png = transcode_bmp_to_png(&data).unwrap();
+        assert_eq!(image::load_from_memory(&png).unwrap().to_rgb8().get_pixel(0, 0).0, [255, 0, 0]);
         data[46..50].copy_from_slice(&256u32.to_le_bytes());
         assert_eq!(bmp_layout(&data), Some((1078, 8, 256)));
         data[46..50].copy_from_slice(&257u32.to_le_bytes());
