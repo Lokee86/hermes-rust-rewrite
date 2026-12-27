@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::pem::PemObject;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
     sync::{
@@ -297,6 +297,10 @@ pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_HEARTBEAT_DEADLINE: Duration = Duration::from_secs(45);
 
 type PendingReply = oneshot::Sender<Result<Value, ClientError>>;
+struct PendingCall {
+    method: String,
+    reply: PendingReply,
+}
 type BarrierKey = (u64, String);
 type BarrierSender = watch::Sender<Option<bool>>;
 
@@ -321,9 +325,10 @@ pub enum ClientMessage {
     State(ConnectionState),
 }
 /// First response wins, including across clones of the same delivered card.
-/// Like the original channel, answers use this client's current transport.
+/// Answers belong to the connection that delivered the request. A new socket may reuse ids.
 #[derive(Clone)]
 pub struct ServerResponse {
+    generation: u64,
     inner: Weak<Inner>,
     id: String,
     /// Set once an answer is queued. Held while sending, so a retry after a failed send goes out
@@ -348,14 +353,16 @@ impl ServerResponse {
             return Ok(());
         }
         let inner = self.inner.upgrade().ok_or(ClientError::NotConnected)?;
-        let tx = lock(&inner.connection)
-            .as_ref()
-            .map(|connection| connection.tx.clone())
+        let mut socket = lock(&inner.connection);
+        let connection = socket
+            .as_mut()
+            .filter(|connection| connection.generation == self.generation)
             .ok_or(ClientError::NotConnected)?;
         frame["jsonrpc"] = json!("2.0");
         frame["id"] = json!(self.id);
-        tx.try_send(frame)
+        connection.tx.try_send(frame)
             .map_err(|_| ClientError::Transport("server response could not be queued"))?;
+        connection.answered.insert(self.id.clone());
         *settled = true;
         Ok(())
     }
@@ -450,6 +457,7 @@ pub struct GatewayClient {
     inner: Arc<Inner>,
 }
 struct Connection {
+    answered: HashSet<String>,
     generation: u64,
     allow_reuse: bool,
     tx: mpsc::Sender<Value>,
@@ -462,7 +470,7 @@ struct Inner {
     processing: Mutex<()>,
     socket_generation: AtomicU64,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<String, PendingReply>>,
+    pending: Mutex<HashMap<String, PendingCall>>,
     replay: Mutex<ReplayMachine>,
     barriers: Mutex<HashMap<BarrierKey, BarrierSender>>,
     events: broadcast::Sender<ClientMessage>,
@@ -700,6 +708,7 @@ impl GatewayClient {
         let stop = CancellationToken::new();
         let _processing = lock(&self.inner.processing);
         *lock(&self.inner.connection) = Some(Connection {
+            answered: HashSet::new(),
             generation,
             allow_reuse,
             tx,
@@ -899,8 +908,8 @@ impl Inner {
         self.socket_generation.fetch_add(1, Ordering::AcqRel);
         let actions = lock(&self.replay).closed();
         self.apply(actions);
-        for (_, reply) in lock(&self.pending).drain() {
-            let _ = reply.send(Err(ClientError::NotConnected));
+        for (_, call) in lock(&self.pending).drain() {
+            let _ = call.reply.send(Err(ClientError::NotConnected));
         }
         self.set_state(ConnectionState::Closed);
     }
@@ -922,7 +931,13 @@ impl Inner {
                 .ok_or(ClientError::NotConnected)?;
             let id = format!("r{}", self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
             let (reply, result) = oneshot::channel();
-            lock(&self.pending).insert(id.clone(), reply);
+            lock(&self.pending).insert(
+                id.clone(),
+                PendingCall {
+                    method: method.to_owned(),
+                    reply,
+                },
+            );
             (tx, id, result)
         };
         let _registration = PendingRegistration {
@@ -950,7 +965,16 @@ impl Inner {
         params: Option<&Value>,
         replayed: bool,
     ) {
+        let generation = {
+            let socket = lock(&self.connection);
+            let Some(connection) = socket.as_ref() else { return };
+            if connection.answered.contains(id) {
+                return;
+            }
+            connection.generation
+        };
         let response = ServerResponse {
+            generation,
             inner: Arc::downgrade(self),
             id: id.into(),
             settled: Arc::new(Mutex::new(false)),
@@ -1005,7 +1029,7 @@ impl Inner {
         let Some(id) = frame["id"].as_str() else {
             return;
         };
-        let Some(reply) = lock(&self.pending).remove(id) else {
+        let Some(call) = lock(&self.pending).remove(id) else {
             return;
         };
         let result = if let Some(error) = frame.get("error") {
@@ -1020,16 +1044,25 @@ impl Inner {
             })
         } else {
             let result = frame.get("result").cloned().unwrap_or(Value::Null);
-            for request in result["open_requests"].as_array().into_iter().flatten() {
-                if let (Some(id), Some(method)) =
-                    (request["id"].as_str(), request["method"].as_str())
-                {
-                    self.deliver_request(id, method, request.get("params"), true);
-                }
-            }
+            let authoritative =
+                matches!(call.method.as_str(), "session.resume" | "session.activate");
+            self.deliver_open_requests(&result, authoritative);
             Ok(result)
         };
-        let _ = reply.send(result);
+        let _ = call.reply.send(result);
+    }
+    /// Deliver the server requests a replay result still lists as open. Only an
+    /// authoritative attach clears a prior answer, because a write is not acceptance.
+    fn deliver_open_requests(self: &Arc<Self>, result: &Value, authoritative: bool) {
+        for request in result["open_requests"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(method)) = (request["id"].as_str(), request["method"].as_str())
+            {
+                if authoritative && let Some(connection) = lock(&self.connection).as_mut() {
+                    connection.answered.remove(id);
+                }
+                self.deliver_request(id, method, request.get("params"), true);
+            }
+        }
     }
 }
 
@@ -1047,9 +1080,14 @@ impl Drop for PendingRegistration<'_> {
 mod tests {
     use super::*;
     fn synthetic_connection() -> (GatewayClient, mpsc::Receiver<Value>) {
-        let client = GatewayClient::default();
+        synthetic_connection_with(ClientOptions::default())
+    }
+
+    fn synthetic_connection_with(options: ClientOptions) -> (GatewayClient, mpsc::Receiver<Value>) {
+        let client = GatewayClient::new(options);
         let (tx, rx) = mpsc::channel(16);
         *lock(&client.inner.connection) = Some(Connection {
+            answered: HashSet::new(),
             allow_reuse: true,
             generation: 1,
             tx,
@@ -1057,6 +1095,59 @@ mod tests {
         });
         client.inner.set_state(ConnectionState::Open);
         (client, rx)
+    }
+
+    fn reconnected(client: &GatewayClient) -> mpsc::Receiver<Value> {
+        let (tx, rx) = mpsc::channel(16);
+        *lock(&client.inner.connection) = Some(Connection {
+            answered: HashSet::new(),
+            allow_reuse: true,
+            generation: 2,
+            tx,
+            stop: CancellationToken::new(),
+        });
+        client.inner.set_state(ConnectionState::Open);
+        rx
+    }
+
+    fn open_question(id: &str) -> Value {
+        json!({"id":id,"method":"clarify.ask","params":{"session_id":"screen"}})
+    }
+
+    async fn request_frame(outgoing: &mut mpsc::Receiver<Value>, method: &str) -> String {
+        let frame = tokio::time::timeout(Duration::from_secs(5), outgoing.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame["method"], method);
+        frame["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn next_server_request(
+        events: &mut broadcast::Receiver<ClientMessage>,
+        expected: &str,
+    ) -> (bool, ServerResponse) {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match message {
+                ClientMessage::State(_) => continue,
+                ClientMessage::ServerRequest {
+                    id,
+                    method,
+                    replayed,
+                    response,
+                    ..
+                } => {
+                    assert_eq!(id, expected);
+                    assert_eq!(method, "clarify.ask");
+                    return (replayed, response);
+                }
+                other => panic!("expected a server request, got {other:?}"),
+            }
+        }
     }
 
     fn delivery(deadline_ms: i64) -> bot_delivery::PendingBotTurn {
@@ -1171,6 +1262,7 @@ mod tests {
     async fn response_handles_send_once_and_have_no_secret_debug_fields() {
         let (client, mut outgoing) = synthetic_connection();
         let response = ServerResponse {
+            generation: 1,
             inner: Arc::downgrade(&client.inner),
             id: "synthetic-request".into(),
             settled: Arc::new(Mutex::new(false)),
@@ -1189,6 +1281,7 @@ mod tests {
     async fn an_answer_that_could_not_be_queued_is_sent_on_retry() {
         let (client, mut outgoing) = synthetic_connection();
         let response = ServerResponse {
+            generation: 1,
             inner: Arc::downgrade(&client.inner),
             id: "synthetic-request".into(),
             settled: Arc::new(Mutex::new(false)),
@@ -1251,5 +1344,187 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn open_server_requests_are_re_delivered_only_by_an_authoritative_attach() {
+        let (client, mut outgoing) = synthetic_connection_with(ClientOptions {
+            server_requests: true,
+            ..ClientOptions::default()
+        });
+        let mut events = client.subscribe();
+
+        // client.hello lists the open question; the early answer is not acceptance.
+        let hello = {
+            let inner = client.inner.clone();
+            tokio::spawn(async move {
+                inner
+                    .request("client.hello", json!({}), Duration::from_secs(5), None)
+                    .await
+            })
+        };
+        let hello_id = request_frame(&mut outgoing, "client.hello").await;
+        client.inner.frame(
+            1,
+            json!({"jsonrpc":"2.0","id":hello_id,"result":{"open_requests":[open_question("srq-open")]}}),
+        );
+        hello.await.unwrap().unwrap();
+        let (replayed, early) = next_server_request(&mut events, "srq-open").await;
+        assert!(replayed);
+        early.respond(json!({"answer":"too-early"})).unwrap();
+        let sent = outgoing.recv().await.unwrap();
+        assert_eq!(sent["id"], "srq-open");
+        assert_eq!(sent["result"]["answer"], "too-early");
+
+        // A live repeat and a follow-up session.events.since page stay hidden.
+        client.inner.frame(
+            1,
+            json!({"jsonrpc":"2.0","id":"srq-open","method":"clarify.ask","params":{"session_id":"screen"}}),
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        let since = {
+            let inner = client.inner.clone();
+            tokio::spawn(async move {
+                inner
+                    .request(
+                        "session.events.since",
+                        json!({"session_id":"screen","since_seq":2}),
+                        Duration::from_secs(5),
+                        None,
+                    )
+                    .await
+            })
+        };
+        let since_id = request_frame(&mut outgoing, "session.events.since").await;
+        client.inner.frame(
+            1,
+            json!({"jsonrpc":"2.0","id":since_id,"result":{"open_requests":[open_question("srq-open")]}}),
+        );
+        since.await.unwrap().unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        // session.resume is authoritative: the still-open question is delivered again.
+        let resumed = {
+            let inner = client.inner.clone();
+            tokio::spawn(async move {
+                inner
+                    .request(
+                        "session.resume",
+                        json!({"session_id":"screen"}),
+                        Duration::from_secs(5),
+                        None,
+                    )
+                    .await
+            })
+        };
+        let resume_id = request_frame(&mut outgoing, "session.resume").await;
+        client.inner.frame(
+            1,
+            json!({"jsonrpc":"2.0","id":resume_id,"result":{"open_requests":[open_question("srq-open")]}}),
+        );
+        resumed.await.unwrap().unwrap();
+        let (replayed, accepted) = next_server_request(&mut events, "srq-open").await;
+        assert!(replayed);
+        accepted.respond(json!({"answer":"accepted"})).unwrap();
+        let sent = outgoing.recv().await.unwrap();
+        assert_eq!(sent["id"], "srq-open");
+        assert_eq!(sent["result"]["answer"], "accepted");
+    }
+
+    #[tokio::test]
+    async fn a_no_handler_failure_before_attach_is_cleared_by_session_activate() {
+        let (client, mut outgoing) = synthetic_connection_with(ClientOptions {
+            server_requests: true,
+            ..ClientOptions::default()
+        });
+        // No subscriber: the live frame fails with method-not-found and counts as answered.
+        client.inner.frame(
+            1,
+            json!({"jsonrpc":"2.0","id":"srq-nh","method":"clarify.ask","params":{"session_id":"screen"}}),
+        );
+        let failed = outgoing.recv().await.unwrap();
+        assert_eq!(failed["id"], "srq-nh");
+        assert_eq!(failed["error"]["code"], -32601);
+
+        let mut events = client.subscribe();
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        let activated = {
+            let inner = client.inner.clone();
+            tokio::spawn(async move {
+                inner
+                    .request(
+                        "session.activate",
+                        json!({"session_id":"screen"}),
+                        Duration::from_secs(5),
+                        None,
+                    )
+                    .await
+            })
+        };
+        let activate_id = request_frame(&mut outgoing, "session.activate").await;
+        client.inner.frame(
+            1,
+            json!({"jsonrpc":"2.0","id":activate_id,"result":{"open_requests":[open_question("srq-nh")]}}),
+        );
+        activated.await.unwrap().unwrap();
+        let (replayed, response) = next_server_request(&mut events, "srq-nh").await;
+        assert!(replayed);
+        response.respond(json!({"answer":"ok"})).unwrap();
+        assert_eq!(outgoing.recv().await.unwrap()["result"]["answer"], "ok");
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_cannot_settle_a_question_on_the_next_connection() {
+        let (client, _outgoing) = synthetic_connection_with(ClientOptions {
+            server_requests: true,
+            ..ClientOptions::default()
+        });
+        let mut events = client.subscribe();
+        let question = json!({"jsonrpc":"2.0","id":"reused","method":"clarify.ask","params":{"session_id":"screen"}});
+        client.inner.frame(1, question.clone());
+        let (_, stale) = next_server_request(&mut events, "reused").await;
+        client.inner.disconnect();
+        let mut outgoing = reconnected(&client);
+        assert!(matches!(stale.respond(json!({"answer":"old"})), Err(ClientError::NotConnected)));
+        assert!(outgoing.try_recv().is_err());
+        client.inner.frame(2, question);
+        let (_, current) = next_server_request(&mut events, "reused").await;
+        current.respond(json!({"answer":"current"})).unwrap();
+        assert_eq!(outgoing.recv().await.unwrap()["result"]["answer"], "current");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_connection_clears_answered_server_requests() {
+        let (client, mut outgoing) = synthetic_connection_with(ClientOptions {
+            server_requests: true,
+            ..ClientOptions::default()
+        });
+        let mut events = client.subscribe();
+        client.inner.frame(
+            1,
+            json!({"jsonrpc":"2.0","id":"srq-live","method":"clarify.ask","params":{"session_id":"screen"}}),
+        );
+        let (_, response) = next_server_request(&mut events, "srq-live").await;
+        response.respond(json!({"answer":"first"})).unwrap();
+        assert_eq!(outgoing.recv().await.unwrap()["result"]["answer"], "first");
+        client.inner.disconnect();
+        let mut outgoing = reconnected(&client);
+        client.inner.frame(
+            2,
+            json!({"jsonrpc":"2.0","id":"srq-live","method":"clarify.ask","params":{"session_id":"screen"}}),
+        );
+        let (replayed, again) = next_server_request(&mut events, "srq-live").await;
+        assert!(!replayed);
+        again.respond(json!({"answer":"second"})).unwrap();
+        assert_eq!(outgoing.recv().await.unwrap()["result"]["answer"], "second");
     }
 }
