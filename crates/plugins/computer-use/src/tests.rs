@@ -543,7 +543,28 @@ fn click_type_and_key_encode_the_rfb_messages() {
 }
 
 #[test]
+fn screen_driver_retires_only_the_current_agent_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path();
+    let before = LeasePolicy.agent_epoch(profile).unwrap();
+    let held = lease::acquire(profile, "viewer-a", "takeover").unwrap();
+    assert_eq!(LeasePolicy.agent_epoch(profile), None);
+    assert!(!ScreenDriver.stop(profile, before));
+    lease::release_observed(profile, "viewer-a", held.epoch, true).unwrap();
+    let current = LeasePolicy.agent_epoch(profile).unwrap();
+    assert_eq!(current, held.epoch + 1);
+    assert!(!ScreenDriver.stop(profile, before));
+    assert!(ScreenDriver.stop(profile, current));
+    assert_eq!(LeasePolicy.agent_epoch(profile), Some(current + 1));
+}
+
+// These tests use the process-wide backend registry. A concurrent stop_all
+// can retire another test's session between invoke and viewer_closed.
+static SHARED_BACKENDS: Mutex<()> = Mutex::new(());
+
+#[test]
 fn the_plugin_registers_the_tool_and_admits_only_under_the_agents_lease() {
+    let _guard = SHARED_BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
     let tool = ComputerUse;
     assert_eq!(tool.name(), "computer_use");
     assert_eq!(tool.spec()["function"]["name"], "computer_use");
@@ -568,6 +589,7 @@ fn the_plugin_registers_the_tool_and_admits_only_under_the_agents_lease() {
 
 #[test]
 fn viewer_events_for_an_unknown_session_find_nothing() {
+    let _guard = SHARED_BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(viewer_opened(dir.path(), "never-opened"), 0);
     assert_eq!(viewer_closed(dir.path(), "never-opened"), 0);
@@ -576,6 +598,7 @@ fn viewer_events_for_an_unknown_session_find_nothing() {
 
 #[test]
 fn a_sessionless_call_installs_under_the_empty_session_and_its_close_retires_it() {
+    let _guard = SHARED_BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path();
     assert!(invoke(&json!({"action":"capture"}), profile, None).is_err(), "no screen runs here");
@@ -584,11 +607,29 @@ fn a_sessionless_call_installs_under_the_empty_session_and_its_close_retires_it(
 }
 
 #[test]
+fn plugin_callbacks_cancel_a_pending_close_only_for_a_reconnected_viewer() {
+    let _guard = SHARED_BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path();
+    let tool = ComputerUse;
+    assert!(tool.viewer_detached(profile, "unknown", true).is_none());
+    assert!(tool.invoke(&json!({"action":"capture"}), profile, Some("chat")).is_err());
+    assert!(tool.viewer_detached(profile, "chat", false).is_none());
+    let pending = tool.viewer_detached(profile, "chat", true).expect("deferred close");
+    tool.viewer_opened(profile, "chat");
+    pending();
+    let close = tool.viewer_detached(profile, "chat", true).expect("reconnect kept the backend");
+    close();
+    assert!(tool.viewer_detached(profile, "chat", true).is_none());
+}
+
+#[test]
 fn stop_all_retires_every_cached_screen_and_leaves_a_held_one() {
+    let _guard = SHARED_BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path();
     assert!(invoke(&json!({"action":"capture"}), profile, Some("s1")).is_err(), "no screen runs here");
-    stop_all();
+    ComputerUse.shutdown();
     assert_eq!(viewer_closed(profile, "s1"), 0, "stop_all dropped the cached session");
     assert!(invoke(&json!({"action":"capture"}), profile, Some("s2")).is_err(), "no screen runs here");
     let held = lease::acquire(profile, "viewer-a", "take over").unwrap();

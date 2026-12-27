@@ -77,7 +77,7 @@ pub fn idle_stop_seconds(profile: &Path) -> f64 {
         })
         .unwrap_or(DEFAULT_IDLE_STOP_MINUTES);
     let seconds = minutes * 60.0;
-    if seconds.is_finite() && seconds > 0.0 { seconds } else { 0.0 }
+    if seconds.is_finite() { seconds.max(0.0) } else { 0.0 }
 }
 
 /// Which computer a computer-use session drives.

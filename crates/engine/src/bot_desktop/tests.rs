@@ -160,6 +160,7 @@ fn no_thumbnail_is_taken_while_a_human_holds_the_screen_or_it_is_off() {
     let home = tempfile::tempdir().unwrap();
     let desktop = Desktop::new(home.path(), "bot");
     assert_eq!(desktop.thumbnail().unwrap(), None, "off");
+    assert_eq!(desktop.screenshot().unwrap(), None);
     lease::acquire(home.path(), "viewer-a", "").unwrap();
     assert_eq!(desktop.thumbnail().unwrap(), None, "held");
 }
@@ -374,8 +375,14 @@ fn a_stale_retirement_does_not_stop_a_screen_taken_over_meanwhile() {
     let home = tempfile::tempdir().unwrap();
     let mut child = running_home(home.path());
     let dir = home.path().join("bot-desktop");
+    let desktop = Desktop::new(home.path(), "bot");
+    // The published socket path exists, but there is no server behind it.
+    std::fs::write(desktop.socket_path(), b"").unwrap();
+    assert!(desktop.running());
+    assert!(desktop.screenshot().is_err(), "a failed connection must not return a picture");
     let admitted = lease::agent_epoch(home.path()).unwrap();
     let held = lease::acquire(home.path(), "viewer-a", "takeover").unwrap();
+    assert_eq!(desktop.screenshot().unwrap(), None, "no connection during a takeover");
     lease::release(home.path(), "viewer-a", false).unwrap();
     assert!(!retire_screen(home.path(), admitted).unwrap(), "the retirement was decided before the takeover");
     assert!(child.try_wait().unwrap().is_none(), "the screen keeps running");
@@ -391,6 +398,17 @@ fn a_stale_retirement_does_not_stop_a_screen_taken_over_meanwhile() {
     assert!(!dir.join("launcher.pid").exists(), "the published files were cleared");
     let after = lease::get(home.path());
     assert!(!after.human() && after.epoch == current + 1, "the lease was handed back by the claim");
+}
+
+#[test]
+fn explicit_stop_releases_the_lease_and_returns_the_profile_status() {
+    let home = tempfile::tempdir().unwrap();
+    let desktop = Desktop::new(home.path(), "bot");
+    lease::acquire(home.path(), "viewer-a", "takeover").unwrap();
+    let status = desktop.stop().unwrap();
+    assert_eq!(status.profile, "bot");
+    assert!(!status.running);
+    assert!(!lease::get(home.path()).human());
 }
 
 #[test]
