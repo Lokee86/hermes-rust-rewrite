@@ -65,10 +65,14 @@ impl DelegationControls {
             Err(error) => return Err(error).context("Could not read conversation delegations"),
         };
         let mut recovered = false;
-        for progress in records
-            .values_mut()
-            .filter(|progress| unfinished(&progress.status))
-        {
+        for progress in records.values_mut() {
+            // Older ledgers could save a failed continuation as recovered on a sibling's write.
+            if progress.status == "failed" && let Some(saved) = &mut progress.recovery {
+                saved.recovered = false;
+            }
+            if !unfinished(&progress.status) {
+                continue;
+            }
             if progress.status == "cancelling" && let Some(saved) = &mut progress.recovery {
                 saved.stopped = true;
             }
@@ -476,6 +480,15 @@ impl DelegationControls {
         if let Err(error) = &saved {
             progress.status = "failed".into();
             progress.summary = Some(format!("{error:#}"));
+            if let Some(saved) = &mut progress.recovery {
+                saved.recovered = false;
+            }
+            // Background work has no waiting caller to surface this error.
+            if progress.background {
+                state.storage_warning.get_or_insert_with(|| {
+                    crate::storage_cause::refused("Could not save conversation delegations", error)
+                });
+            }
             state.records.insert(id, progress.clone());
         }
         self.0.changed.notify_waiters();
@@ -656,6 +669,7 @@ fn when_the_ledger_cannot_save_a_result_its_live_status_reports_failure() {
     let failed = controls.list(Some("a"));
     assert_eq!(failed[0].status, "failed");
     assert_eq!(failed[0].summary, Some(format!("{error:#}")));
+    assert!(controls.take_storage_warning().is_none());
 }
 
 #[tokio::test]
