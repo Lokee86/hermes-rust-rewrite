@@ -27,13 +27,13 @@ async fn decode(
     decoder: &OsStr,
     timeout: Duration,
 ) -> Result<Storyboard> {
-    decode_in(input, cancel, decoder, timeout, std::env::temp_dir()).await
+    decode_in(input, cancel, Command::new(decoder), timeout, std::env::temp_dir()).await
 }
 
 async fn decode_in(
     input: &[u8],
     cancel: &CancellationToken,
-    decoder: &OsStr,
+    mut cmd: Command,
     timeout: Duration,
     temp_dir: PathBuf,
 ) -> Result<Storyboard> {
@@ -46,7 +46,6 @@ async fn decode_in(
     let mut file = tempfile::NamedTempFile::new_in(temp_dir)?;
     file.write_all(input)?;
     let path = file.into_temp_path();
-    let mut cmd = Command::new(decoder);
     cmd.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);
