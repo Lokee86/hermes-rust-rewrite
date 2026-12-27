@@ -5745,9 +5745,12 @@ name = "mercury-handoff-plugin"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "mercury-engine",
  "mercury-gateway-core",
  "rusqlite",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -11,6 +11,9 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
+#[cfg(test)]
+mod tests;
+
 pub const PLUGIN: MessagingPlugin = MessagingPlugin {
     enabled,
     methods: &["handoff.request", "handoff.state", "handoff.fail"],
