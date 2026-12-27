@@ -978,6 +978,8 @@ mercury-gateway gateway skills approve PROPOSAL REVISION --data-dir /path/to/pro
 
 Run `mercury-gateway gateway skills --help` for rejection and protection commands. Pass `--bot NAME` to review changes for a bot in the current profile.
 
+Desktop shows the proposal source beside the file changes when Mercury has recorded it. A review can come from `/learn`, `/refine`, a profile import, an agent or a skill consolidation. Older proposals with no recorded source show the skill names alone. The source of a proposed edit can differ from the origin of the installed skill. Approving a refinement or a rollback preserves that original attribution.
+
 Use the private profile client to review a proposal. `skill.review.list` lists pending proposals, and `skill.review.get` takes a `proposal_id` and returns the exact file and state changes. Send its `proposal_id` and the returned `revision` as `expected_revision` to `skill.review.approve` or `skill.review.reject`. Approval applies the entire batch while every target still matches its reviewed base revision.
 
 `skill.protect` takes a skill `name`, its numeric `expected_revision`, and a boolean `protected`. `skill.rollback` takes a skill `name` and an earlier numeric `revision`, and returns the pending review. These methods default to the gateway's profile and accept an owned `bot` name to select that bot's profile. The profile database retains approved skills, pending proposals and a bounded history of settled reviews.

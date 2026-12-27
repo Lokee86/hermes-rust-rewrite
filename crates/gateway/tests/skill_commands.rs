@@ -104,7 +104,10 @@ fn respond(req: Value, captured: Arc<Mutex<Vec<Value>>>) -> Response {
                 draft["target"]["files"]["references/example.md"],
                 "A supporting example"
             );
-            json!({"operations":[{"name":"test-procedure","action":"edit","files":[{"action":"put","path":"SKILL.md","content":REFINEMENT}]}]}).to_string()
+            json!({"operations":[{"name":"test-procedure","action":"edit","files":[
+                {"action":"put","path":"SKILL.md","content":REFINEMENT},
+                {"action":"put","path":"references/checklist.md","content":"Check the report"}
+            ]}]}).to_string()
         }
     } else if text == "fixture ordinary prompt" {
         "fixture final answer".to_owned()
@@ -246,6 +249,54 @@ async fn turn(
     .unwrap();
 }
 
+async fn decide_refinement(gateway: &Gateway, proposal: &Value, approve: bool) {
+    let (reviewer, _) = gateway.connect().await;
+    let detail = reviewer
+        .request("skill.review.get", json!({"proposal_id": proposal["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(detail["status"], "pending");
+    assert_eq!(detail["origin"], "refined");
+    assert_eq!(detail["revision"], proposal["revision"]);
+    assert_eq!(
+        detail["changes"],
+        json!([{
+            "name": "test-procedure", "base_revision": 1, "before_archived": false,
+            "archived": false,
+            "changed_files": [
+                {"path": "SKILL.md", "before": SKILL, "after": REFINEMENT},
+                {"path": "references/checklist.md", "before": null, "after": "Check the report"}
+            ]
+        }])
+    );
+    let active = Store::new(&gateway.home)
+        .read_snapshot("test-procedure")
+        .unwrap();
+    assert_eq!(active.skill.revision, 1);
+    assert_eq!(active.files["SKILL.md"], SKILL);
+    assert!(!active.files.contains_key("references/checklist.md"));
+    let method = if approve {
+        "skill.review.approve"
+    } else {
+        "skill.review.reject"
+    };
+    let settled = reviewer
+        .request(
+            method,
+            json!({
+                "proposal_id":detail["id"], "expected_revision":detail["revision"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled["id"], proposal["id"]);
+    assert_eq!(
+        settled["status"],
+        if approve { "approved" } else { "rejected" }
+    );
+    reviewer.close();
+}
+
 #[tokio::test]
 async fn private_commands_stage_review_without_changing_transcript_and_replay() {
     let provider = Provider::start().await;
@@ -345,16 +396,7 @@ async fn private_commands_stage_review_without_changing_transcript_and_replay() 
         .unwrap();
     assert_eq!(refine["result"]["status"], "pending", "{refine}");
     let refined_review = &refine["result"]["review"];
-    let rejected = client
-        .request(
-            "skill.review.reject",
-            json!({
-                "proposal_id":refined_review["id"],"expected_revision":refined_review["revision"]
-            }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(rejected["status"], "rejected");
+    decide_refinement(&gateway, refined_review, false).await;
     assert_eq!(
         Store::new(home.path())
             .read("test-procedure", None, false)
@@ -379,7 +421,12 @@ async fn private_commands_stage_review_without_changing_transcript_and_replay() 
     client.close();
     gateway.shutdown().await;
     let gateway = Gateway::start(home.path(), &provider).await;
-    let (reopened, mut events) = gateway.connect().await;
+    let (reopened, _) = gateway.connect().await;
+    let rejected = reopened.request("skill.review.get", json!({
+        "proposal_id":refined_review["id"]
+    })).await.unwrap();
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["revision"], refined_review["revision"]);
     reopened
         .request("session.resume", json!({"session_id":sid}))
         .await
@@ -409,23 +456,31 @@ async fn private_commands_stage_review_without_changing_transcript_and_replay() 
         .await
         .unwrap();
     let review = &refinement["result"]["review"];
-    reopened
-        .request(
-            "skill.review.approve",
-            json!({
-                "proposal_id":review["id"],"expected_revision":review["revision"]
-            }),
-        )
-        .await
-        .unwrap();
+    assert_ne!(review["id"], refined_review["id"]);
+    decide_refinement(&gateway, review, true).await;
+    reopened.close();
+    gateway.shutdown().await;
+
+    let gateway = Gateway::start(home.path(), &provider).await;
+    let (reopened, mut events) = gateway.connect().await;
+    let approved = reopened.request("skill.review.get", json!({
+        "proposal_id":review["id"]
+    })).await.unwrap();
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(approved["revision"], review["revision"]);
     let query = json!({"name":"test-procedure"});
     let before_read = reopened
         .request("skill.learning.graph", query.clone())
         .await
         .unwrap();
     let skill = &before_read["skills"][0];
+    assert_eq!(skill["source"], "managed");
     assert_eq!(skill["origin"], "user_taught");
+    assert_eq!(skill["revision"], "2");
+    assert_eq!(skill["revisions"].as_array().unwrap().len(), 2);
     assert_eq!(skill["revisions"][0]["session_id"], sid);
+    assert_eq!(skill["revisions"][1]["review_id"], review["id"]);
+    assert_eq!(skill["revisions"][1]["session_id"], sid);
     assert_eq!(skill["revisions"][1]["origin"], "refined");
     assert_eq!(skill["revisions"][1]["preceding_revision"], "1");
     assert_eq!(skill["usage"], json!([]));
@@ -449,6 +504,116 @@ async fn private_commands_stage_review_without_changing_transcript_and_replay() 
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0]["revision"], "2");
     assert_eq!(usage[0]["read_count"], 1);
+    let rollback = reopened.request("skill.rollback", json!({
+        "name":"test-procedure","revision":1
+    })).await.unwrap();
+    assert_eq!(rollback["status"], "pending");
     reopened.close();
     gateway.shutdown().await;
+    approve_rollback_after_restart(home.path(), &provider, &rollback, [&rejected, &approved]).await;
+}
+
+async fn approve_rollback_after_restart(
+    home: &Path,
+    provider: &Provider,
+    rollback: &Value,
+    decisions: [&Value; 2],
+) {
+    use mercury_engine::managed_skills::{FileEdit, Operation, SkillAction};
+    let gateway = Gateway::start(home, provider).await;
+    let (reviewer, _) = gateway.connect().await;
+    let detail = reviewer
+        .request(
+            "skill.review.get",
+            json!({
+                "proposal_id":rollback["id"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail["status"], "pending");
+    assert_eq!(detail["revision"], rollback["revision"]);
+    assert_eq!(detail["changes"][0]["base_revision"], 2);
+    assert_eq!(
+        detail["changes"][0]["changed_files"],
+        json!([
+            {"path":"SKILL.md","before":REFINEMENT,"after":SKILL},
+            {"path":"references/checklist.md","before":"Check the report","after":null}
+        ])
+    );
+    let prior = Store::new(home).read_snapshot("test-procedure").unwrap();
+    assert_eq!(prior.files["SKILL.md"], REFINEMENT);
+    assert_eq!(prior.files["references/checklist.md"], "Check the report");
+
+    // A separate guide approved while the rollback waits must survive that rollback.
+    let store = Store::new(home);
+    let other = store
+        .propose(vec![Operation {
+            name: "unrelated".into(),
+            action: SkillAction::Create,
+            expected_revision: None,
+            files: vec![FileEdit::Put {
+                path: "SKILL.md".into(),
+                content: SKILL.replace("test-procedure", "unrelated"),
+            }],
+        }])
+        .unwrap();
+    store.resolve(&other.id, &other.revision, true).unwrap();
+    let unchanged = store.read_snapshot("unrelated").unwrap();
+
+    reviewer
+        .request(
+            "skill.review.approve",
+            json!({
+                "proposal_id":detail["id"], "expected_revision":detail["revision"]
+            }),
+        )
+        .await
+        .unwrap();
+    reviewer.close();
+    gateway.shutdown().await;
+
+    let gateway = Gateway::start(home, provider).await;
+    let (reader, _) = gateway.connect().await;
+    for decision in decisions {
+        let retained = reader
+            .request("skill.review.get", json!({"proposal_id": decision["id"]}))
+            .await
+            .unwrap();
+        assert_eq!(&retained, decision);
+    }
+    let settled = reader
+        .request("skill.review.get", json!({"proposal_id": rollback["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(settled["status"], "approved");
+    assert_eq!(settled["revision"], rollback["revision"]);
+    assert_eq!(settled["changes"], detail["changes"]);
+    let graph = reader
+        .request("skill.learning.graph", json!({"name": "test-procedure"}))
+        .await
+        .unwrap();
+    let skill = &graph["skills"][0];
+    assert_eq!(skill["origin"], "user_taught");
+    assert_eq!(skill["revision"], "3");
+    assert_eq!(skill["revisions"][2]["review_id"], rollback["id"]);
+    assert_eq!(skill["revisions"][2]["preceding_revision"], "2");
+    reader.close();
+    gateway.shutdown().await;
+
+    let store = Store::new(home);
+    let independent = store.read_snapshot("unrelated").unwrap();
+    assert_eq!(independent.skill.revision, unchanged.skill.revision);
+    assert_eq!(independent.skill.origin, unchanged.skill.origin);
+    assert_eq!(independent.files, unchanged.files);
+
+    let restored = store.read_snapshot("test-procedure").unwrap();
+    assert_eq!(restored.skill.revision, 3);
+    assert_eq!(restored.skill.origin, "user_taught");
+    assert_eq!(restored.files.len(), 2);
+    assert_eq!(restored.files["SKILL.md"], SKILL);
+    assert_eq!(
+        restored.files["references/example.md"],
+        "A supporting example"
+    );
 }
