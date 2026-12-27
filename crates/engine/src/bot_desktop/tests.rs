@@ -202,3 +202,203 @@ fn a_real_screen_starts_shows_its_picture_hides_it_under_a_human_and_stops() {
     assert!(!stopped.running && desktop.launcher_pid().is_none());
     assert!(started(status.pid.unwrap()).is_none(), "the launcher's process group is gone");
 }
+
+
+#[test]
+fn agent_admission_refuses_while_a_person_holds_the_lease() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    assert_eq!(lease::agent_epoch(root).unwrap(), 0, "the agent drives by default");
+    let held = lease::acquire(root, "viewer-a", "take over").unwrap();
+    assert!(lease::agent_epoch(root).unwrap_err().to_string().contains("human holds the screen"));
+    let back = lease::release(root, "viewer-a", false).unwrap();
+    assert_eq!(lease::agent_epoch(root).unwrap(), back.epoch);
+    assert_eq!(back.epoch, held.epoch + 1);
+}
+
+#[test]
+fn while_agent_epoch_writes_only_under_the_admitted_epoch() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let mut inputs = Vec::new();
+    let admitted = lease::agent_epoch(root).unwrap();
+    assert!(lease::while_agent_epoch(root, admitted, || { inputs.push("admitted"); Ok(()) }).unwrap());
+    lease::acquire(root, "viewer-a", "take over").unwrap();
+    assert!(!lease::while_agent_epoch(root, admitted, || { inputs.push("held"); Ok(()) }).unwrap());
+    let back = lease::release(root, "viewer-a", false).unwrap();
+    assert!(!lease::while_agent_epoch(root, admitted, || { inputs.push("stale"); Ok(()) }).unwrap());
+    assert!(lease::while_agent_epoch(root, back.epoch, || { inputs.push("fresh"); Ok(()) }).unwrap());
+    assert_eq!(inputs, ["admitted", "fresh"]);
+}
+
+#[test]
+fn retire_observed_runs_only_while_the_epoch_holds() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let mut stops = 0;
+    let admitted = lease::agent_epoch(root).unwrap();
+    lease::acquire(root, "viewer-a", "take over").unwrap();
+    lease::release(root, "viewer-a", false).unwrap();
+    assert!(!lease::retire_observed(root, admitted, || { stops += 1; Ok(()) }).unwrap(), "stale after takeover");
+    assert_eq!(stops, 0);
+    let current = lease::agent_epoch(root).unwrap();
+    assert!(lease::retire_observed(root, current, || { stops += 1; Ok(()) }).unwrap());
+    assert_eq!(stops, 1);
+    let after = lease::get(root);
+    assert!(!after.human());
+    assert_eq!(after.epoch, current + 1, "the claim raises the epoch");
+}
+
+/// A home whose launcher pid and socket look like a running screen, so `connect` and the
+/// retirement locks run their real paths; the test owns the socket the screen answers on.
+#[cfg(unix)]
+fn running_home(home: &std::path::Path) {
+    let dir = home.join("bot-desktop");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("env"), "DISPLAY=:41\n").unwrap();
+    let pid = std::process::id();
+    std::fs::write(dir.join("launcher.pid"), format!("{pid} {}\n", started(pid).unwrap())).unwrap();
+}
+
+/// A fake screen that pauses after the handshake until `resume` fires, then reads whatever the
+/// client wrote before a read timeout; `paused` fires once the client's handshake finished.
+#[cfg(unix)]
+fn paused_screen(path: &std::path::Path) -> (
+    std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>, std::thread::JoinHandle<Vec<u8>>,
+) {
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let reader = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.write_all(b"RFB 003.008\n").unwrap();
+        let mut version = [0u8; 12];
+        stream.read_exact(&mut version).unwrap();
+        stream.write_all(&[1, 1]).unwrap();
+        let mut chosen = [0u8; 1];
+        stream.read_exact(&mut chosen).unwrap();
+        assert_eq!(chosen, [1]);
+        stream.write_all(&0u32.to_be_bytes()).unwrap();
+        let mut shared = [0u8; 1];
+        stream.read_exact(&mut shared).unwrap();
+        let mut init = Vec::new();
+        init.extend(1440u16.to_be_bytes());
+        init.extend(900u16.to_be_bytes());
+        init.extend([0u8; 16]);
+        init.extend(0u32.to_be_bytes());
+        stream.write_all(&init).unwrap();
+        let mut format = [0u8; 20];
+        stream.read_exact(&mut format).unwrap();
+        let mut head = [0u8; 4];
+        stream.read_exact(&mut head).unwrap();
+        let mut encodings = vec![0u8; u16::from_be_bytes([head[2], head[3]]) as usize * 4];
+        stream.read_exact(&mut encodings).unwrap();
+        paused_tx.send(()).unwrap();
+        resume_rx.recv().unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let mut input = Vec::new();
+        loop {
+            let mut buf = [0u8; 64];
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(read) => input.extend_from_slice(&buf[..read]),
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        input
+    });
+    (resume_tx, paused_rx, reader)
+}
+
+#[cfg(unix)]
+fn with_paused_input<T>(takeover: impl FnOnce(&std::path::Path) + Send + 'static, outcome: impl FnOnce(bool, Vec<u8>) + Send + 'static) {
+    let home = tempfile::tempdir().unwrap();
+    running_home(home.path());
+    let (resume, paused, reader) = paused_screen(&home.path().join("bot-desktop/rfb.sock"));
+    let epoch = lease::agent_epoch(home.path()).unwrap();
+    let sent = rfb::key(true, 0x61);
+    let path = home.path().to_owned();
+    let input = std::thread::spawn(move || Desktop::new(&path, "bot").send_input_observed(epoch, &sent).unwrap());
+    paused.recv().unwrap();
+    takeover(home.path());
+    resume.send(()).unwrap();
+    let written = input.join().unwrap();
+    let received = reader.join().unwrap();
+    outcome(written, received);
+    assert_eq!(sent.len(), 8);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_input_exchange_is_written_after_the_handshake_when_the_lease_epoch_holds() {
+    with_paused_input(|_| {}, |written, received| {
+        assert!(written, "the admitted epoch still held");
+        assert_eq!(received, rfb::key(true, 0x61), "the screen received the key messages");
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_takeover_claimed_during_the_handshake_refuses_the_stale_input() {
+    with_paused_input(
+        |home| { lease::acquire(home, "viewer-a", "takeover").unwrap(); },
+        |written, received| {
+            assert!(!written, "a takeover during the handshake made the input stale");
+            assert!(received.is_empty(), "nothing reached the human's screen");
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_takeover_and_hand_back_during_the_handshake_still_refuses_the_stale_input() {
+    with_paused_input(
+        |home| {
+            let held = lease::acquire(home, "viewer-a", "takeover").unwrap();
+            lease::release_observed(home, "viewer-a", held.epoch, false).unwrap();
+            assert_eq!(lease::agent_epoch(home).unwrap(), held.epoch + 1, "the hand-back raised the epoch again");
+        },
+        |written, received| {
+            assert!(!written, "a hand-back does not make the old exchange current");
+            assert!(received.is_empty(), "stale input never reaches the screen");
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stale_retirement_does_not_stop_a_screen_taken_over_meanwhile() {
+    use std::os::unix::process::CommandExt;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("bot-desktop");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("env"), "DISPLAY=:41\n").unwrap();
+    let mut child = std::process::Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
+    let pid = child.id();
+    std::fs::write(dir.join("launcher.pid"), format!("{pid} {}\n", started(pid).unwrap())).unwrap();
+    let admitted = lease::agent_epoch(home.path()).unwrap();
+    let held = lease::acquire(home.path(), "viewer-a", "takeover").unwrap();
+    lease::release(home.path(), "viewer-a", false).unwrap();
+    assert!(!retire_screen(home.path(), admitted).unwrap(), "the retirement was decided before the takeover");
+    assert!(child.try_wait().unwrap().is_none(), "the screen keeps running");
+    assert!(dir.join("launcher.pid").exists() && !lease::get(home.path()).human());
+    let current = lease::agent_epoch(home.path()).unwrap();
+    assert_eq!(current, held.epoch + 1);
+    assert!(retire_screen(home.path(), current).unwrap(), "the fresh decision retires the screen");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(child.try_wait().unwrap().is_some(), "the launcher's process group was ended");
+    assert!(!dir.join("launcher.pid").exists(), "the published files were cleared");
+    let after = lease::get(home.path());
+    assert!(!after.human() && after.epoch == current + 1, "the lease was handed back by the claim");
+}
+
+#[test]
+fn retiring_a_profile_without_a_screen_is_a_successful_no_op() {
+    let home = tempfile::tempdir().unwrap();
+    let admitted = lease::agent_epoch(home.path()).unwrap();
+    assert!(retire_screen(home.path(), admitted).unwrap(), "nothing to stop is retired");
+}

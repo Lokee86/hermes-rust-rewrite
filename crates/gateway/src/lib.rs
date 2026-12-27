@@ -412,6 +412,10 @@ impl RunningGateway {
     /// caller never reads success while other clones still hold the lock.
     pub async fn shutdown(mut self) -> Result<()> {
         self.shared.stop_now();
+        // The plugin's cached screens are retired on a fresh lease decision before the tasks
+        // stop; a build without the feature has nothing to retire.
+        #[cfg(feature = "computer-use")]
+        let _ = tokio::task::spawn_blocking(mercury_computer_use_plugin::stop_all).await;
         if let Some(mut task) = self.scheduler_task.take() {
             if let Err(error) = await_shutdown_task(
                 "scheduler",
@@ -1657,6 +1661,17 @@ impl Shared {
         for runtime in live { runtime.retire_stale().await; }
     }
 
+    /// Optional native plugin tools for every interactive session. The computer-use tool is
+    /// linked only when this gateway is built with the `computer-use` feature (off by default),
+    /// so a build without the plugin has no tool, no hooks and no plugin crate.
+    #[cfg(feature = "computer-use")]
+    fn plugin_tools(&self) -> Vec<Arc<dyn mercury_engine::plugin_tools::Tool>> {
+        vec![Arc::new(mercury_computer_use_plugin::ComputerUse)]
+    }
+
+    #[cfg(not(feature = "computer-use"))]
+    fn plugin_tools(&self) -> Vec<Arc<dyn mercury_engine::plugin_tools::Tool>> { Vec::new() }
+
     async fn plugin_runtime(&self, profile: &Path) -> Arc<mercury_engine::plugins::PluginRuntime> {
         if profile == self.library.root() {
             return self.plugins.clone();
@@ -1802,6 +1817,7 @@ impl Shared {
                 )
             })?;
         engine.set_optimization_plugin(self.optimization_plugin);
+        engine.set_plugin_tools(self.plugin_tools());
         // Opening the engine now holds the same conversation lock as workspace remapping.
         if matches!(&summary.source, mercury_library::SessionSource::Upstream { .. }) && settings.source != "scheduled" {
             settings.verify_import_workspace(&self.library, &summary, workspace.as_deref())?;
@@ -2680,6 +2696,18 @@ impl Shared {
                 if Arc::strong_count(&session) == 2 && Self::detached_idle(&session) {
                     sessions.remove(id);
                 }
+                // The last viewer closed the session: retire its cached computer-use backend,
+                // scoped to the session's own profile and session id.
+                #[cfg(feature = "computer-use")]
+                let final_viewer = lock(&session.peers).is_empty().then(|| session.profile_root.clone());
+                #[cfg(feature = "computer-use")]
+                drop(session);
+                drop(sessions);
+                #[cfg(feature = "computer-use")]
+                if let Some(profile) = final_viewer {
+                    let closed = id.to_owned();
+                    let _ = tokio::task::spawn_blocking(move || mercury_computer_use_plugin::viewer_closed(&profile, &closed)).await;
+                }
                 Ok(json!({"closed":true}))
             }
             "session.detach" => self.detach_session(params, peer).await,
@@ -2806,6 +2834,12 @@ impl Shared {
                 sessions.remove(&staged);
             }
         }
+        // A viewer attached: this is use, and it cancels a pending idle stop for this
+        // profile's session.
+        #[cfg(feature = "computer-use")]
+        if let Some(live) = sessions.get(id) {
+            let _ = mercury_computer_use_plugin::viewer_opened(&live.profile_root, id);
+        }
         Ok(snapshot)
     }
 
@@ -2884,11 +2918,25 @@ impl Shared {
             return Ok(refused);
         }
         peer.unsubscribe(&session, &id);
+        #[cfg(feature = "computer-use")]
+        let last_viewer = lock(&session.peers).is_empty();
         if end_reason.is_some()
             && Arc::strong_count(&session) == 2
             && Self::detached_idle(&session)
         {
             sessions.remove(&id);
+        }
+        #[cfg(feature = "computer-use")]
+        let final_viewer = (last_viewer && end_reason.is_some()).then(|| session.profile_root.clone());
+        // Release the session's lock before any backend teardown, as a plain return would.
+        #[cfg(feature = "computer-use")]
+        drop(session);
+        drop(sessions);
+        // A viewer closing the final viewer: retire this profile's cached backend now.
+        #[cfg(feature = "computer-use")]
+        if let Some(profile) = final_viewer {
+            let closed = id.clone();
+            let _ = tokio::task::spawn_blocking(move || mercury_computer_use_plugin::viewer_closed(&profile, &closed)).await;
         }
         Ok(json!({"session_id":id,"subscription_id":subscription_id,"detached":true}))
     }
@@ -4045,6 +4093,7 @@ impl Shared {
         }
         let target = members.get_mut(&member.name).expect("prepared group member");
         target.set_plugin_runtime(self.plugin_runtime(&profile).await);
+        target.set_plugin_tools(self.plugin_tools());
         Ok(())
     }
 

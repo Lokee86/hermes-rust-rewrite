@@ -5623,6 +5623,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-computer-use-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "mercury-engine",
+ "mutants",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+]
+
+[[package]]
 name = "mercury-desktop"
 version = "0.5.0"
 dependencies = [
@@ -5833,6 +5846,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "libc",
+ "mercury-computer-use-plugin",
  "mercury-engine",
  "mercury-gateway-core",
  "mercury-library",

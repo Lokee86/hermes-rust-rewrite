@@ -54,6 +54,7 @@ pub mod memory_capture;
 pub mod native_memory;
 pub mod native_ego;
 mod python_memory;
+pub mod plugin_tools;
 pub use python_memory::RecallStatus;
 pub use context::prepared::{SummaryPreparation, discard_prepared_summary};
 pub use context::{
@@ -216,6 +217,7 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     memory_retention: Option<Arc<dyn Fn() -> Result<String> + Send + Sync>>,
     plugin_runtime: Option<Arc<plugins::PluginRuntime>>,
     python_memory: Option<plugins::PythonMemory>,
+    plugin_tools: Vec<Arc<dyn plugin_tools::Tool>>,
     reasoning_summaries: Vec<memory_capture::CapturedReasoningSummary>,
     effective_route: Option<inference::ModelIdentity>,
     cache_clock: Option<prompt_cache::Clock>,
@@ -338,6 +340,10 @@ impl Session {
     pub fn set_python_memory(&mut self, memory: Option<plugins::PythonMemory>) {
         self.python_memory = memory;
     }
+    /// Optional native plugins contributing model tools to this session.
+    pub fn set_plugin_tools(&mut self, tools: Vec<Arc<dyn plugin_tools::Tool>>) {
+        self.plugin_tools = tools;
+    }
     pub fn take_reasoning_summaries(&mut self) -> Vec<memory_capture::CapturedReasoningSummary> {
         std::mem::take(&mut self.reasoning_summaries)
     }
@@ -374,7 +380,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default(), image_shrinks: Default::default() })
+        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, plugin_tools:Vec::new(), reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default(), image_shrinks: Default::default() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -387,7 +393,7 @@ impl Session {
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
         let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
-            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None,
+            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, plugin_tools:self.plugin_tools.clone(), reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None,
             delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default(), image_shrinks: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
@@ -885,6 +891,11 @@ impl Session {
             // skill and memory limits: only native turns delegate.
             if self.delegates() {
                 prompt_snapshot::add_tools(&mut live, "delegate", [subagents::spec()]);
+            }
+            // Native plugins contribute their own tools while registered; the core keeps
+            // approval and hosted-effect fencing around them.
+            for tool in &self.plugin_tools {
+                prompt_snapshot::add_tools(&mut live, "plugin-tool", [tool.spec()]);
             }
             // message_agent exists only in a canonical Bot Chat (upstream gate).
             if bot_dm {
@@ -1409,6 +1420,7 @@ impl Session {
                             #[cfg(feature = "warlock")]
                             Some("native-warlock") => warlock.as_ref().is_some_and(|turn| turn.allowed(&current)),
                             Some("stock" | "delegate" | "processes") => true,
+                            Some("plugin-tool") => self.plugin_tools.iter().any(|tool| tool.name() == call.name),
                             Some("bot-dm") => bot_dm,
                             _ => external.is_some_and(|server| server.current(&self.profile_root, &current)),
                         }
@@ -1555,7 +1567,7 @@ impl Session {
                         session_id,
                         skill_read: &mut skill_read,
                     };
-                    let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings, &self.profile_root, contract).await?;
+                    let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.plugin_tools, &self.settings, &self.profile_root, contract).await?;
                     if approved && tool_media::has_media(&output) && mcp.iter().any(|server| server.contains(&call.name)) {
                         media_result = Some(output);
                         (approved, String::new())
@@ -1696,7 +1708,25 @@ fn redact_system(system: &mut String, redact: bool, provider: &Config) {
     }
 }
 
-async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, context: &tools::Context, processes: Option<&mut processes::Registry>, memory: Option<&mut memory::MemoryStore>, mcp: &mut [mcp::Mcp], settings: &settings::ProfileSettings, profile: &Path, contract: ToolContract<'_>) -> Result<(bool, Value)> {
+async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, context: &tools::Context, processes: Option<&mut processes::Registry>, memory: Option<&mut memory::MemoryStore>, mcp: &mut [mcp::Mcp], plugin_tools: &[Arc<dyn plugin_tools::Tool>], settings: &settings::ProfileSettings, profile: &Path, contract: ToolContract<'_>) -> Result<(bool, Value)> {
+    // Optional native plugin tools are admitted by their registration in the operator's gateway
+    // (the plugin feature): the core still parses the arguments, asks for approval and fences
+    // hosted effects, and names the profile and session the plugin must act for.
+    if let Some(tool) = plugin_tools.iter().find(|tool| tool.name() == call.name) {
+        let args: Value = match serde_json::from_str(&call.arguments) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            _ => return Ok((false, json!({"error":"Tool arguments must be a JSON object"}))),
+        };
+        if settings.needs_approval(&call.name, tool.mutates(&args), false)
+            && !request_approval(call.clone(), events, settings.approval_timeout).await?
+        {
+            return Ok((false, denial_result()));
+        }
+        let _effect = hosted_effects::enter()?;
+        let value = tool.invoke(&args, profile, contract.session_id.as_deref())
+            .unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
+        return Ok((true, value));
+    }
     if enabled_tool_settings(profile, &call.name).is_none() { return Ok((false, unavailable_tool())); }
     let args: Value = match serde_json::from_str(&call.arguments) {
         Ok(Value::Object(map)) => Value::Object(map),

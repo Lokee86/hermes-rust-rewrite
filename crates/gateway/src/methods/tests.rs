@@ -1287,10 +1287,17 @@ async fn session_detach_hands_back_without_closing() {
     assert_eq!(snapshot["subscription_id"], json!(format!("{}:{id}", next.id)));
     assert!(shared.dispatch("session.detach", &json!({"session_id":id,"subscription_id":snapshot["subscription_id"].clone(),"end_reason":"Not Snake"}), &next).await.is_err());
     // A closing detach evicts the idle live session; its row stays resumable.
+    // A cached computer-use backend for this session is retired by the closing detach.
+    #[cfg(feature = "computer-use")]
+    let profile = shared.library.root().to_owned();
+    #[cfg(feature = "computer-use")]
+    let _ = mercury_computer_use_plugin::invoke(&json!({"action":"capture"}), &profile, Some(&id));
     let closing = shared.dispatch("session.detach", &json!({"session_id":id,"subscription_id":snapshot["subscription_id"].clone(),"end_reason":"cli_close"}), &next).await.unwrap();
     assert_eq!(closing["detached"], true);
     assert!(!shared.sessions.lock().await.contains_key(&id));
     assert!(shared.library.session(&id).is_ok());
+    #[cfg(feature = "computer-use")]
+    assert_eq!(mercury_computer_use_plugin::viewer_closed(&profile, &id), 0, "the closing detach retired the backend");
     gateway.shutdown().await.unwrap();
 }
 
