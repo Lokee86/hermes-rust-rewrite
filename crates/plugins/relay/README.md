@@ -1,0 +1,46 @@
+# Experimental Relay connector
+
+Version 0.1.0 targets the [experimental v1 wire contract](https://github.com/NousResearch/hermes-agent/blob/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/website/docs/developer-guide/relay-connector-contract.md). Each connection serves one enrolled gateway and one Telegram bot. It handles private text for explicitly allowed users. Verification uses a local connector fixture. There is no live service qualification.
+
+## Enable the plugin
+
+Build the gateway with `cargo build --locked -p mercury-gateway --features relay`. The feature adds the Relay registration alongside the direct channels. Default builds omit it. Embedders can instead register [STOCK_ADAPTER](src/lib.rs) explicitly with the native owner. Registration alone opens no sockets.
+
+## Enroll one profile
+
+Start the native profile gateway with this feature enabled. Obtain a one-use enrollment token and an identity bearer for the intended tenant through your deployment's trusted identity flow. The connector owns all bot credentials.
+
+1. Verify the connector origin, gateway identifier, tenant, bot identifier and allowed Telegram users. The URL must be an HTTPS origin or a secure WebSocket URL ending in `/relay`.
+2. Have your credential manager pipe the private JSON document below to `mercury-gateway relay enroll --data-dir PATH --name private-relay`. Replace `PATH` with the running profile's data directory. Supply the two tokens only through standard input. Keep them out of shell history, settings and logs.
+3. The [command](src/cli.rs) creates a disabled connection or checks an existing one. It compares the current settings and policy under a private enrollment lease. [Identity::enroll](src/enrollment.rs) redeems the token once at the same origin's `/relay/enroll` endpoint and checks the returned gateway and tenant. The owner verifies a signed WebSocket upgrade and a v1 descriptor before storing the grant and enabling the connection.
+4. Check `messaging.profile.relay.list` and the owner status. If verification fails after redemption, ask the connector operator to revoke the unused authorization and issue a fresh token. Changing an identity field requires a new grant.
+
+```json
+{
+  "access_token": "<identity bearer>",
+  "enrollment_token": "<one-use token>",
+  "settings": {
+    "identity": {
+      "connector": "wss://connector.example/relay",
+      "gateway_id": "gateway-1",
+      "tenant": "example",
+      "bot_id": "12345"
+    },
+    "users": ["42"]
+  }
+}
+```
+
+Run `mercury-gateway relay disable --data-dir PATH --name private-relay` to stop this profile's connection. This leaves direct channels alone. Revoke the grant on the connector to prevent future use.
+
+## Delivery and recovery
+
+Each active socket gets one WebSocket ping after 30 seconds of silence. A further 60 seconds without an incoming frame returns the connection to the owner's retry schedule. Disabled connections never probe the connector.
+
+The [transport](src/session.rs) sends a buffered input acknowledgement only after the native owner records the event. The chat and message ID identify the input within its verified connection. A reconnect can replay that input with a different buffer ID. The owner retains the original route and one turn.
+
+Replies use the negotiated character or UTF-16 limit. A scheduled notification can use a previously verified private destination immediately after restart. Groups, threads, media, editing, commands, interactive prompts and shared multiplexed sockets are outside this version. Unsupported frames do not start turns. A missing outbound acknowledgement leaves delivery uncertain. Inspect the owner record before resolving it. A credential refusal or a 4401 close stops automatic retries.
+
+## Verify locally
+
+Run `cargo test --locked -p mercury-relay-plugin`. The [owner tests](src/tests.rs) start a loopback connector, a local model and disposable profiles. The [protocol tests](src/tests/protocol.rs) exercise enrollment, capability rejection, identity checks, direct destinations, splitting and delivery evidence. Plain HTTP is available only to the loopback test build.

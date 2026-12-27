@@ -20,6 +20,8 @@ const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
     mercury_slack_plugin::STOCK_ADAPTER,
     mercury_whatsapp_plugin::LINKED_ADAPTER,
     mercury_whatsapp_plugin::CLOUD_ADAPTER,
+    #[cfg(feature = "relay")]
+    mercury_relay_plugin::STOCK_ADAPTER,
 ];
 
 fn configure_optional_plugins(config: &mut GatewayConfig) {
