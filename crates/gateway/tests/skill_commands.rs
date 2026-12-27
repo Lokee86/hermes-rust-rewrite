@@ -1,4 +1,7 @@
 //! Private native learn/refine commands, exercised against a loopback provider.
+#[path = "skill_commands/reviews.rs"]
+mod reviews;
+
 use axum::{
     Json, Router,
     body::Body,
