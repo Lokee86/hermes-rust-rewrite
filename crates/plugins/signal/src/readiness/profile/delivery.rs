@@ -5,7 +5,7 @@ use mercury_gateway_core::messaging::{
     DeliveryBody, GatewayError, Message, RetryScope, Room, RoomKind,
     runtime::{blocking, db, now},
 };
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 
 pub(super) const TABLE: &str = "
 CREATE TABLE IF NOT EXISTS messaging_signal_sends (
@@ -37,25 +37,15 @@ fn plain(body: &DeliveryBody) -> Option<&str> {
 
 // Gateway parts need visible text. Leave a character for a following
 // whitespace-only block rather than silently dropping bytes.
-fn split(text: &str) -> Result<(&str, &str), PreparationFailure> {
+fn chunk_end(text: &str) -> Option<NonZeroUsize> {
     const LIMIT: usize = 1800;
     let (chunk, rest) = text.split_at(text.floor_char_boundary(LIMIT));
-    let (chunk, rest) =
-        if !rest.is_empty() && rest[..rest.floor_char_boundary(LIMIT)].trim().is_empty() {
-            let boundary = chunk
-                .trim_end()
-                .char_indices()
-                .next_back()
-                .ok_or(PreparationFailure::Rejected)?
-                .0;
-            text.split_at(boundary)
-        } else {
-            (chunk, rest)
-        };
-    if chunk.trim().is_empty() {
-        return Err(PreparationFailure::Rejected);
-    }
-    Ok((chunk, rest))
+    let end = if !rest.is_empty() && rest[..rest.floor_char_boundary(LIMIT)].trim().is_empty() {
+        chunk.trim_end().char_indices().next_back()?.0
+    } else {
+        chunk.len()
+    };
+    NonZeroUsize::new(end)
 }
 
 pub(super) fn prepare(
@@ -71,7 +61,11 @@ pub(super) fn prepare(
     }
     let mut parts = Vec::new();
     while !text.is_empty() {
-        let (chunk, rest) = split(text)?;
+        let end = chunk_end(text).ok_or(PreparationFailure::Rejected)?;
+        let (chunk, rest) = text.split_at(end.get());
+        if chunk.trim().is_empty() {
+            return Err(PreparationFailure::Rejected);
+        }
         text = rest;
         parts.push(DeliveryPart {
             room: intent.room.clone(),
@@ -480,11 +474,13 @@ mod tests {
                 .collect::<String>();
             assert_eq!(joined, spaced);
         }
-        intent.body = DeliveryBody::Reply(Message::text(format!("a{}b", " ".repeat(4000))));
-        assert!(matches!(
-            prepare(&intent, local),
-            Err(PreparationFailure::Rejected)
-        ));
+        for invalid in [String::new(), " \n".into(), " ".repeat(1801), format!("a{}b", " ".repeat(4000))] {
+            intent.body = DeliveryBody::Reply(Message::text(invalid));
+            assert!(matches!(
+                prepare(&intent, local),
+                Err(PreparationFailure::Rejected)
+            ));
+        }
         intent.body = DeliveryBody::Reply(Message::text("hello"));
         assert!(prepare(&intent, target).is_err());
         intent.room.thread = Some("other".into());
