@@ -272,6 +272,7 @@ pub struct GatewayConfig {
     pub document_plugin: Option<stock_plugins::DocumentPlugin>,
     pub image_plugin: Option<mercury_engine::media_tools::ImagePlugin>,
     pub optimization_plugin: Option<OptimizationPlugin>,
+    pub plugin_tools: Vec<Arc<dyn mercury_engine::plugin_tools::Tool>>,
     pub peer_adapter: Option<peer_adapter::Loader>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -307,6 +308,7 @@ impl GatewayConfig {
             document_plugin: None,
             image_plugin: None,
             optimization_plugin: None,
+            plugin_tools: Vec::new(),
             peer_adapter: None,
             messaging_audio: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -414,6 +416,9 @@ impl RunningGateway {
     /// caller never reads success while other clones still hold the lock.
     pub async fn shutdown(mut self) -> Result<()> {
         self.shared.stop_now();
+        for tool in self.shared.plugin_tools.iter().cloned() {
+            tokio::task::spawn_blocking(move || tool.shutdown()).await?;
+        }
         if let Some(mut task) = self.scheduler_task.take() {
             if let Err(error) = await_shutdown_task(
                 "scheduler",
@@ -661,6 +666,7 @@ impl Gateway {
             library,
             provider,
             optimization_plugin: config.optimization_plugin,
+            plugin_tools: config.plugin_tools,
             worker_plugin: config.worker_plugin,
             forward: adapter.forward,
             prompt_history: config.prompt_history,
@@ -903,6 +909,7 @@ pub use mercury_engine::prompt_cache::OptimizationPlugin;
 struct Shared {
     forward: Option<peer_adapter::Forward>,
     optimization_plugin: Option<OptimizationPlugin>,
+    plugin_tools: Vec<Arc<dyn mercury_engine::plugin_tools::Tool>>,
     worker_plugin: Option<stock_plugins::WorkerPlugin>,
     prompt_history: Option<stock_plugins::PromptHistoryPlugin>,
     document_plugin: Option<stock_plugins::DocumentPlugin>,
@@ -1079,13 +1086,27 @@ impl Peer {
         let mut peers = lock(&session.peers);
         self.events.ensure_attached(sid);
         peers.insert(self.id.clone(), self.clone());
+        for tool in &session.plugin_tools {
+            tool.viewer_opened(&session.profile_root, sid);
+        }
     }
 
     fn unsubscribe(&self, session: &LiveSession, sid: &str) {
+        self.detach_viewer(session, sid, false);
+    }
+
+    fn detach_viewer(&self, session: &LiveSession, sid: &str, close: bool) -> Vec<Box<dyn FnOnce() + Send>> {
         let mut peers = lock(&session.peers);
-        if peers.remove(&self.id).is_some() {
-            self.events.remove(sid);
-        }
+        if peers.remove(&self.id).is_none() { return Vec::new(); }
+        self.events.remove(sid);
+        if !peers.is_empty() { return Vec::new(); }
+        session.plugin_tools.iter().filter_map(|tool| tool.viewer_detached(&session.profile_root, sid, close)).collect()
+    }
+}
+
+async fn finish_session_close(cleanup: Vec<Box<dyn FnOnce() + Send>>) {
+    for release in cleanup {
+        let _ = tokio::task::spawn_blocking(release).await;
     }
 }
 
@@ -1262,6 +1283,7 @@ struct PendingKeyRotation {
 }
 
 struct LiveSession {
+    plugin_tools: Vec<Arc<dyn mercury_engine::plugin_tools::Tool>>,
     summary: StdMutex<SessionSummary>,
     dir: PathBuf,
     profile_root: PathBuf,
@@ -1814,6 +1836,7 @@ impl Shared {
             })?;
         engine.set_optimization_plugin(self.optimization_plugin);
         engine.set_image_plugin(self.image_plugin);
+        engine.set_plugin_tools(self.plugin_tools.clone());
         // Opening the engine now holds the same conversation lock as workspace remapping.
         if matches!(&summary.source, mercury_library::SessionSource::Upstream { .. }) && settings.source != "scheduled" {
             settings.verify_import_workspace(&self.library, &summary, workspace.as_deref())?;
@@ -1847,6 +1870,7 @@ impl Shared {
             config.model.clone_from(model);
         }
         let session = Arc::new(LiveSession {
+            plugin_tools: self.plugin_tools.clone(),
             summary: StdMutex::new(summary),
             dir,
             profile_root: profile,
@@ -2688,10 +2712,13 @@ impl Shared {
                 let id = required_string(params, "session_id")?;
                 let session = self.attached(params, peer).await?;
                 let mut sessions = self.sessions.lock().await;
-                peer.unsubscribe(&session, id);
+                let cleanup = peer.detach_viewer(&session, id, true);
                 if Arc::strong_count(&session) == 2 && Self::detached_idle(&session) {
                     sessions.remove(id);
                 }
+                drop(session);
+                drop(sessions);
+                finish_session_close(cleanup).await;
                 Ok(json!({"closed":true}))
             }
             "session.detach" => self.detach_session(params, peer).await,
@@ -2895,13 +2922,16 @@ impl Shared {
         {
             return Ok(refused);
         }
-        peer.unsubscribe(&session, &id);
+        let cleanup = peer.detach_viewer(&session, &id, end_reason.is_some());
         if end_reason.is_some()
             && Arc::strong_count(&session) == 2
             && Self::detached_idle(&session)
         {
             sessions.remove(&id);
         }
+        drop(session);
+        drop(sessions);
+        finish_session_close(cleanup).await;
         Ok(json!({"session_id":id,"subscription_id":subscription_id,"detached":true}))
     }
 
@@ -4058,6 +4088,7 @@ impl Shared {
         let target = members.get_mut(&member.name).expect("prepared group member");
         target.set_image_plugin(self.image_plugin);
         target.set_plugin_runtime(self.plugin_runtime(&profile).await);
+        target.set_plugin_tools(self.plugin_tools.clone());
         Ok(())
     }
 

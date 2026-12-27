@@ -190,6 +190,10 @@ On stock Telegram, `/model` opens the endpoint and provider-group picker. `/mode
 
 For Telegram configured through the desktop's manual setup, add the allowed users who can run `/cpa` to **CLIProxyAPI operators** under **Messaging → Telegram**. The headless setup accepts the same grants through `gateway telegram configure --cpa-operator-id ID`.
 
+### Bot desktop idle window
+
+The optional computer-use plugin (the gateway's `computer-use` feature, off by default) retires an unused session's bot-owned screen driver after `bot_desktop.idle_stop_minutes` in the profile's `config.yaml` (default 30; `0`, a negative number, infinity or NaN means never). A person holding the screen lease keeps it running, closing the session's final viewer retires it sooner, resuming a session cancels a pending stop, and a takeover claimed before retirement makes it stale so it does not stop the screen.
+
 ## Optional model runtimes
 
 | Adapter | Support |

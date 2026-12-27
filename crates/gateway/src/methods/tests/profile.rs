@@ -785,7 +785,8 @@ async fn tools_show_lists_registered_tools_with_their_settings_state() {
     let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
     let shown = call("tools.show", json!({})).await.unwrap();
     assert_eq!(shown["total"], 19);
-    for advertised in ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment", "patch"] {
+    let advertised_tools = ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment", "patch"];
+    for advertised in advertised_tools {
         assert!(shown["sections"].as_array().unwrap().iter()
             .flat_map(|s| s["tools"].as_array().into_iter().flatten())
             .any(|t| t["name"] == advertised), "{advertised} missing from tools.show listing");
