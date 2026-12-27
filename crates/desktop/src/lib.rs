@@ -17,6 +17,7 @@ mod chat_scroll;
 mod sync;
 mod hud_native;
 mod files;
+mod accessibility;
 mod focus_order;
 mod project_folder;
 mod imports;
@@ -712,12 +713,15 @@ impl Mercury {
         // the composer cannot tell the model takes an effort level, so the reasoning control is hidden.
         if app.ready() || app.is_portal() {initial.push(Task::done(Message::Models(models::Action::Refresh)));}
         if !app.secondary { app.quick_entry.register(); initial.push(updates::at_startup(&mut app)); initial.push(capabilities::at_launch(&app)); }
-        let (main_window, open) = iced::window::open(window_settings(app.appearance.preferences.ui_scale as f32 / 100.0));
+        let (main_window, open) = accessibility::open(
+            window_settings(app.appearance.preferences.ui_scale as f32 / 100.0),
+            |id| Message::WindowId(Some(id)), |id| Message::WindowInput(id, window_keys::Input::Read),
+        );
         app.webview.window = Some(main_window);
         // Resolve the OS theme before the first window exists, so the first frame
         // already uses the system light/dark choice instead of repainting after
         // the theme query returns.
-        initial.insert(0, iced::system::theme().map(Message::SystemTheme).chain(open.map(|id| Message::WindowId(Some(id)))));
+        initial.insert(0, iced::system::theme().map(Message::SystemTheme).chain(open));
         #[cfg(feature = "ui-test")]
         if std::env::var_os("MERCURY_OPEN_ARTIFACT").is_some() {
             app.onboarding.open = false;
@@ -1320,8 +1324,11 @@ impl Mercury {
     fn window_input(&mut self, window: iced::window::Id, input: window_keys::Input) -> Task<Message> {
         match input {
             window_keys::Input::Key(event, status) => self.dispatch_keyboard(event, status, window),
-            window_keys::Input::Focus => {
-                self.key_clock.note_focus(window, std::time::Instant::now());
+            window_keys::Input::Read => self.read_surface(window),
+            window_keys::Input::Viewport => Task::none(),
+            window_keys::Input::Focus(focused) => {
+                if focused { self.key_clock.note_focus(window, std::time::Instant::now()); }
+                accessibility::focus(window, focused);
                 Task::none()
             }
         }
@@ -1407,6 +1414,12 @@ impl Mercury {
     }
     /// Every update, then keep the native HTML preview in line with the UI.
     fn update_synced(&mut self, message: Message) -> Task<Message> {
+        if let Message::WindowInput(id, window_keys::Input::Read) = message { return self.read_surface(id); }
+        if let Message::WindowInput(id, window_keys::Input::Viewport) = message {
+            if self.webview.window == Some(id) { accessibility::changed(); }
+            return Task::none();
+        }
+        accessibility::changed();
         let bounds = matches!(message, Message::WebviewBounds(_) | Message::WindowId(_));
         let now = if let Message::Motion(event) = message { self.reveal.update(event) } else { std::time::Instant::now() };
         let task = self.update(message);
@@ -2409,6 +2422,7 @@ impl Mercury {
                 self.project_discovery.stop();
                 if let Some(cancel) = self.portal_cancel.take() { cancel.cancel(); }
                 self.finish_recovery();
+                accessibility::close();
                 return iced::exit();
             }
             Message::SystemTheme(mode) => {
@@ -2700,7 +2714,9 @@ impl Mercury {
 fn window_input_event(event: iced::Event, status: iced::event::Status, window: iced::window::Id) -> Option<Message> {
     let input = match event {
         iced::Event::Keyboard(event) => window_keys::Input::Key(event, status),
-        iced::Event::Window(iced::window::Event::Focused) => window_keys::Input::Focus,
+        iced::Event::Window(iced::window::Event::Focused) => window_keys::Input::Focus(true),
+        iced::Event::Window(iced::window::Event::Unfocused) => window_keys::Input::Focus(false),
+        other if accessibility::viewport_changed(&other, status) => window_keys::Input::Viewport,
         _ => return None,
     };
     Some(Message::WindowInput(window, input))
