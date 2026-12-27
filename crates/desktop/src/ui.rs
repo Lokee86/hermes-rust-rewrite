@@ -246,6 +246,9 @@ impl Mercury {
         let p = palette(self.dark);
         let page = if self.quick_entry.window == Some(window) { super::quick_entry::view(self) }
             else if self.hud.window == Some(window) { self.hud_view() } else { self.view() };
+        let page = if self.webview.window == Some(window) {
+            accessibility::fields(page, || (self.appearance.preferences.ui_scale as f32 / 100.0, self.reader_fields()))
+        } else { page };
         let frame = container(page).width(Fill).height(Fill).style(move |_| container::Style { background: Some(p.background.into()), ..Default::default() });
         if self.webview.window == Some(window) { frame.id(accessibility::MAIN).into() } else { frame.into() }
     }
@@ -368,7 +371,7 @@ impl Mercury {
         if !portal { parts = parts.push(self.statusbar()); }
         let base = container(parts).width(Fill).height(Fill)
             .style(move |_| container::Style { background: (!portal).then(|| p.background.into()), text_color: Some(p.foreground), ..Default::default() });
-        let mut layers = stack![accessibility::fields(|| (self.appearance.preferences.ui_scale as f32 / 100.0, self.reader_fields()))];
+        let mut layers = stack![];
         if portal && let Some(artwork) = self.artwork { layers = layers.push(shell_art::layer(shell_art::for_mode(artwork, dark), dark)); }
         let mut layers = layers.push(base);
         if overlay && !settings_page {

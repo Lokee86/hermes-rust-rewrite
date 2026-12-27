@@ -1,10 +1,10 @@
 //! iced rich text has no text operation. Share only the spans actually rendered, never the source
 //! Markdown, hidden reasoning or link destinations. The original widget still handles links.
 use iced::{
-    Element, Fill, Length, Rectangle, Renderer, Size, Theme,
+    Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector,
     advanced::{
-        Layout, Widget, layout, mouse, renderer,
-        widget::{Operation, Tree},
+        Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
+        widget::{Operation, Tree, tree},
     },
 };
 
@@ -38,24 +38,22 @@ impl Reply {
         let block = self.next.get();
         self.next.set(block + 1);
         let key = super::surface::Block(self.key, block);
-        iced::widget::stack![
-            content,
-            Element::new(Marker(move |op: &mut dyn Operation, bounds| {
-                let mut identity = key;
-                op.custom(None, bounds, &mut identity);
-                op.text(id.as_ref(), bounds, &value);
-            }))
-        ]
-        .into()
+        Element::new(Annotated(content, move |op: &mut dyn Operation, bounds| {
+            let mut identity = key;
+            op.custom(None, bounds, &mut identity);
+            op.text(id.as_ref(), bounds, &value);
+        }))
     }
 }
 
-// The first layer of the main view answers a reader operation before it
-// reaches the inputs. No draft is copied into a delayed query or during a
-// normal draw, focus change or scroll operation.
-pub(crate) fn fields<'a, M: 'a>(values: impl Fn() -> (f32, super::Fields) + 'a) -> Element<'a, M> {
+// Capture the current fields before visiting the inputs. No draft is copied
+// into a delayed query or during a normal draw, focus change or scroll.
+pub(crate) fn fields<'a, M: 'a>(
+    content: Element<'a, M>,
+    values: impl Fn() -> (f32, super::Fields) + 'a,
+) -> Element<'a, M> {
     use super::surface::Capture;
-    Element::new(Marker(move |op: &mut dyn Operation, bounds| {
+    Element::new(Annotated(content, move |op: &mut dyn Operation, bounds| {
         if !super::native::reading() {
             return;
         }
@@ -68,30 +66,110 @@ pub(crate) fn fields<'a, M: 'a>(values: impl Fn() -> (f32, super::Fields) + 'a) 
     }))
 }
 
-struct Marker<F>(F);
+// Share the widget's tree and draw directly into its existing layer. A stack
+// adds a clip layer per paragraph, invalidating the software renderer's
+// damage tracking as replies grow. Only operation traversal needs metadata.
+struct Annotated<'a, M, F>(Element<'a, M>, F);
 
-impl<M, F: Fn(&mut dyn Operation, Rectangle)> Widget<M, Theme, Renderer> for Marker<F> {
-    fn size(&self) -> Size<Length> {
-        Size::new(Fill, Fill)
+impl<M, F: Fn(&mut dyn Operation, Rectangle)> Widget<M, Theme, Renderer> for Annotated<'_, M, F> {
+    fn tag(&self) -> tree::Tag {
+        self.0.as_widget().tag()
     }
 
-    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
-        layout::atomic(limits, Fill, Fill)
+    fn state(&self) -> tree::State {
+        self.0.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.0.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.0.as_widget().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.0.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.0.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.0.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        op: &mut dyn Operation,
+    ) {
+        (self.1)(op, layout.bounds());
+        self.0.as_widget_mut().operate(tree, layout, renderer, op);
     }
 
     fn draw(
         &self,
-        _: &Tree,
-        _: &mut Renderer,
-        _: &Theme,
-        _: &renderer::Style,
-        _: Layout<'_>,
-        _: mouse::Cursor,
-        _: &Rectangle,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
     ) {
+        self.0
+            .as_widget()
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
     }
 
-    fn operate(&mut self, _: &mut Tree, layout: Layout<'_>, _: &Renderer, op: &mut dyn Operation) {
-        (self.0)(op, layout.bounds());
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.0.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.0
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'a>(
+        &'a mut self,
+        tree: &'a mut Tree,
+        layout: Layout<'a>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'a, M, Theme, Renderer>> {
+        self.0
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
     }
 }

@@ -454,6 +454,49 @@ fn reply(app: &mut Mercury, markdown: &str) {
 }
 
 #[test]
+fn reader_annotations_do_not_add_render_layers() {
+    isolated_ui_test(|| {
+        let mut app = chat();
+        reply(
+            &mut app,
+            "First paragraph\n\n## Heading\n\n**Bold** and [link](https://example.org)",
+        );
+        let layers = || {
+            let mut renderer = block_on(iced::Renderer::new(
+                crate::appearance::UI_FONT,
+                14.into(),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+            let mut ui = UserInterface::build(
+                app.view_window(app.webview.window.unwrap()),
+                Size::new(1200., 850.),
+                Cache::new(),
+                &mut renderer,
+            );
+            ui.draw(
+                &mut renderer,
+                &iced::Theme::Dark,
+                &iced_core::renderer::Style {
+                    text_color: iced::Color::WHITE,
+                },
+                iced::mouse::Cursor::Unavailable,
+            );
+            let iced::Renderer::Secondary(cpu) = &mut renderer else {
+                panic!("expected the software renderer");
+            };
+            cpu.layers()
+                .iter()
+                .map(|layer| layer.bounds)
+                .collect::<Vec<_>>()
+        };
+        let reading = layers();
+        crate::accessibility::close();
+        assert_eq!(reading, layers());
+    });
+}
+
+#[test]
 fn rendered_reply_includes_link_text_and_emphasis_but_no_hidden_destination() {
     isolated_ui_test(|| {
         let mut app = chat();
@@ -747,13 +790,11 @@ fn only_visible_rows_survive_a_real_iced_scroll_with_scaled_bounds() {
         .height(60)
         .width(200);
         let reads = std::cell::Cell::new(0);
-        let fields = crate::accessibility::fields(|| {
+        let fields = crate::accessibility::fields(list.into(), || {
             reads.set(reads.get() + 1);
             (1., app.reader_fields())
         });
-        let view: Element<'_, Message> = container(iced::widget::stack![fields, list])
-            .id(MAIN)
-            .into();
+        let view: Element<'_, Message> = container(fields).id(MAIN).into();
         let mut ui = UserInterface::build(view, Size::new(200., 60.), Cache::new(), &mut renderer);
         ui.operate(&renderer, &mut focusable::focus(Id::new("other")));
         ui.operate(
