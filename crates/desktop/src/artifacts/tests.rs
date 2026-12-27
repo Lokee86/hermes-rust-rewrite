@@ -150,6 +150,11 @@ async fn check_queued_library_snapshot(app: &mut crate::Mercury) {
     // An unavailable library or a failed scan must not consume a completion.
     app.history = committed.clone();
     app.artifacts.requested = None;
+    app.screen = crate::Screen::Chat;
+    let hidden = on_snapshot(app, &committed, true);
+    assert!(iced_runtime::task::into_stream(hidden).is_none());
+    assert!(!app.artifacts.refreshing && app.artifacts.requested.is_none());
+    app.screen = crate::Screen::Artifacts;
     let library = app.library.take();
     let unavailable = on_snapshot(app, &committed, true);
     assert!(iced_runtime::task::into_stream(unavailable).is_none());
@@ -177,6 +182,11 @@ async fn check_queued_library_snapshot(app: &mut crate::Mercury) {
     }
     let unchanged = on_snapshot(app, &committed, true);
     assert!(iced_runtime::task::into_stream(unchanged).is_none());
+    app.running = false;
+    let idle = on_snapshot(app, &committed, false);
+    assert!(iced_runtime::task::into_stream(idle).is_none());
+    assert!(!app.artifacts.refreshing);
+    app.running = true;
     for with_tail in [false, true] {
         // message.complete may already have updated the old live turn's status.
         app.history = committed.clone();
@@ -275,7 +285,8 @@ async fn a_turn_during_a_scan_rechecks_once_without_reopening_the_preview() {
         preview: Some(Arc::new(Preview::Binary { bytes: 7 })),
         ..Default::default()
     };
-    let old = result(state.refresh(Some(library.clone()), Some((session.clone(), history)))).await;
+    let (refresh, _) = state.update(Message::Refresh, Some(library.clone()), Some((session.clone(), history)));
+    let old = result(refresh).await;
     for _ in 0..2 {
         let pending = state.scan(
             Some(library.clone()),
@@ -284,7 +295,11 @@ async fn a_turn_during_a_scan_rechecks_once_without_reopening_the_preview() {
         );
         assert!(iced_runtime::task::into_stream(pending).is_none());
     }
-    let (retry, _) = state.update(old, Some(library.clone()), Some((session, queued)));
+    let snapshot = (session, queued);
+    let (retry, _) = state.update(old.clone(), Some(library.clone()), Some(snapshot.clone()));
+    assert!(state.refreshing && state.index.is_none());
+    // A delayed result from the previous generation cannot replace the in-flight scan.
+    let _ = state.update(old, None, None);
     assert!(state.refreshing && state.index.is_none());
     let (task, effect) = state.update(result(retry).await, None, None);
     assert!(iced_runtime::task::into_stream(task).is_none() && effect.is_none());
@@ -311,6 +326,12 @@ async fn a_turn_during_a_scan_rechecks_once_without_reopening_the_preview() {
         Some(Preview::Binary { bytes: 7 })
     ));
     assert!(!state.preview_loading);
+
+    // Only the last settled turn can have changed in the same snapshot.
+    // The earlier chart must stay cached when the report is rechecked.
+    let same = state.scan(Some(library.clone()), Some(snapshot), RefreshKind::Turn);
+    let _ = state.update(result(same).await, None, None);
+    assert!(state.index.as_ref().unwrap().updated_images.is_empty());
 
     // A new visit also supersedes an older load if a turn finished off-screen.
     let old = result(state.scan(Some(library.clone()), None, RefreshKind::Turn)).await;
