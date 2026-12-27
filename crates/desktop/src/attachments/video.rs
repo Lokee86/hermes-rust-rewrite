@@ -2,10 +2,7 @@
 use iced::widget::image::Handle;
 use mercury_engine::{Attachment, CancellationToken};
 use mercury_video_plugin::Storyboard;
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -32,15 +29,35 @@ pub(super) async fn prepare(
     mercury_video_plugin::storyboard(&data, &cancel).await
 }
 
-pub(super) fn previews(directory: &Path, files: &[Attachment]) -> HashMap<String, Handle> {
-    files
+pub(super) fn sampling_notice() -> &'static str {
+    super::tr(
+        "Attached sampled frames from the first 12 seconds. Audio and later footage are omitted.",
+    )
+}
+
+// Saved previews use one or two columns of 512 × 288 frames.
+fn dimensions(name: &str) -> Option<(u32, u32)> {
+    match name
+        .strip_prefix("video-")?
+        .strip_suffix("-frames-no-audio.jpg")?
+    {
+        "1" => Some((512, 288)),
+        "2" => Some((1024, 288)),
+        "3" | "4" => Some((1024, 576)),
+        "5" | "6" => Some((1024, 864)),
+        _ => None,
+    }
+}
+
+pub(super) fn previews(directory: &Path, saved: &[super::SavedFile]) -> Vec<(Attachment, Handle)> {
+    saved
         .iter()
-        .filter(|f| {
-            f.media_type == "image/jpeg"
-                && f.name.starts_with("video-")
-                && f.name.ends_with("-frames-no-audio.jpg")
-        })
+        // Older drafts lack the marker. Keep their bounded thumbnails.
+        .filter(|entry| entry.video_preview != Some(false))
+        .map(|entry| &entry.file)
+        .filter(|file| file.media_type == "image/jpeg")
         .filter_map(|file| {
+            let expected = dimensions(&file.name)?;
             let bytes = file.data(directory).ok()?;
             let (w, h) = image::ImageReader::with_format(
                 std::io::Cursor::new(&bytes),
@@ -48,8 +65,7 @@ pub(super) fn previews(directory: &Path, files: &[Attachment]) -> HashMap<String
             )
             .into_dimensions()
             .ok()?;
-            (w <= 1024 && h <= 864)
-                .then(|| (file.content_digest().to_owned(), Handle::from_bytes(bytes)))
+            ((w, h) == expected).then(|| (file.clone(), Handle::from_bytes(bytes)))
         })
         .collect()
 }
