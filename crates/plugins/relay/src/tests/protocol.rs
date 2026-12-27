@@ -401,12 +401,18 @@ fn only_unambiguous_success_with_a_receipt_is_confirmed() {
         json!({"success":true}),
         json!({"success":true,"message_id":""}),
         json!({"success":false,"ambiguous":true}),
+        json!({"success":false,"message_id":"71"}),
+        json!({"success":false,"message_id":71,"ambiguous":false}),
         json!({"success":true,"ambiguous":true,"message_id":"71"}),
     ] {
         assert_eq!(wire::delivery(&result), DeliveryResult::Uncertain);
     }
     assert_eq!(
         wire::delivery(&json!({"success":false})),
+        DeliveryResult::Rejected
+    );
+    assert_eq!(
+        wire::delivery(&json!({"success":false,"message_id":null})),
         DeliveryResult::Rejected
     );
     assert_eq!(

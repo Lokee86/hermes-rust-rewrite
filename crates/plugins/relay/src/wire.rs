@@ -332,7 +332,8 @@ pub(super) fn delivery(result: &Value) -> DeliveryResult {
             },
             None => DeliveryResult::Uncertain,
         },
-        Some(false) => DeliveryResult::Rejected,
-        None => DeliveryResult::Uncertain,
+        // A receipt contradicts the refusal. Keep the attempt available for review.
+        Some(false) if result["message_id"].is_null() => DeliveryResult::Rejected,
+        _ => DeliveryResult::Uncertain,
     }
 }
