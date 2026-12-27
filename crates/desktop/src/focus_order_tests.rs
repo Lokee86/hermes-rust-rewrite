@@ -345,3 +345,59 @@ fn escape_leaves_settings_even_when_a_settings_text_input_captured_it() {
         assert!(app.connections.is_renaming());
     });
 }
+
+#[test]
+fn escape_cancels_chat_rename_and_closes_chat_search_even_when_captured() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::Onboarding(crate::onboarding::Action::Close));
+        app.screen = Screen::Chat;
+        let main = app.webview.window.unwrap();
+
+        // Start both sidebar chat search and an inline chat rename.
+        let _ = app.toggle_chat_search();
+        app.search_chats("needle".into());
+        app.rename = Some("Draft title".into());
+        assert!(app.chat_search && app.search == "needle" && app.rename.is_some());
+
+        // Escape in another window, with modifiers, or when covered does not dismiss them.
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, iced::window::Id::unique());
+        assert!(app.rename.is_some() && app.chat_search);
+        let _ = app.dispatch_keyboard(escape(Modifiers::SHIFT), Status::Captured, main);
+        assert!(app.rename.is_some() && app.chat_search);
+        app.hud.on = true;
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(app.rename.is_some() && app.chat_search);
+        app.hud.on = false;
+
+        // An open menu takes precedence over the inputs behind it.
+        app.attach_menu = true;
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(app.attach_menu && app.rename.is_some() && app.chat_search);
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Ignored, main);
+        assert!(!app.attach_menu && app.rename.is_some() && app.chat_search);
+        app.layout_menu = true;
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Ignored, main);
+        assert!(!app.layout_menu && app.rename.is_some() && app.chat_search);
+        app.statusbar.menu = Some(super::statusbar::Menu::Resources);
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(app.rename.is_some() && app.chat_search && app.search == "needle");
+        app.statusbar.menu = None;
+
+        // First plain Escape cancels the inline rename and returns focus to the composer.
+        let task = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(app.rename.is_none(), "inline chat rename is cancelled");
+        assert!(app.chat_search, "sidebar search stays open until the next Escape");
+        assert!(iced_runtime::task::into_stream(task).is_some(), "focuses the composer");
+
+        // Second plain Escape closes sidebar chat search, clears the query, and focuses the composer.
+        let task = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(!app.chat_search, "sidebar search closes on Escape");
+        assert!(app.search.is_empty(), "closing search clears the filter");
+        assert!(iced_runtime::task::into_stream(task).is_some(), "focuses the composer");
+
+        // When neither rename nor search is active, a captured Escape is left alone.
+        let task = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(iced_runtime::task::into_stream(task).is_none());
+    });
+}
