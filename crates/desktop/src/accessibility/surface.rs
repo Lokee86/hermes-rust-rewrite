@@ -128,7 +128,15 @@ impl Read {
         root.set_bounds(self.rect(self.root?));
         root.set_children(self.nodes.iter().map(|(id, _)| *id).collect::<Vec<_>>());
         let mut nodes = vec![(ROOT, root)];
-        nodes.extend_from_slice(&self.nodes);
+        for (id, node) in &self.nodes {
+            let mut output = node.clone();
+            if matches!(node.role(), Role::TextInput | Role::MultilineTextInput)
+                && let Some(value) = node.value()
+            {
+                output.set_children(super::text::append(*id, value, &mut nodes));
+            }
+            nodes.push((*id, output));
+        }
         Some(TreeUpdate {
             nodes,
             tree: Some(TreeInfo::new(ROOT)),

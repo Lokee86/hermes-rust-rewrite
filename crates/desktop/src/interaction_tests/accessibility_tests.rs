@@ -33,7 +33,13 @@ fn window(app: &Mercury, focus: &'static str) -> TreeUpdate {
     let ids: std::collections::HashSet<_> = tree.nodes.iter().map(|(id, _)| *id).collect();
     assert_eq!(ids.len(), tree.nodes.len());
     assert!(ids.contains(&tree.focus));
-    assert_eq!(tree.nodes[0].1.children().len() + 1, tree.nodes.len());
+    let mut attached = std::collections::HashSet::from([tree.nodes[0].0]);
+    for (_, node) in &tree.nodes {
+        for child in node.children() {
+            assert!(attached.insert(*child), "duplicate child {child:?}");
+        }
+    }
+    assert_eq!(attached, ids);
     tree
 }
 
@@ -66,6 +72,27 @@ fn chat() -> Mercury {
     );
     app.composer = text_editor::Content::with_text("深蓝色 draft");
     app
+}
+
+#[test]
+fn the_reader_can_navigate_only_the_visible_plain_text_field_values() {
+    isolated_ui_test(|| {
+        let mut app = chat();
+        let draft = "第一行\nLast 👨‍👧‍👦";
+        app.composer = text_editor::Content::with_text(draft);
+        let read = |tree: TreeUpdate| {
+            let reader = accesskit_consumer::Tree::new(tree, true);
+            let field = reader.state().focus().unwrap();
+            assert!(field.supports_text_ranges());
+            field.document_range().text()
+        };
+        assert_eq!(read(window(&app, COMPOSER_ID)), draft);
+        let _ = app.update(Message::OpenCommands);
+        let _ = app.update(Message::Commands(commands::Message::Query("新對話".into())));
+        let palette = window(&app, commands::INPUT_ID);
+        assert!(!format!("{palette:?}").contains("第一行"));
+        assert_eq!(read(palette), "新對話");
+    });
 }
 
 #[test]
@@ -287,6 +314,9 @@ fn keyboard_focus_distinguishes_endpoint_fields_without_exposing_keys() {
             assert_ne!(previous, Some(tree.focus));
             previous = Some(tree.focus);
             assert!(!format!("{tree:?}").contains("fixture-secret"));
+            assert!(focused(&tree).children().is_empty());
+            let reader = accesskit_consumer::Tree::new(tree, true);
+            assert!(!reader.state().focus().unwrap().supports_text_ranges());
             let mut tasks =
                 iced_runtime::task::into_stream(focus_order::step::<Message>(true)).unwrap();
             let Some(iced_runtime::Action::Widget(mut op)) = block_on(tasks.next()) else {

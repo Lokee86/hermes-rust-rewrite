@@ -68,6 +68,7 @@ wry = { version = "0.57.3", default-features = false, features = ["os-webview"] 
 raw-window-handle = "0.6"
 
 [dev-dependencies]
+accesskit_consumer = "0.39.3"
 # `#[cfg_attr(test, mutants::skip)]` marks code the tests can never reach: the clipboard is an OS
 # call, so a mutant of it cannot be told apart from the real thing in CI.
 mutants = "0.0.3"

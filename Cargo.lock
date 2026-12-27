@@ -5562,6 +5562,7 @@ name = "mercury-desktop"
 version = "0.5.0"
 dependencies = [
  "accesskit",
+ "accesskit_consumer",
  "accesskit_macos",
  "accesskit_windows",
  "anyhow",

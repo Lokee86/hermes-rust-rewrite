@@ -2,6 +2,7 @@
 mod native;
 mod paragraph;
 mod surface;
+mod text;
 
 #[cfg(test)]
 pub(super) use native::simulate_reader;
