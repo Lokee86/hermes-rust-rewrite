@@ -2105,6 +2105,7 @@ async fn a_tool_screenshot_survives_hooks_storage_and_provider_replay() {
     let (base, server) = serve(app).await;
     let scratch = tempfile::tempdir().unwrap();
     std::fs::write(scratch.path().join("agent-settings.json"),json!({"mcp_tools":true,"memory_enabled":false,"approval_mode":"off"}).to_string()).unwrap();
+    assert_eq!(crate::settings::ProfileSettings::load(scratch.path()).unwrap().approval_mode, "off");
     std::fs::write(scratch.path().join("mcp-endpoint.json"),json!({"url":format!("{base}/mcp")}).to_string()).unwrap();
     let (tx, _rx) = async_channel::unbounded();
     let mut session = crate::Session::open(scratch.path()).unwrap();

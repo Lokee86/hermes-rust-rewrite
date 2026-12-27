@@ -23,5 +23,10 @@ fn main() -> anyhow::Result<ExitCode> {
             },
         ));
     }
+    #[cfg(feature = "management")]
+    if let Some("management") = std::env::args().nth(1).as_deref() {
+        mercury_management_plugin::run(std::env::args().skip(2))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     mercury_gateway::run()
 }

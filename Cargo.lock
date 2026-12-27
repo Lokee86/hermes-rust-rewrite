@@ -5825,6 +5825,7 @@ dependencies = [
  "mercury-kanban-plugin",
  "mercury-library",
  "mercury-local-prompt-history-plugin",
+ "mercury-management-plugin",
  "mercury-openai-plugin",
  "mercury-optimization-plugin",
  "mercury-pdf-plugin",
@@ -5942,6 +5943,19 @@ dependencies = [
  "tempfile",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mercury-management-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "mercury-engine",
+ "mercury-library",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -7,6 +7,7 @@
 - [Find the code for a change](maintainer-map.md) by starting with the behavior you want to change.
 - [Follow a chat through Mercury](architecture.md) to understand the desktop, gateway, engine, storage, and recovery.
 - [Run and troubleshoot the app](local-runtime.md) for startup, configuration, profiles, logs, and backups.
+- [Pin profile settings](managed-configuration.md) with a managed document, remote configuration or the optional management plugin.
 - [Build, test, and ship](development.md) to see what CI checks and how to run the relevant parts.
 
 - [Use local voice](native-voice.md) with local Rust transcription and a custom wake phrase.

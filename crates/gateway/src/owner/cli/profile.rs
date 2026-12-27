@@ -4,14 +4,16 @@
 //! works on the profile store before any gateway starts, so it needs no running owner.
 use super::existing_dir;
 use anyhow::{Context, Result, bail};
+use mercury_engine::settings::managed::Effective;
 use mercury_library::{Library, distribution::Report};
 use std::{path::{Path, PathBuf}};
 
-const HELP: &str = "Usage: mercury-gateway profile <install|update|show> [options]
+const HELP: &str = "Usage: mercury-gateway profile <install|update|show|settings> [options]
 
   profile install <source> [--name NAME] [--json]
   profile update <name> [--force-config] [--json]
   profile show <name> [--json]
+  profile settings <name> [--key KEY] [--json]
 
 <source> is a git URL (github.com/owner/repo, https://..., git@...) or a directory whose root
 holds distribution.yaml. Install copies the distribution's authored files into a new profile;
@@ -19,7 +21,12 @@ update refreshes them from the recorded source. The profile keeps its own settin
 sessions and credentials: only distribution-owned files are written, and config.yaml is kept
 unless --force-config asks for the author's copy.
 
+profile settings lists each effective setting with the source that decides it: a local
+managed/config.json pin, the remote configuration an optional management plugin installed, the
+profile's own file, or the default.
+
   --data-dir PATH  Use the profile store at PATH instead of the current profile.
+  --key KEY        Report only this setting.
   --json           Print the structured result instead of the summary.";
 
 pub(super) async fn run(args: impl Iterator<Item = String>) -> Result<()> {
@@ -38,6 +45,7 @@ pub(super) fn execute(root: &Path, args: &[String]) -> Result<String> {
     let mut json = false;
     let mut force_config = false;
     let mut name = None;
+    let mut key = None;
     let mut words: Vec<String> = Vec::new();
     let mut args = args.iter();
     while let Some(argument) = args.next() {
@@ -46,6 +54,7 @@ pub(super) fn execute(root: &Path, args: &[String]) -> Result<String> {
             "--json" => json = true,
             "--force-config" => force_config = true,
             "--name" => name = Some(args.next().context("--name requires a profile name")?.to_owned()),
+            "--key" => key = Some(args.next().context("--key requires a setting name")?.to_owned()),
             "--help" | "-h" => return Ok(HELP.to_owned()),
             word => words.push(word.to_owned()),
         }
@@ -67,7 +76,8 @@ pub(super) fn execute(root: &Path, args: &[String]) -> Result<String> {
         ("install", Some(source)) => Ok(summary(&library.install_distribution(source, name.as_deref())?, json)?),
         ("update", Some(profile)) => Ok(summary(&library.update_distribution(profile, force_config)?, json)?),
         ("show", Some(profile)) => show(&library, profile, json),
-        ("install" | "update" | "show", None) => bail!("Usage: mercury-gateway profile {command} takes a {}", if command == "install" { "source" } else { "profile name" }),
+        ("settings", Some(profile)) => settings(&library, profile, key.as_deref(), json),
+        ("install" | "update" | "show" | "settings", None) => bail!("Usage: mercury-gateway profile {command} takes a {}", if command == "install" { "source" } else { "profile name" }),
         _ => Ok(HELP.to_owned()),
     }
 }
@@ -119,6 +129,25 @@ fn show(library: &Library, profile: &str, json: bool) -> Result<String> {
         let kind = if requirement.required { "required" } else { "optional" };
         lines.push(format!("  {} ({kind}) {}", requirement.name, requirement.description));
     }
+    Ok(format!("{}\n", lines.join("\n")))
+}
+
+fn settings(library: &Library, profile: &str, key: Option<&str>, json: bool) -> Result<String> {
+    let report = library.effective_settings(profile)?;
+    let entries: Vec<&Effective> = match key {
+        Some(key) => {
+            let found: Vec<&Effective> = report.entries.iter().filter(|entry| entry.key == key).collect();
+            anyhow::ensure!(!found.is_empty(), "Unknown setting {key}");
+            found
+        }
+        None => report.entries.iter().collect(),
+    };
+    if json {
+        let document = serde_json::json!({ "settings": entries, "problems": report.problems });
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&document)?));
+    }
+    let mut lines: Vec<String> = entries.iter().map(|entry| format!("{} = {} ({})", entry.key, entry.value, entry.source)).collect();
+    lines.extend(report.problems.iter().map(|problem| format!("warning: {problem}")));
     Ok(format!("{}\n", lines.join("\n")))
 }
 
@@ -299,7 +328,7 @@ env_requires:
         assert_eq!(execute(&store, &words(&[])).unwrap(), HELP.to_owned());
         assert_eq!(execute(&store, &words(&["--help"])).unwrap(), HELP.to_owned());
         assert_eq!(execute(&store, &words(&["wibble"])).unwrap(), HELP.to_owned());
-        for command in ["install", "update", "show"] {
+        for command in ["install", "update", "show", "settings"] {
             let error = format!("{:#}", execute(&store, &words(&[command])).unwrap_err());
             assert!(error.contains("takes a"), "{error}");
         }
@@ -311,5 +340,48 @@ env_requires:
         assert!(format!("{torn:#}").contains("--data-dir requires a path"));
         let unnamed = execute(&store, &words(&["install", "source", "--name"])).unwrap_err();
         assert!(format!("{unnamed:#}").contains("--name requires a profile name"));
+    }
+
+    #[test]
+    fn profile_settings_report_each_profiles_value_and_source() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = temporary.path().join("store");
+        let registry = Library::open(&store).unwrap().registry().unwrap();
+        registry.create_profile("alpha").unwrap();
+        registry.create_profile("beta").unwrap();
+        registry.create_profile("gamma").unwrap();
+        let alpha = store.join("profiles/alpha");
+        let beta = store.join("profiles/beta");
+        mercury_engine::settings::ProfileSettings::update_dotted(&Library::open(&alpha).unwrap(), "approval_mode", serde_json::json!("off")).unwrap();
+        mercury_engine::settings::ProfileSettings::update_dotted(&Library::open(&beta).unwrap(), "approval_mode", serde_json::json!("manual")).unwrap();
+        fs::create_dir_all(alpha.join("managed")).unwrap();
+        fs::write(alpha.join("managed/config.json"), r#"{"pins":{"approval_mode":"manual"}}"#).unwrap();
+
+        let shown = execute(&store, &words(&["settings", "alpha", "--key", "approval_mode"])).unwrap();
+        assert_eq!(shown, "approval_mode = \"manual\" (managed/config.json)\n", "{shown}");
+        let shown = execute(&store, &words(&["settings", "beta", "--key", "approval_mode"])).unwrap();
+        assert_eq!(shown, "approval_mode = \"manual\" (profile)\n", "{shown}");
+        let shown = execute(&store, &words(&["settings", "gamma", "--key", "redact_secrets"])).unwrap();
+        assert_eq!(shown, "redact_secrets = true (default)\n", "a profile with no stored file reports the default: {shown}");
+
+        let json = execute(&store, &words(&["settings", "alpha", "--json"])).unwrap();
+        let document: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let entries = document["settings"].as_array().unwrap();
+        assert!(entries.iter().any(|entry| entry["key"] == "approval_mode" && entry["value"] == "manual" && entry["source"] == "managed/config.json"), "{json}");
+        assert!(!json.contains("settings_version"), "the format version is not a setting");
+        assert_eq!(document["problems"], serde_json::json!([]));
+
+        fs::create_dir_all(store.join("profiles/gamma/managed")).unwrap();
+        fs::write(store.join("profiles/gamma/managed/config.json"), "not json").unwrap();
+        let json = execute(&store, &words(&["settings", "gamma", "--json"])).unwrap();
+        let document: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(document["problems"], serde_json::json!(["managed/config.json: ignored, it is not a managed settings document"]));
+        let shown = execute(&store, &words(&["settings", "gamma", "--key", "redact_secrets"])).unwrap();
+        assert_eq!(shown, "redact_secrets = true (default)\nwarning: managed/config.json: ignored, it is not a managed settings document\n", "{shown}");
+
+        let error = execute(&store, &words(&["settings", "alpha", "--key", "no_such_setting"])).unwrap_err();
+        assert_eq!(format!("{error:#}"), "Unknown setting no_such_setting");
+        let torn = execute(&store, &words(&["settings", "alpha", "--key"])).unwrap_err();
+        assert!(format!("{torn:#}").contains("--key requires a setting name"));
     }
 }

@@ -54,6 +54,12 @@ The owner sends a version 1 beat immediately and then every 120 seconds with 10%
 
 The report includes a per-start ID and sequence number, native readiness and bounded stock messaging platform states. An explicit profile drain sends one final `draining` beat when the receiver permits it, with a three-second deadline. Ordinary process shutdown cancels reporting. The upstream `goodbye` event describes a gateway suspending its own machine, which Mercury currently does not do. Named profiles and shared local listeners do not run a sender. [Upstream receiver fixtures](https://github.com/NousResearch/hermes-agent/tree/e39c86af8e84f3935c5cc5bc8dab8944c25cc06a/tests/fixtures/status_report/v1)
 
+### Managed configuration
+
+A profile's effective settings resolve in a fixed order: a local administrator pin in `managed/config.json` wins over the remote layer an optional management plugin installs in `managed/remote.json`, which wins over `agent-settings.json` and the typed defaults. Pins name one dotted setting leaf; a damaged layer or a pin the typed settings refuse is reported by document and key name and never carries a value. Every write surface refuses a pinned setting and names the source that pins it, and an edit under a pin leaves the operator's own stored value in place.
+
+`mercury-gateway profile settings <name> [--key KEY] [--json]` reports every effective setting with the source that decides it. The opt-in `management` feature of this executable, enabled by building with `--features management`, adds `mercury-gateway management feed|refresh|disable|enable|install` for a fleet feed: `refresh` installs one profile's service pins, `disable` stops applying them without touching the operator's settings, and `install` hands a feed-named distribution to the registry. Without that feature the gateway works unchanged and installs nothing. [Managed configuration](../../docs/managed-configuration.md)
+
 ### Readiness and orderly restart
 
 ```sh
