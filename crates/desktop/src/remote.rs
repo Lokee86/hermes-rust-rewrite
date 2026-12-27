@@ -948,24 +948,7 @@ impl Connection {
                                     let Some(gap) = event_gap(kind, event["seq"].as_u64(), &mut watermark, &mut last_limit) else {
                                         continue;
                                     };
-                                    if kind == "session.plan_limit" || !gap
-                                        && matches!(
-                                            kind,
-                                            "message.start"
-                                                | "message.delta"
-                                                | "reasoning.delta"
-                                                | "reasoning.available"
-                                                | "thinking.delta"
-                                                | "message.correction"
-                                                | "message.complete"
-                                                | "error"
-                                                | "message.error"
-                                                | "message.warning"
-                                                | "subagent.progress"
-                                                | "memory.recall"
-                                                | "session.usage"
-                                                | "session.control.update"
-                                        )
+                                    if forward_event(kind, gap)
                                     {
                                         if out.send(Update::Event(event.clone())).await.is_err() {
                                             return;
@@ -1030,6 +1013,27 @@ impl Connection {
         });
         Task::run(super::stream_pacing::paced(stream, mode), move |update| Message::Gateway(epoch, update))
     }
+}
+
+fn forward_event(kind: &str, gap: bool) -> bool {
+    kind == "session.plan_limit" || !gap
+        && matches!(
+            kind,
+            "message.start"
+                | "message.delta"
+                | "reasoning.delta"
+                | "reasoning.available"
+                | "thinking.delta"
+                | "message.correction"
+                | "message.complete"
+                | "error"
+                | "message.error"
+                | "message.warning"
+                | "subagent.progress"
+                | "memory.recall"
+                | "session.usage"
+                | "session.control.update"
+        )
 }
 
 /// Skip duplicates and flag gaps for a snapshot refresh. A snapshot has no plan

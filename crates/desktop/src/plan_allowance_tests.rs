@@ -77,7 +77,9 @@ fn a_turn_limit_supersedes_an_older_check_until_the_same_sign_in_recovers() {
         let _ = app.gateway_update(refusal(&id, 6));
         assert!(app.statusbar.allowance.loading() && !app.statusbar.allowance.limited());
 
+        assert_eq!(app.statusbar.allowance.plan(), "plus");
         assert_eq!(app.gateway_update(refusal(&id, 7)).units(), 0);
+        assert_eq!(app.statusbar.allowance.plan(), "", "a turn refusal invalidates a healthy reading");
         let _ = app.update(checked(pending, Ok(reading(&id, 30.0, false))));
         assert!(!app.statusbar.allowance.loading());
         let failed = begin(&mut app);
@@ -92,6 +94,11 @@ fn a_turn_limit_supersedes_an_older_check_until_the_same_sign_in_recovers() {
         let shown = popup(&app);
         assert!(shown.iter().any(|s| s.contains("2% used")), "{shown:?}");
         assert!(!shown.contains(&"Review fallback models".into()) && !app.statusbar.allowance.limited());
+
+        let limited = begin(&mut app);
+        let _ = app.update(checked(limited, Ok(reading(&id, 100.0, true))));
+        let _ = app.gateway_update(refusal(&id, 7));
+        assert_eq!(app.statusbar.allowance.plan(), "plus", "a confirmed limit keeps its details");
     });
 }
 
