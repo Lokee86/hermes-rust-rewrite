@@ -166,6 +166,9 @@ fn prepare_image(mut name: String, data: Vec<u8>, ext: &str, declared: Option<St
     } else {
         Attachment::validate_bytes(&name, &data).map_err(|e| RpcError::invalid(e.to_string()))?
     };
+    if !media.starts_with("image/") {
+        return Err(RpcError::invalid(format!("unsupported image: {name}")));
+    }
     if extension_media(ext) != Some(media) || declared.as_deref().is_some_and(|mime| mime != media) {
         return Err(RpcError::invalid(format!("declared image type does not match the image content: {name}")));
     }
