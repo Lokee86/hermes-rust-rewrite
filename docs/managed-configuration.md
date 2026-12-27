@@ -108,8 +108,9 @@ reports keep only the origin (scheme, host and port). `disable` marks the instal
 disabled instead of deleting it, and
 `enable` applies it again. Neither touches `agent-settings.json`, so disabling the plugin
 preserves the operator's overrides exactly as the registry resolved them before the layer was
-installed. `install` hands a feed-named distribution to the registry's own distribution
-installer.
+installed. `install` requires exactly one entry with the requested distribution name.
+If several entries match, the command stops before opening the store. Remove duplicate
+entries or give each version a distinct name. Other names remain installable.
 
 Fleet feeds are UTF-8 JSON documents up to 16 MiB. The limit applies to local files and
 response bodies, including downloads with no declared length. A failed refresh leaves the
