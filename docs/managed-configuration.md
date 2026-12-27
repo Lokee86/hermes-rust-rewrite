@@ -60,6 +60,11 @@ Enforcement is the application's refusal plus the layer's precedence. A deployme
 hard boundary places the managed document where the standard user cannot write it, the same
 filesystem-permission model upstream managed scope uses.
 
+A [profile distribution](../crates/library/README.md#install-a-profile-distribution) cannot install
+or replace `agent-settings.json` or anything under `managed/` at the profile root. These paths
+appear in the distribution report's exclusions. Forcing an update of `config.yaml` leaves all
+three settings layers intact.
+
 ## Remote configuration (optional management plugin)
 
 Fleet distribution feeds and service-specific remote configuration live in the optional
