@@ -380,6 +380,17 @@ fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() 
     assert!(reason(&target).contains("Cannot verify catalog withdrawals"));
     fs::remove_dir(&status).unwrap();
     assert!(reason(&target).contains("already enabled"));
+    // The installed copy matches the bundled pin. A corrupt newer catalog
+    // must not turn that old match into approval.
+    let cache = root.join("plugins/catalog.json.gz");
+    fs::write(&cache, b"private-cache-failure").unwrap();
+    let message = reason(&target);
+    assert!(message.contains("Cannot verify catalog"), "{message}");
+    assert!(!message.contains("private-cache-failure"));
+    assert!(!message.contains("Reviewed package"));
+    assert_eq!(fs::read(&cache).unwrap(), b"private-cache-failure");
+    fs::remove_file(cache).unwrap();
+    assert!(reason(&target).contains("already enabled"));
     assert_eq!(fs::read(&index).unwrap(), bytes);
     let (_other, other) = library();
     assert!(reason(&other).contains("Package not installed"));
