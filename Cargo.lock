@@ -5623,6 +5623,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-codex-runtime-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "mercury-engine",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mercury-desktop"
 version = "0.5.0"
 dependencies = [
@@ -5791,6 +5804,7 @@ dependencies = [
  "futures-util",
  "mercury-a2a-plugin",
  "mercury-acp-plugin",
+ "mercury-codex-runtime-plugin",
  "mercury-discord-plugin",
  "mercury-engine",
  "mercury-gateway-core",
@@ -5798,6 +5812,7 @@ dependencies = [
  "mercury-kanban-plugin",
  "mercury-library",
  "mercury-local-prompt-history-plugin",
+ "mercury-management-plugin",
  "mercury-openai-plugin",
  "mercury-optimization-plugin",
  "mercury-pdf-plugin",
@@ -5907,6 +5922,7 @@ dependencies = [
  "serde_yaml",
  "tar",
  "tempfile",
+ "url",
  "windows-sys 0.61.2",
 ]
 
@@ -5922,6 +5938,19 @@ dependencies = [
  "tempfile",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mercury-management-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "mercury-engine",
+ "mercury-library",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

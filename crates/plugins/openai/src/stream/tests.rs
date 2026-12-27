@@ -138,6 +138,98 @@ async fn replay_gaps_ignore_partial_events_until_the_committed_suffix() {
 }
 
 #[tokio::test]
+async fn chat_finishes_partial_tool_updates_from_the_receipt() {
+    for answer in ["ready", "🔎 final answer"] {
+        let output = frames(
+            Protocol::Chat,
+            [
+                json!({"delta":"first🔎","segment_ends":[0,5,5]}),
+                json!({"gap":true,"delta":"ignore"}),
+                json!({"status":"completed","narration":["first","🔎 checking"],"text":answer}),
+            ],
+        )
+        .await;
+        assert_eq!(chunks(&output), ["first🔎", " checking", answer]);
+        assert!(completed(&output));
+    }
+
+    let settled = frames(
+        Protocol::Chat,
+        [
+            json!({"delta":"Checking"}),
+            json!({"status":"completed","segment_ends":[0],"narration":["Checking now"],"text":"Ready"}),
+        ],
+    )
+    .await;
+    assert_eq!(chunks(&settled), ["Checking", " now", "Ready"]);
+    assert!(completed(&settled));
+
+    let final_gap = frames(
+        Protocol::Chat,
+        [
+            json!({"delta":"first"}),
+            json!({"delta":"second🔎","segment_ends":[0,6]}),
+            json!({"gap":true,"status":"completed","narration":["first","second"],"text":"🔎 ready"}),
+        ],
+    )
+    .await;
+    assert_eq!(chunks(&final_gap), ["first", "second🔎", " ready"]);
+    assert!(completed(&final_gap));
+}
+
+#[tokio::test]
+async fn chat_keeps_the_final_prefix_when_an_update_was_held() {
+    // A held, whitespace-only update can appear in history without streaming.
+    let held = frames(
+        Protocol::Chat,
+        [
+            json!({"delta":"Ready"}),
+            json!({"status":"completed","narration":[" "],"text":"Ready"}),
+        ],
+    )
+    .await;
+    assert_eq!(chunks(&held), ["Ready"]);
+    assert!(completed(&held));
+
+    // Legacy Chat omits held narration even when later events evict the boundary.
+    let legacy = frames(
+        Protocol::Chat,
+        [
+            json!({"delta":"Ready"}),
+            json!({"gap":true,"status":"completed","text":"Ready"}),
+        ],
+    )
+    .await;
+    assert_eq!(chunks(&legacy), ["Ready"]);
+    assert!(completed(&legacy));
+
+    let steered = frames(
+        Protocol::Chat,
+        [
+            json!({"delta":"Checking"}),
+            json!({"segment_ends":[0],"status":"completed","text":"Ready"}),
+        ],
+    )
+    .await;
+    assert_eq!(chunks(&steered), ["Checking", "Ready"]);
+    assert!(completed(&steered));
+}
+
+#[tokio::test]
+async fn chat_rejects_a_rewritten_tool_update_even_if_the_answer_has_the_same_prefix() {
+    let changed = frames(
+        Protocol::Chat,
+        [
+            json!({"delta":"check"}),
+            json!({"gap":true,"status":"completed","narration":["different"],"text":"check done"}),
+        ],
+    )
+    .await;
+    assert_eq!(chunks(&changed), ["check"]);
+    assert_eq!(changed.last().unwrap()["error"]["type"], "server_error");
+}
+
+#[tokio::test]
 async fn tool_narration_is_separate_from_the_final_assistant_segment() {
     for protocol in BOTH {
         let output = frames(

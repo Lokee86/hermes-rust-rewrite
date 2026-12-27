@@ -27,6 +27,11 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+/// Optional local runtime adapters must respect the same backend as captured commands.
+pub fn uses_local_terminal(profile: &Path) -> bool {
+    crate::shell_exec::backend(profile) == "local"
+}
+
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const SUPERVISOR: &str = "none";

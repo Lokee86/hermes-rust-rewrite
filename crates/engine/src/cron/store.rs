@@ -739,17 +739,22 @@ impl Store {
         let page = self.inbox_page(limit, 0)?;
         Ok((page.items, page.unread_count))
     }
-    /// List a paginated slice of durable Inbox items newest-first so every retained item is reachable.
-    pub fn inbox_page(&self, limit: usize, offset: usize) -> Result<InboxPage> {
+    /// Read the retained local Inbox once so a desktop window spanning pages stays consistent.
+    pub fn inbox_snapshot(&self) -> Result<InboxPage> {
         let mut items = self.read()?.inbox;
         items.sort_by(|a, b| b.delivered_at.cmp(&a.delivered_at).then_with(|| b.id.cmp(&a.id)));
         let total_count = items.len();
         let unread_count = items.iter().filter(|item| item.unread).count();
-        let start = offset.min(total_count);
-        let take = limit.clamp(1, INBOX_LIST_MAX);
-        let page_items: Vec<InboxItem> = items.into_iter().skip(start).take(take).collect();
-        let next_offset = (start + page_items.len() < total_count).then_some(start + page_items.len());
-        Ok(InboxPage { items: page_items, unread_count, total_count, offset: start, next_offset })
+        Ok(InboxPage { items, unread_count, total_count, offset: 0, next_offset: None })
+    }
+    /// List a paginated slice of durable Inbox items newest-first so every retained item is reachable.
+    pub fn inbox_page(&self, limit: usize, offset: usize) -> Result<InboxPage> {
+        let mut page = self.inbox_snapshot()?;
+        page.offset = offset.min(page.total_count);
+        page.items = page.items.into_iter().skip(page.offset).take(limit.clamp(1, INBOX_LIST_MAX)).collect();
+        let end = page.offset + page.items.len();
+        page.next_offset = (end < page.total_count).then_some(end);
+        Ok(page)
     }
     /// Mark an Inbox item read or unread by item/run ID or its run's session ID.
     /// Returns `Ok(None)` when the item does not exist in this profile's Inbox.

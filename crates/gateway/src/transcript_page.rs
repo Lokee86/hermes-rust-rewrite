@@ -235,6 +235,36 @@ pub(crate) fn read(
     )
 }
 
+/// Native latest pages run newest first. Consume decimal cursors issued by older gateways
+/// once, then return an anchor for the next read. Oldest pages retain their offset contract.
+pub(super) fn stored(
+    history: &History,
+    authority: &Authority,
+    scope: Scope<'_>,
+    latest: bool,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<(Vec<Value>, Option<String>), &'static str> {
+    let (offset, before_cursor) = match cursor {
+        None => (0, None),
+        Some(text) => match text.parse::<usize>() {
+            Ok(offset) if offset <= message_count(history) => (offset, None),
+            Err(_) if latest => (0, Some(text)),
+            _ => return Err("cursor was not issued by this read"),
+        },
+    };
+    let request = Request { latest, limit, offset, before_cursor };
+    let (window, mut rows) = read(history, Some(authority), scope, request)
+        .map_err(|_| "cursor was not issued by this read")?;
+    let next = if latest {
+        rows.reverse();
+        window.next_cursor
+    } else {
+        window.has_more.then(|| window.end.to_string())
+    };
+    Ok((rows, next))
+}
+
 pub(super) fn hidden(history: &History, view: View) -> usize {
     match (view, history.active_summary()) {
         (View::Active, Some(summary)) => history.turns[..summary.through]

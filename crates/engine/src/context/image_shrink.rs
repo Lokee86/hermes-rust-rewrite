@@ -75,7 +75,9 @@ pub(crate) fn request_too_large_message(error: &anyhow::Error) -> String {
 }
 
 static BYTE_SIZE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b([0-9]+(?:\.[0-9]+)?)\s*(bytes?|kib|kb|mib|mb|gib|gb)\b").expect("byte size")
+    // Do not read the tail of a malformed grouping or decimal comma as a second size.
+    Regex::new(r"(?i)(?<![0-9][,.])\b((?:[1-9][0-9]{0,2}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)\s*(bytes?|kib|kb|mib|mb|gib|gb)\b")
+        .expect("byte size")
 });
 
 /// Parse a provider-declared request-body byte cap from an error message, or `None`.
@@ -85,7 +87,7 @@ static BYTE_SIZE: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) fn parse_payload_limit_bytes(message: &str) -> Option<usize> {
     let mut smallest: Option<usize> = None;
     for captured in BYTE_SIZE.captures_iter(message).flatten() {
-        let Some(value) = captured.get(1).and_then(|value| value.as_str().parse::<f64>().ok()) else { continue };
+        let Some(value) = captured.get(1).and_then(|value| value.as_str().replace(',', "").parse::<f64>().ok()) else { continue };
         let Some(unit) = captured.get(2).map(|value| value.as_str().to_ascii_lowercase()) else { continue };
         let multiplier = if unit.starts_with('g') {
             1024 * 1024 * 1024
@@ -589,6 +591,11 @@ mod tests {
             ("Request entity too large: max body size is 4194304 bytes", Some(4_194_304)),
             ("Content length 18900000 bytes exceeds limit of 10485760 bytes", Some(10_485_760)),
             ("18.5 MB exceeds 10 MB maximum", Some(10 * 1024 * 1024)),
+            ("Content length 18,900,000 bytes exceeds 10,485,760 bytes", Some(10_485_760)),
+            ("Body cap 1,5 MB", None),
+            ("Body cap 0,125 MB", None),
+            ("Body cap 1,024.5 KiB", Some(1_049_088)),
+            ("Body cap 1,23,456 KB", None),
             ("Body exceeds 4096 KB cap", Some(4096 * 1024)),
             ("Body cap 0.25 GB", Some(256 * 1024 * 1024)),
             ("lowercase 10 mb", Some(10 * 1024 * 1024)),
@@ -1473,7 +1480,7 @@ mod tests {
             json!({"role":"system","content":"prompt"}),
             json!({"role":"user","content":"x".repeat(70_000)}),
         ];
-        let error = anyhow::anyhow!("Request in excess of 70000 bytes");
+        let error = anyhow::anyhow!("Request in excess of 70,000 bytes");
         let step = body_cap_step(&mut cache, &mut messages, &route, &error, &mut attempts);
         assert!(matches!(step, BodyCapStep::SingleTurnTooLarge));
         assert_eq!(attempts, 0);

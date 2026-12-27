@@ -453,6 +453,16 @@ fn normal_tail_pairs_stay_in_order_and_a_missing_checkpoint_keeps_every_turn() {
 }
 
 #[test]
+fn a_reused_timing_id_cannot_extend_the_budget_during_compaction() {
+    let input = [
+        json!({"type":"reasoning_deadline","id":"rd","deadline":"2026-12-20T12:00:00Z"}),
+        item("sealed"),
+        json!({"type":"reasoning_deadline","id":"rd","deadline":"2026-12-21T12:00:00Z"}),
+    ];
+    assert!(shortened(&input).is_none());
+}
+
+#[test]
 fn checkpoint_replay_carries_timing_items_after_the_checkpoint() {
     let owner = provider("fixture");
     let mut body = initial();

@@ -749,7 +749,11 @@ pub(crate) mod inbound {
             });
             if settled {
                 state["text"] = json!(final_text(receipt, turn));
-                state["narration"] = json!(narration(turn));
+                // Legacy Chat retries held updates until a tool boundary and could
+                // suppress them entirely. Their saved indices do not identify live text.
+                if self.mode != Mode::Chat || !automation(Some(receipt)) {
+                    state["narration"] = json!(narration(turn));
+                }
                 state["tools"] = json!(completed_tools(turn));
             }
             Ok((state, receipt.turn_index))
