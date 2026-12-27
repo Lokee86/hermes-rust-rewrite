@@ -89,6 +89,100 @@ fn a_feed_document_is_read_from_a_path_or_a_fetched_url() {
 }
 
 #[test]
+fn a_malformed_feed_keeps_the_previous_profile_layer_and_omits_private_values() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    refresh(root, "alpha", &feed_file(root, &feed_document()), &Https).unwrap();
+    let installed = root.join(managed::REMOTE_DOCUMENT);
+    let before = fs::read(&installed).unwrap();
+    let bad = json!({"version":SECRET}).to_string();
+    let failed = refresh(root, "alpha", &feed_file(root, &bad), &Https).unwrap_err();
+    let diagnostic = format!("{failed:#}");
+    assert!(!diagnostic.contains(SECRET));
+    assert!(diagnostic.contains("not a valid JSON document"));
+    assert!(diagnostic.contains("line 1"));
+    assert_eq!(fs::read(&installed).unwrap(), before);
+}
+
+#[test]
+fn changing_a_damaged_remote_layer_omits_its_values_and_leaves_it_in_place() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let installed = root.join(managed::REMOTE_DOCUMENT);
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    let bad = json!({"enabled":SECRET,"origin":"local"}).to_string();
+    fs::write(&installed, &bad).unwrap();
+    let failed = set_enabled(root, "alpha", false).unwrap_err();
+    let diagnostic = format!("{failed:#}");
+    assert!(!diagnostic.contains(SECRET));
+    assert!(diagnostic.contains("Could not read the remote configuration"));
+    assert!(diagnostic.contains("line 1"));
+    assert_eq!(fs::read_to_string(&installed).unwrap(), bad);
+}
+
+#[test]
+fn feed_limits_apply_to_files_and_custom_fetchers_before_replacing_pins() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let mut body = feed_document();
+    // Keep the documented 16 MiB boundary independent of the implementation.
+    body.push_str(&" ".repeat(16_777_216 - body.len()));
+    let path = feed_file(root, &body);
+    refresh(root, "alpha", &path, &Https).unwrap();
+    let installed = root.join(managed::REMOTE_DOCUMENT);
+    let before = fs::read(&installed).unwrap();
+    body = body.replacen("alpha", "bravo", 1);
+    body.push(' ');
+    let oversized = feed_file(root, &body);
+    let refused = refresh(root, "alpha", &oversized, &Https).unwrap_err();
+    assert!(format!("{refused:#}").contains("too large"));
+    let refused = refresh(root, "alpha", "https://fleet.example/feed.json", &Static(body)).unwrap_err();
+    assert!(format!("{refused:#}").contains("too large"));
+    assert_eq!(fs::read(&installed).unwrap(), before);
+}
+
+#[test]
+fn the_reader_stops_after_the_first_excess_byte_and_keeps_failures_private() {
+    let mut input = std::io::repeat(b' ').take(MAX_FEED_BYTES as u64 + 2);
+    let error = feed_text(&mut input).unwrap_err();
+    assert!(error.to_string().contains("too large"));
+    assert_eq!(input.limit(), 1);
+    assert!(feed_text(&[0xff][..]).unwrap_err().to_string().contains("UTF-8"));
+
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other(SECRET))
+        }
+    }
+    let error = feed_text(Broken).unwrap_err();
+    assert!(!format!("{error:#}").contains(SECRET));
+}
+
+#[test]
+fn the_feed_client_bounds_a_response_without_a_content_length() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 2048];
+        let received = stream.read(&mut request).unwrap();
+        assert!(received > 0);
+        stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+        let mut body = std::io::repeat(b' ').take(MAX_FEED_BYTES as u64 + 1);
+        std::io::copy(&mut body, &mut stream).unwrap();
+    });
+    let result = Https.get(&format!("http://{address}/feed.json?key={SECRET}"));
+    // A client that returns without connecting leaves the peer in accept().
+    // Check the client outcome before waiting for a completed transfer.
+    let Err(error) = result else { panic!("An oversized response was accepted") };
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains("too large"));
+    assert!(!diagnostic.contains(SECRET));
+    peer.join().unwrap();
+}
+
+#[test]
 fn the_https_fetcher_reads_a_successful_body_and_refuses_an_error_status() {
     let body = feed_document();
     let url = serve("200 OK", Box::leak(body.clone().into_boxed_str()));

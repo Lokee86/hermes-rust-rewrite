@@ -111,6 +111,11 @@ preserves the operator's overrides exactly as the registry resolved them before 
 installed. `install` hands a feed-named distribution to the registry's own distribution
 installer.
 
+Fleet feeds are UTF-8 JSON documents up to 16 MiB. The limit applies to local files and
+response bodies, including downloads with no declared length. A failed refresh leaves the
+installed layer in place. For a JSON parse error, the command reports a line and column
+without printing the offending value.
+
 ## Reporting the effective setting and its source
 
 ```sh
