@@ -332,7 +332,10 @@ async fn expand_url(r: &Reference) -> Result<String, String> {
 fn page(r: &Reference, raw: String, html: bool) -> Result<String, String> {
     let mut text = if html { html_text(&raw) } else { raw };
     if text.trim().is_empty() { return Err("no content extracted".into()); }
-    if text.len() > MAX_URL_BYTES { let mut cut = MAX_URL_BYTES; while !text.is_char_boundary(cut) { cut -= 1; } text.truncate(cut); text.push_str("\n… (truncated)"); }
+    if text.len() > MAX_URL_BYTES {
+        text.truncate(text.floor_char_boundary(MAX_URL_BYTES));
+        text.push_str("\n… (truncated)");
+    }
     // The HTML formatter already trims normal whitespace. A leading indent can belong to <pre>.
     let body = if html { text.as_str() } else { text.trim() };
     Ok(format!("🌐 {} ({} tokens)\n{body}", r.raw, tokens(&text)))
@@ -577,6 +580,8 @@ mod tests {
         let limit = 400 * 1024;
         let whole = "x".repeat(limit);
         assert!(page(&whole, false).unwrap().ends_with(&format!("tokens)\n{whole}")), "a page at the limit is kept whole");
+        let prefix = "x".repeat(limit - 3);
+        assert!(page(&format!("{prefix}🦀"), false).unwrap().ends_with(&format!("{prefix}\n… (truncated)")));
         // The limit falls inside the two-byte character, so the cut moves back to its start.
         let kept = "x".repeat(limit - 1);
         for cut in [page(&format!("{kept}é tail"), false), page(&format!("<p>{kept}&eacute; tail</p>"), true)] {
