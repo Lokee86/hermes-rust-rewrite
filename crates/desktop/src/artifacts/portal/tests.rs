@@ -5,6 +5,66 @@ fn item(kind: Kind, value: &str) -> Artifact {
 }
 
 #[test]
+fn a_finished_turn_refreshes_only_its_own_pictures_and_keeps_the_open_image() {
+    use crate::artifacts::RefreshKind;
+    let mut page = State::default();
+    let updated = ["new".to_owned(), "rewritten".to_owned()].into_iter().collect();
+    let image = Picture { handle: image::Handle::from_rgba(1, 1, vec![0; 4]), width: 1, height: 1 };
+    page.thumbs.insert("new".into(), Load::Missing);
+    page.thumbs.insert("rewritten".into(), Load::Ready(image.clone()));
+    page.thumbs.insert("other".into(), Load::Missing);
+    page.full = Some(("other".into(), Some(Err("invalid image".into()))));
+    page.reload(RefreshKind::Turn, &updated);
+    assert!(!page.thumbs.contains_key("new") && !page.thumbs.contains_key("rewritten"));
+    assert!(page.thumbs.contains_key("other") && page.full.is_some());
+
+    page.full = Some(("new".into(), Some(Err("missing".into()))));
+    page.reload(RefreshKind::Turn, &updated);
+    assert!(page.full.is_none());
+
+    page.preview = Some("new".into());
+    page.full = Some(("new".into(), None));
+    page.reload(RefreshKind::Turn, &updated);
+    assert!(page.full.is_none());
+    page.preview = Some("rewritten".into());
+    page.full = Some(("rewritten".into(), Some(Ok(image))));
+    page.reload(RefreshKind::Turn, &updated);
+    assert!(matches!(page.full, Some((_, Some(Ok(_))))));
+    page.close();
+    assert!(page.full.is_none());
+    page.reload(RefreshKind::Explicit, &updated);
+    assert!(page.thumbs.is_empty() && page.full.is_none());
+}
+
+#[test]
+fn late_picture_decodes_cannot_replace_a_reopened_image() {
+    let id = "report.png".to_owned();
+    let index = model::Index { artifacts: vec![item(Kind::Image, &id)], ..Default::default() };
+    let mut library = Artifacts { index: Some(index.into()), ..Default::default() };
+    let _ = update(&mut library, Msg::View(id.clone()));
+    let _ = due(&mut library);
+    let old = library.portal.decode_generation;
+    library.portal.close();
+    library.portal.reload(crate::artifacts::RefreshKind::Turn, &[id.clone()].into_iter().collect());
+    let _ = update(&mut library, Msg::View(id.clone()));
+    let (thumbs, full) = due(&mut library);
+    assert_eq!(thumbs.len(), 1);
+    assert!(full.is_some());
+    let new = library.portal.decode_generation;
+    // An unrelated sync must still accept both outstanding requests.
+    let (thumbs, full) = due(&mut library);
+    assert!(thumbs.is_empty() && full.is_none());
+    assert_ne!(new, library.portal.decode_generation);
+    let image = Picture { handle: image::Handle::from_rgba(1, 1, vec![0; 4]), width: 1, height: 1 };
+    let _ = update(&mut library, Msg::Thumb(new, id.clone(), Ok(image.clone())));
+    let _ = update(&mut library, Msg::Full(new, id.clone(), Ok(image)));
+    let _ = update(&mut library, Msg::Thumb(old, id.clone(), Err("stale".into())));
+    let _ = update(&mut library, Msg::Full(old, id.clone(), Err("stale".into())));
+    assert!(matches!(library.portal.thumbs.get(&id), Some(Load::Ready(_))));
+    assert!(matches!(library.portal.full, Some((_, Some(Ok(_))))));
+}
+
+#[test]
 fn a_link_is_named_from_its_readable_slug_else_its_host_and_path() {
     assert_eq!(slug_title("https://example.com/guides/getting-started.html"), "Getting Started");
     // An identifier keeps its exact casing; a pure id segment is skipped for the one before it.

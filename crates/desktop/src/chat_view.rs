@@ -1523,6 +1523,7 @@ impl Mercury {
                         self.refresh_sessions();
                     }
                 }
+                let library = super::artifacts::on_snapshot(self, &history, was_running);
                 self.accept_snapshot(history);
                 let plugin= self.chat.sid.clone().map(|sid|self.dispatch_pending_plugin(&sid)).unwrap_or_else(Task::none);
                 if was_running && !self.running && let Some(sid) = self.chat.sid.clone()
@@ -1532,9 +1533,8 @@ impl Mercury {
                 }
                 let reply = if was_running && !self.running { self.read_finished_reply() } else { Task::none() };
                 let scroll = if self.follow_stream { self.schedule_chat_scroll_restore() } else { Task::none() };
-                followup = Task::batch([plugin, super::slash::refresh(self), reply, scroll]);
                 // A resume re-anchors the goal row, but only a read tells what the owner holds now.
-                followup = Task::batch([followup, self.refresh_goal()]);
+                followup = Task::batch([plugin, super::slash::refresh(self), reply, scroll, library, self.refresh_goal()]);
                 self.approvals = snapshot["prompts"]
                     .as_array()
                     .map(|v| v.iter().collect::<Vec<_>>())

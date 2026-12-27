@@ -185,6 +185,8 @@ Open **Settings → Keyboard Shortcuts** to view or customize the available bind
 
 In the composer, use the reference picker to include a file’s contents or a folder’s directory listing in your message. You can also browse into a directory to select a file. The picker quotes paths containing spaces so the complete name reaches the gateway.
 
+You can leave **Library** (called **Artifacts** in the other layout) open while a local reply finishes. New files from that turn appear automatically. To inspect a file, select it in the list. If you were already reading another file, its preview stays open.
+
 If a file has both staged and unstaged edits, open **Review**, select the file, and use **Staged** or **Unstaged** to inspect each change.
 
 ## Check a messaging connection
