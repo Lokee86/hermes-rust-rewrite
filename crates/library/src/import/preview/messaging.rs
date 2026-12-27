@@ -235,41 +235,124 @@ pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
     Ok(items)
 }
 
+/// Read-only evidence about a profile's catalog package, independent of any
+/// account, connection or sign-in state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MessagingPackageStatus {
+    CatalogError,
+    Unavailable,
+    AmbiguousCatalog,
+    IndexError,
+    Missing,
+    DuplicateInstall,
+    Unverified,
+    Enabled,
+    Disabled,
+}
+
+impl MessagingPackageStatus {
+    /// Only the three catalog integrations have package evidence. In particular,
+    /// Labs identifiers and arbitrary plugin names must never trigger a lookup.
+    pub fn package_key(id: &str) -> Option<&'static str> {
+        CATALOG.into_iter().map(|(key, ..)| key).find(|key| keys(key).any(|alias| alias == id))
+    }
+
+    /// This can hash the installed checkout. Call from a worker when rendering a UI.
+    pub fn inspect(root: &Path, id: &str) -> Option<Self> {
+        let key = Self::package_key(id)?;
+        let catalog = plugins::updates::catalog_for_review(root);
+        let installed = plugins::installed(root);
+        Some(package_status(root, key, &catalog, &installed))
+    }
+
+    fn import_note(self) -> &'static str {
+        match self {
+            Self::CatalogError => "Cannot verify catalog withdrawals or pins. Repair the catalog cache or update record before review.",
+            Self::Unavailable => "Package unavailable in this profile's catalog.",
+            Self::AmbiguousCatalog => "Multiple catalog entries for this package. Refresh the catalog before review.",
+            Self::IndexError => "Cannot verify the installed package index. Repair it before review.",
+            Self::Missing => "Package not installed in this profile.",
+            Self::DuplicateInstall => "Multiple installation records for this package. Repair the index before review.",
+            Self::Unverified => "Package unavailable for use. Check the catalog pin, provenance and profile policy.",
+            Self::Enabled => "Reviewed package already enabled. No messaging connection was restored.",
+            Self::Disabled => "Reviewed package installed and disabled. It stays disabled.",
+        }
+    }
+}
+
 fn package_status(
     root: &Path,
     key: &str,
     catalog: &Result<Vec<plugins::updates::Row>>,
     installed: &Result<Vec<plugins::Installed>>,
-) -> &'static str {
+) -> MessagingPackageStatus {
+    use MessagingPackageStatus as Status;
     let Ok(entries) = catalog else {
-        return "Cannot verify catalog withdrawals. Repair the update record before review.";
+        return Status::CatalogError;
     };
-    let Some(source) = entries
-        .iter()
-        .find(|entry| entry.name == key && entry.category == "platform")
+    let mut rows = entries.iter().filter(|entry| entry.name == key);
+    let first = rows.next();
+    if rows.next().is_some() {
+        return Status::AmbiguousCatalog;
+    }
+    let Some(source) = first
+        .filter(|entry| entry.category == "platform")
         .and_then(|entry| PluginSource::from_catalog(&entry.entry).ok())
     else {
-        return "Package unavailable in this profile's catalog.";
+        return Status::Unavailable;
     };
     let Ok(packages) = installed else {
-        return "Cannot verify the installed package index. Repair it before review.";
+        return Status::IndexError;
     };
     let mut matching = packages.iter().filter(|p| p.name == key);
     let Some(package) = matching.next() else {
-        return "Package not installed in this profile.";
+        return Status::Missing;
     };
     if matching.next().is_some() {
-        return "Multiple installation records for this package. Repair the index before review.";
+        return Status::DuplicateInstall;
     }
     if package.provenance.as_ref().map(|v| &v.source) != Some(&source)
         || plugins::provenance_status(root, package).state != ProvenanceState::Trusted
     {
-        return "Package unavailable for use. Check the catalog pin, provenance and profile policy.";
+        return Status::Unverified;
     }
-    if package.enabled {
-        "Reviewed package already enabled. No messaging connection was restored."
-    } else {
-        "Reviewed package installed and disabled. It stays disabled."
+    if package.enabled { Status::Enabled } else { Status::Disabled }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use MessagingPackageStatus as Package;
+
+    #[test]
+    fn package_review_is_limited_to_supported_catalog_keys_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, key) in [("lark", "feishu"), ("feishu", "feishu"), ("weixin", "weixin"), ("qqbot", "qqbot")] {
+            assert_eq!(Package::package_key(id), Some(key));
+            assert_eq!(Package::inspect(dir.path(), id), Some(Package::Missing));
+        }
+        for id in ["dingtalk", "wecom", "wecom_callback", "yuanbao", "telegram", "../feishu", ""] {
+            assert_eq!(Package::inspect(dir.path(), id), None);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn package_review_never_chooses_between_catalog_pins_by_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rows = plugins::updates::catalog(root);
+        let qq = rows.iter().find(|row| row.name == "qqbot").unwrap();
+        let other = rows.iter().find(|row| row.name == "weixin").unwrap();
+        let mut conflict = qq.clone();
+        conflict.entry.sha = "a".repeat(40);
+        let inspect = |rows| package_status(root, "qqbot", &Ok(rows), &Ok(vec![]));
+        assert_eq!(inspect(vec![qq.clone(), conflict.clone()]), Package::AmbiguousCatalog);
+        assert_eq!(inspect(vec![conflict, qq.clone()]), Package::AmbiguousCatalog);
+        assert_eq!(inspect(vec![other.clone(), qq.clone(), other.clone()]), Package::Missing);
+        let mut wrong_category = qq.clone();
+        wrong_category.category = "tools".into();
+        assert_eq!(inspect(vec![wrong_category]), Package::Unavailable);
     }
 }
 
@@ -296,7 +379,7 @@ pub(in crate::import) fn report(
             let index = installed.get_or_insert_with(|| plugins::installed(root));
             let status = package_status(root, key, entries, index);
             row.reason.push(' ');
-            row.reason.push_str(status);
+            row.reason.push_str(status.import_note());
         }
         pending.push(row);
     }

@@ -305,6 +305,7 @@ PUBLIC=ok
 
 #[test]
 fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() {
+    use crate::MessagingPackageStatus as Package;
     use mercury_engine::plugins::{Installed, PluginProvenance, PluginSource, updates};
     let source = tempfile::tempdir().unwrap();
     fs::write(
@@ -330,6 +331,7 @@ fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() 
     let index = root.join("plugins/installed.json");
     fs::write(&index, "invalid").unwrap();
     assert!(reason(&target).contains("Cannot verify"));
+    assert_eq!(Package::inspect(root, "lark"), Some(Package::IndexError));
     let row = updates::catalog(root)
         .into_iter()
         .find(|r| r.name == "feishu")
@@ -347,6 +349,9 @@ fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() 
         let bytes = serde_json::to_vec(&[&plugin]).unwrap();
         fs::write(&index, &bytes).unwrap();
         assert!(reason(&target).contains(expected));
+        let status = if enabled { Package::Enabled } else { Package::Disabled };
+        assert_eq!(Package::inspect(root, "feishu"), Some(status));
+        assert_eq!(Package::inspect(root, "lark"), Some(status));
         assert_eq!(fs::read(&index).unwrap(), bytes);
     }
     // A trusted first entry cannot resolve conflicting installation records.
@@ -357,6 +362,7 @@ fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() 
         fs::write(&index, &bytes).unwrap();
         let message = reason(&target);
         assert!(message.contains("Multiple installation records"), "{message}");
+        assert_eq!(Package::inspect(root, "lark"), Some(Package::DuplicateInstall));
         assert!(!message.contains("Reviewed package"));
         assert_eq!(fs::read(&index).unwrap(), bytes);
     }
@@ -372,6 +378,7 @@ fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() 
     fs::write(&status, "private-catalog-failure").unwrap();
     let message = reason(&target);
     assert!(message.contains("Cannot verify catalog withdrawals"), "{message}");
+    assert_eq!(Package::inspect(root, "feishu"), Some(Package::CatalogError));
     assert!(!message.contains("private-catalog-failure"));
     assert!(!message.contains("Reviewed package"));
     assert_eq!(fs::read_to_string(&status).unwrap(), "private-catalog-failure");
@@ -383,6 +390,7 @@ fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() 
     assert_eq!(fs::read(&index).unwrap(), bytes);
     let (_other, other) = library();
     assert!(reason(&other).contains("Package not installed"));
+    assert_eq!(Package::inspect(other.root(), "lark"), Some(Package::Missing));
     let mut previous = plugin.clone();
     previous.sha = "1".repeat(40);
     previous.provenance.as_mut().unwrap().source.commit = previous.sha.clone();
@@ -393,6 +401,7 @@ fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() 
     fs::write(&index, serde_json::to_vec(&[plugin]).unwrap()).unwrap();
     fs::write(checkout.join("changed"), "drift").unwrap();
     assert!(reason(&target).contains("Check the catalog pin"));
+    assert_eq!(Package::inspect(root, "feishu"), Some(Package::Unverified));
     updates::save_status(
         root,
         &updates::Status {
@@ -405,6 +414,7 @@ fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() 
     )
     .unwrap();
     assert!(reason(&target).contains("Package unavailable in this profile's catalog"));
+    assert_eq!(Package::inspect(root, "lark"), Some(Package::Unavailable));
 }
 
 #[test]
