@@ -50,6 +50,7 @@ impl Field {
 
 #[derive(Clone, Copy, Default)]
 struct View {
+    main: bool,
     clip: Option<Rectangle>,
     scroll: Vector,
 }
@@ -74,6 +75,7 @@ pub(crate) struct Read {
     next_live: Option<&'static str>,
     dialog: bool,
     anonymous: usize,
+    preceding_label: Option<usize>,
     used: std::collections::HashSet<NodeId>,
     nodes: Vec<(NodeId, Node)>,
     focus: NodeId,
@@ -102,6 +104,7 @@ impl Read {
             next_live: None,
             dialog: false,
             anonymous: 0,
+            preceding_label: None,
             used: Default::default(),
             nodes: Vec::new(),
             focus: ROOT,
@@ -133,7 +136,14 @@ impl Read {
             if matches!(node.role(), Role::TextInput | Role::MultilineTextInput)
                 && let Some(value) = node.value()
             {
-                output.set_children(super::text::append(*id, value, &mut nodes));
+                let runs = super::text::append(*id, value, &mut nodes);
+                // AT-SPI has no text interface without runs. In that case only,
+                // give it the same visible, unmasked value as a non-live description.
+                #[cfg(target_os = "linux")]
+                if runs.is_empty() {
+                    output.set_description(value);
+                }
+                output.set_children(runs);
             }
             nodes.push((*id, output));
         }
@@ -147,17 +157,30 @@ impl Read {
 
     // Preserve unchanged labels when a banner is inserted. Separate modal layers,
     // disambiguate identical siblings, and reserve low IDs for known inputs.
-    fn push(&mut self, mut node: Node, bounds: Rectangle, key: impl std::hash::Hash) -> NodeId {
+    fn unique_id(&mut self, role: Role, key: impl std::hash::Hash) -> NodeId {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hasher = DefaultHasher::new();
-        (self.dialog, node.role() as u8, key).hash(&mut hasher);
+        (self.dialog, role as u8, key).hash(&mut hasher);
         let mut id = NodeId(hasher.finish() | (1 << 63));
         while !self.used.insert(id) {
             id.0 = id.0.wrapping_add(1) | (1 << 63);
         }
+        id
+    }
+
+    fn push(&mut self, mut node: Node, bounds: Rectangle, key: impl std::hash::Hash) {
+        let id = self.unique_id(node.role(), key);
         node.set_bounds(self.rect(bounds));
         self.nodes.push((id, node));
-        id
+    }
+
+    // Key an input's label by the field, even when another label has the
+    // same text. Changing or removing the neighbour must not break the link.
+    fn input_label(&mut self, index: usize, key: impl std::hash::Hash) -> NodeId {
+        self.used.remove(&self.nodes[index].0);
+        let label = self.unique_id(Role::Label, ("field-label", key));
+        self.nodes[index].0 = label;
+        label
     }
 }
 
@@ -184,6 +207,7 @@ impl Operation for Read {
         if marker(id, MAIN) {
             self.root = Some(bounds);
             self.next = Some(View {
+                main: true,
                 clip: Some(bounds),
                 ..Default::default()
             });
@@ -194,6 +218,7 @@ impl Operation for Read {
             self.dialog = true;
             self.used.clear();
             self.anonymous = 0;
+            self.preceding_label = None;
             self.next_live = Some(FRONT);
         } else if self.view.clip.is_some() && id.is_some() {
             self.next_live = [STATUS, RECOVERY, OPENING, APPROVAL, ATTACHMENT, ADDING]
@@ -211,6 +236,7 @@ impl Operation for Read {
         _: &mut dyn Scrollable,
     ) {
         self.next = Some(View {
+            main: self.view.main,
             clip: self.view.visible(bounds),
             // Iced passes the original child layout to operate(), unlike draw().
             scroll: self.view.scroll + offset,
@@ -218,6 +244,7 @@ impl Operation for Read {
     }
 
     fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+        self.preceding_label = None;
         let label = text.trim();
         if label.is_empty()
             || label
@@ -253,6 +280,9 @@ impl Operation for Read {
                 return;
             }
         }
+        if node.role() == Role::Label && live.is_none() {
+            self.preceding_label = Some(self.nodes.len());
+        }
         if node.role() == Role::Label && id.is_some() {
             self.push(node, bounds, ("widget", id));
         } else {
@@ -262,15 +292,20 @@ impl Operation for Read {
     }
 
     fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+        if !self.view.main {
+            return;
+        }
+        let preceding = self.preceding_label.take();
         // Count even the clipped and unfocused neighbours. Adjacent anonymous
         // controls can share a label, but Tab must still change their identity.
         if id.is_none() {
             self.anonymous += 1;
         }
-        let Some(bounds) = self.view.visible(bounds) else {
-            return;
-        };
         let focused = state.is_focused();
+        let bounds = self.view.visible(bounds);
+        if bounds.is_none() && !focused {
+            return;
+        }
         if let Some(index) = self.fields.entries.iter().position(|f| Some(&f.id) == id) {
             // Known inputs keep the same IDs when banners appear or fields scroll out of view.
             let field_id = NodeId(2 + 2 * index as u64);
@@ -282,13 +317,20 @@ impl Operation for Read {
             // AT-SPI must refuse SetTextContents. Keyboard edits still go through iced.
             node.set_read_only();
             node.set_label(field.label);
+            if focused {
+                self.focus = field_id;
+            }
+            // Scrolling a focused field away does not move keyboard focus.
+            // Keep its identity, never its offscreen contents or announcements.
+            let Some(bounds) = bounds else {
+                node.set_hidden();
+                self.nodes.push((field_id, node));
+                return;
+            };
             if let Some(value) = &field.value {
                 node.set_value(value.as_str());
             }
             node.set_bounds(self.rect(bounds));
-            if focused {
-                self.focus = field_id;
-            }
             if let Some(text) = &field.description {
                 let detail = NodeId(field_id.0 + 1);
                 let mut status = Node::new(Role::Label);
@@ -298,20 +340,26 @@ impl Operation for Read {
                 self.nodes.push((detail, status));
             }
             self.nodes.push((field_id, node));
-        } else if focused {
-            // Unknown inputs never expose their value. Keep focus identity separate from labels.
-            let mut node = Node::new(Role::TextInput);
-            node.set_read_only();
-            let label = self
-                .nodes
-                .last()
-                .filter(|(_, n)| n.role() == Role::Label)
-                .map(|(k, _)| *k);
-            if let Some(key) = label {
-                node.push_labelled_by(key);
+        } else {
+            let key = (id, id.is_none().then_some(self.anonymous));
+            let label = preceding
+                .filter(|_| bounds.is_some())
+                .map(|i| self.input_label(i, key));
+            if focused {
+                // Unknown inputs never expose their value.
+                let mut node = Node::new(Role::TextInput);
+                node.set_read_only();
+                if let Some(label) = label {
+                    node.push_labelled_by(label);
+                }
+                if let Some(bounds) = bounds {
+                    node.set_bounds(self.rect(bounds));
+                } else {
+                    node.set_hidden();
+                }
+                self.focus = self.unique_id(node.role(), key);
+                self.nodes.push((self.focus, node));
             }
-            let ordinal = id.is_none().then_some(self.anonymous);
-            self.focus = self.push(node, bounds, (id, ordinal));
         }
     }
 

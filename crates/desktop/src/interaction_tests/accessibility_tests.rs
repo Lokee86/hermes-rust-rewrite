@@ -857,3 +857,110 @@ fn secondary_viewport_events_do_not_invalidate_the_main_window_read() {
         ));
     });
 }
+
+#[test]
+fn a_repeated_label_stays_with_its_input_when_the_neighbour_changes() {
+    isolated_ui_test(|| {
+        let app = chat();
+        let frame = |first: &'static str| {
+            let view = column![
+                text(first),
+                text("Same"),
+                text_input("", "private")
+                    .id("owner")
+                    .on_input(Message::BaseUrl)
+            ];
+            project(&app, container(view).id(MAIN).into(), "owner").unwrap()
+        };
+        let before = frame("Same");
+        let label = focused(&before).labelled_by();
+        assert_eq!(label.len(), 1);
+        assert_eq!(
+            before
+                .nodes
+                .iter()
+                .rfind(|(_, n)| n.value() == Some("Same"))
+                .unwrap()
+                .0,
+            label[0]
+        );
+        for after in [frame("Other"), frame("")] {
+            assert_eq!(after.focus, before.focus);
+            assert_eq!(focused(&after).labelled_by(), label);
+            assert_eq!(
+                after
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == label[0])
+                    .unwrap()
+                    .1
+                    .value(),
+                Some("Same")
+            );
+        }
+    });
+}
+
+#[test]
+fn scrolling_a_focused_field_out_of_view_keeps_its_id_but_no_contents() {
+    use iced::advanced::widget::operation::scrollable::{AbsoluteOffset, scroll_to};
+    isolated_ui_test(|| {
+        let app = chat();
+        for id in [COMPOSER_ID, "unknown"] {
+            let view = || {
+                let form = iced::widget::scrollable(column![
+                    text("Field"),
+                    text_input("", "private").id(id).on_input(Message::BaseUrl),
+                    text("Footer").height(250),
+                ])
+                .id("form")
+                .width(300)
+                .height(70);
+                container(form).id(MAIN).into()
+            };
+            let before = project(&app, view(), id).unwrap();
+            assert!(focused(&before).bounds().is_some());
+            let mut op = scroll_to(
+                Id::new("form"),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(160.),
+                },
+            );
+            let hidden = project_after(&app, view(), id, Some(&mut op)).unwrap();
+            assert_eq!(hidden.focus, before.focus);
+            let field = focused(&hidden);
+            assert!(field.is_hidden() && field.bounds().is_none());
+            assert!(field.children().is_empty() && field.described_by().is_empty());
+            assert!(field.value().is_none() && field.description().is_none());
+            assert!(!format!("{hidden:?}").contains("深蓝色 draft"));
+            assert!(!format!("{hidden:?}").contains("private"));
+            let after = project(&app, view(), id).unwrap();
+            assert_eq!(after.focus, before.focus);
+            assert!(!focused(&after).is_hidden());
+        }
+    });
+}
+
+#[test]
+fn a_draft_without_representable_text_ranges_remains_readable_without_announcing_it() {
+    isolated_ui_test(|| {
+        let mut app = chat();
+        let draft = format!("first\na{}", "\u{301}".repeat(180));
+        app.composer = text_editor::Content::with_text(&draft);
+        let tree = window(&app, COMPOSER_ID);
+        let node = focused(&tree);
+        assert_eq!(node.value(), Some(draft.as_str()));
+        assert!(node.children().is_empty() && !node.described_by().is_empty());
+        assert!(!announced(&tree, &draft));
+        assert_eq!(
+            node.description(),
+            cfg!(target_os = "linux").then_some(draft.as_str())
+        );
+        app.composer = text_editor::Content::with_text("短");
+        let recovered = window(&app, COMPOSER_ID);
+        assert_eq!(tree.focus, recovered.focus);
+        assert!(!focused(&recovered).children().is_empty());
+        assert!(focused(&recovered).description().is_none());
+    });
+}
