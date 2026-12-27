@@ -14,7 +14,7 @@ use iced::{Point, advanced::widget::Id};
 use iced_runtime::{UserInterface, user_interface::Cache};
 
 fn project(app: &Mercury, view: Element<'_, Message>, focus: &'static str) -> Option<TreeUpdate> {
-    project_after(app, view, focus, None)
+    project_after(app, view, focus, None, Some(app.reader_fields()))
 }
 
 fn project_after(
@@ -22,6 +22,7 @@ fn project_after(
     view: Element<'_, Message>,
     focus: &'static str,
     scroll: Option<&mut dyn iced_core::widget::Operation>,
+    fields: Option<crate::accessibility::Fields>,
 ) -> Option<TreeUpdate> {
     let mut render = block_on(iced::Renderer::new(
         crate::appearance::UI_FONT,
@@ -35,13 +36,23 @@ fn project_after(
         ui.operate(&render, scroll);
     }
     let id = app.webview.window.unwrap();
-    let mut read = Read::new(id, 1.5, Point::ORIGIN, app.reader_fields().into());
+    let mut read = Read::new(id, 1.5, Point::ORIGIN, fields);
     ui.operate(&render, &mut read);
     read.tree()
 }
 
 pub(crate) fn window(app: &Mercury, focus: &'static str) -> TreeUpdate {
-    let tree = project(app, app.view_window(app.webview.window.unwrap()), focus).unwrap();
+    // Only synthetic subtrees need injected fields. Exercise the same
+    // lazy capture as a real reader when projecting a complete window.
+    crate::accessibility::simulate_reader();
+    let tree = project_after(
+        app,
+        app.view_window(app.webview.window.unwrap()),
+        focus,
+        None,
+        None,
+    )
+    .unwrap();
     let ids: std::collections::HashSet<_> = tree.nodes.iter().map(|(id, _)| *id).collect();
     assert_eq!(ids.len(), tree.nodes.len());
     assert!(ids.contains(&tree.focus));
@@ -201,7 +212,7 @@ fn approval_and_error_are_live_but_the_tool_arguments_and_draft_are_not() {
             panic!("missing chat scroll operation")
         };
         let view = app.view_window(app.webview.window.unwrap());
-        let tree = project_after(&app, view, COMPOSER_ID, Some(scroll.as_mut())).unwrap();
+        let tree = project_after(&app, view, COMPOSER_ID, Some(scroll.as_mut()), None).unwrap();
         assert!(announced(&tree, tr("Approval required")));
         assert!(announced(&tree, "Fixture disconnected"));
         assert!(!format!("{tree:?}").contains("fixture-0-prompt"));
@@ -395,7 +406,7 @@ fn keyboard_focus_distinguishes_endpoint_fields_without_exposing_keys() {
             (Role::PasswordInput, "API key"),
             (Role::TextInput, "Model ID"),
         ] {
-            let mut pass = Read::new(id, 1., Point::ORIGIN, app.reader_fields().into());
+            let mut pass = Read::new(id, 1., Point::ORIGIN, None);
             ui.operate(&renderer, &mut pass);
             let tree = pass.tree().unwrap();
             assert_eq!(focused(&tree).label(), Some(tr(name)));
@@ -735,8 +746,16 @@ fn only_visible_rows_survive_a_real_iced_scroll_with_scaled_bounds() {
         .id("entries")
         .height(60)
         .width(200);
-        let view: Element<'_, Message> = container(list).id(MAIN).into();
+        let reads = std::cell::Cell::new(0);
+        let fields = crate::accessibility::fields(|| {
+            reads.set(reads.get() + 1);
+            (1., app.reader_fields())
+        });
+        let view: Element<'_, Message> = container(iced::widget::stack![fields, list])
+            .id(MAIN)
+            .into();
         let mut ui = UserInterface::build(view, Size::new(200., 60.), Cache::new(), &mut renderer);
+        ui.operate(&renderer, &mut focusable::focus(Id::new("other")));
         ui.operate(
             &renderer,
             &mut scroll_to(
@@ -747,13 +766,14 @@ fn only_visible_rows_survive_a_real_iced_scroll_with_scaled_bounds() {
                 },
             ),
         );
-        let mut read = Read::new(
-            app.webview.window.unwrap(),
-            1.5,
-            Point::ORIGIN,
-            app.reader_fields().into(),
+        assert_eq!(
+            reads.get(),
+            0,
+            "layout, focus and scroll must not copy the draft"
         );
+        let mut read = Read::new(app.webview.window.unwrap(), 1.5, Point::ORIGIN, None);
         ui.operate(&renderer, &mut read);
+        assert_eq!(reads.get(), 1);
         let tree = read.tree().unwrap();
         let rows: Vec<_> = tree
             .nodes
@@ -1028,7 +1048,8 @@ fn scrolling_a_focused_field_out_of_view_keeps_its_id_but_no_contents() {
                     y: Some(160.),
                 },
             );
-            let hidden = project_after(&app, view(), id, Some(&mut op)).unwrap();
+            let hidden =
+                project_after(&app, view(), id, Some(&mut op), Some(app.reader_fields())).unwrap();
             assert_eq!(hidden.focus, before.focus);
             let field = focused(&hidden);
             assert!(field.is_hidden() && field.bounds().is_none());
