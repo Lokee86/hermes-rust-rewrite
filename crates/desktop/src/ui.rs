@@ -73,7 +73,21 @@ impl Palette {
     /// The foreground at `alpha` over the page background, resolved to an opaque colour: iced
     /// blends translucent colours in linear light, so CSS's sRGB ink ladder would read too bright.
     pub fn ink(&self, alpha: f32) -> Color { appearance::srgb_mix(self.background, self.foreground, alpha) }
+    fn notice_ink(&self, error: bool) -> Color {
+        shell_art::small_text(if error { hex(0xcf222e) } else { self.muted }, self.background)
+    }
 }
+#[cfg(test)]
+#[test]
+fn notices_use_the_error_or_muted_ink_adjusted_for_their_panel() {
+    for background in [Color::BLACK, Color::WHITE] {
+        let p = Palette { background, muted: hex(0x888888), ..palette(false) };
+        assert_eq!(p.notice_ink(true), shell_art::small_text(hex(0xcf222e), background));
+        assert_eq!(p.notice_ink(false), shell_art::small_text(p.muted, background));
+        assert_ne!(p.notice_ink(true), p.notice_ink(false));
+    }
+}
+
 const fn hex(value: u32) -> Color {
     Color::from_rgb(((value >> 16) & 255) as f32 / 255.0, ((value >> 8) & 255) as f32 / 255.0, (value & 255) as f32 / 255.0)
 }
@@ -1037,7 +1051,7 @@ impl Mercury {
 
     pub(super) fn banner_view<'a>(&self, banner: &'a Banner) -> Element<'a, Message> {
         let p = palette(self.dark);
-        let mut actions = row![text(&banner.text).size(12).color(if banner.error { hex(0xcf222e) } else { p.muted }).width(Fill)];
+        let mut actions = row![text(&banner.text).size(12).color(p.notice_ink(banner.error)).width(Fill)];
         if let Some(undo) = crate::archive_undo::available(self) {
             actions = actions.push(button(text(tr("Undo")).size(12))
                 .on_press(Message::UndoArchive(undo.token.clone())).style(quiet_button));
@@ -1051,7 +1065,7 @@ impl Mercury {
     /// the generic banner, so a startup error and the notice can show together.
     fn recovery_notice_view<'a>(&self, notice: &'a str) -> Element<'a, Message> {
         let p = palette(self.dark);
-        container(row![text(notice).size(12).color(p.muted).width(Fill),
+        container(row![text(notice).size(12).color(p.notice_ink(false)).width(Fill),
             icon_button("close", tr("Dismiss"), Message::DismissRecovery, p)]
             .spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
             .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
@@ -1238,7 +1252,10 @@ impl Mercury {
                     turn_block = turn_block.push(text(tr("Continuing…")).size(11).color(p.muted));
                 }
                 Status::Interrupted => turn_block = turn_block.push(text(tr("Stopped. Partial response saved.")).size(11).color(p.muted)),
-                Status::Failed(reason) => turn_block = turn_block.push(container(column![text(reason).size(12).color(hex(0xcf222e)), text(tr("Send a follow-up to try again.")).size(11).color(p.muted)].spacing(5)).padding([8, 12])),
+                Status::Failed(reason) => turn_block = turn_block.push(container(column![
+                    text(reason).size(12).color(p.notice_ink(true)),
+                    text(tr("Send a follow-up to try again.")).size(11).color(p.notice_ink(false)),
+                ].spacing(5)).padding([8, 12]).style(move |_| panel(p.background, 8.0, None))),
                 _ => {},
             }
             messages = messages.push(container(turn_block).id(super::chat_scroll::turn_id(hud, turn_index)).width(Fill));

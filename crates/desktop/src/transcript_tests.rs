@@ -26,6 +26,20 @@ fn conversation(count: usize) -> History {
 }
 
 #[test]
+fn failed_turn_shows_the_reason_and_how_to_retry() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.history = conversation(1);
+        let hint = tr("Send a follow-up to try again.");
+        assert!(!element_texts(app.transcript(false)).iter().any(|text| text == hint));
+        app.history.turns[0].status = Status::Failed("Provider unavailable".into());
+        let visible = element_texts(app.transcript(false));
+        assert!(visible.iter().any(|text| text == "Provider unavailable"));
+        assert!(visible.iter().any(|text| text == hint));
+    });
+}
+
+#[test]
 fn opening_a_long_chat_only_lays_out_recent_turns() {
     isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();

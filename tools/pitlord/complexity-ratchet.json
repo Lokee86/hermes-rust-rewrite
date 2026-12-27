@@ -27,7 +27,7 @@
     "crates/desktop/src/models.rs#model_rows": 29,
     "crates/desktop/src/models.rs#models_update": 96,
     "crates/desktop/src/pets.rs#update": 58,
-    "crates/desktop/src/portal_shell.rs#portal_sidebar": 35,
+    "crates/desktop/src/portal_shell.rs#portal_sidebar": 34,
     "crates/desktop/src/profile_settings.rs#update_other": 54,
     "crates/desktop/src/profile_settings.rs#view": 43,
     "crates/desktop/src/profiles.rs#update": 62,
