@@ -1942,3 +1942,5 @@ fn a_clone_that_git_refuses_is_an_error() {
 
 #[path = "tests/bundles.rs"]
 mod bundles;
+#[path = "tests/settings.rs"]
+mod settings;
