@@ -307,3 +307,12 @@ fn a_pin_under_an_absent_container_keeps_a_sibling_edit_made_in_the_same_save() 
     assert_eq!(stored["warlock"]["enabled"], json!(false), "the pinned field is not stored as the pin's value");
     assert!(ProfileSettings::load(home.path()).unwrap().warlock.unwrap().enabled, "the pin still decides the effective value");
 }
+
+#[test]
+fn a_feed_origin_is_named_by_its_http_origin_only() {
+    assert_eq!(source_label("https://user:secret@fleet.example/org/key?q=test#token"), "https://fleet.example");
+    assert_eq!(source_label("http://127.0.0.1:8080/feed.json?key=secret"), "http://127.0.0.1:8080");
+    assert_eq!(source_label("/srv/feeds/fleet.json"), "/srv/feeds/fleet.json", "a local feed keeps its path");
+    assert_eq!(source_label("ftp://private.example/feed"), "remote source", "a scheme that is not http keeps no origin");
+    assert_eq!(source_label("https://[invalid"), "remote source", "an unparseable origin stays private");
+}
