@@ -312,6 +312,8 @@ In **Capabilities › Plugins**, open a plugin review and choose **Check compati
 
 The desktop checks the catalog at launch and the gateway checks daily. Automatic updates require matching provenance and a reviewed catalog pin for the same repository and subdirectory. A failed update keeps the installed copy. Disabled plugins stay disabled. A withdrawn package stays installed and stops receiving updates.
 
+A new profile can review messaging packages against the bundled catalog. If a saved catalog or withdrawal record is damaged, the Plugins page can still show bundled entries. Import review cannot confirm a package from that fallback. Refresh the catalog in this profile and repeat the review. A cache from an older release must include platform restrictions.
+
 In **Messaging**, Feishu / Lark, Weixin / WeChat and QQ Bot point to catalog packages. Review each package and authorize it again in the destination profile where supported. These entries provide no native connection. Mercury skips upstream Labs settings and credentials for DingTalk, WeCom and Yuanbao. See [migration limits](../docs/limits.md#boundaries-that-affect-operators).
 
 Reinstall a legacy plugin from a reviewed catalog pin to record its evidence. Back up any local source edits before reinstalling a drifted plugin. If a package moves to a new repository or subdirectory, review the new source and uninstall the old package before installing from the new pin.
