@@ -8,6 +8,8 @@ use super::chat_scroll::Direction;
 use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
     widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
+pub(super) const REPAIR_INPUT: &str = "mercury-workspace-destination";
+
 mod remote_inbox {
     use super::{Element, Fill, button, column, container, row, scrollable, text, tr};
     use crate::remote::inbox::{Action, Inbox};
@@ -229,6 +231,7 @@ impl Mercury {
                 key,
                 Field::named(settings::PROVIDER_MODEL_INPUT, tr("Model ID")),
                 Field::named(models::MODEL_ID_INPUT, tr("Custom model ID")),
+                Field::named(REPAIR_INPUT, tr("Destination folder on the chat’s machine")),
             ],
         }
     }
@@ -996,7 +999,7 @@ impl Mercury {
             body = body.push(container(scrollable(choices)).max_height(96));
         }
         let mut path = text_input(tr("Destination folder on the chat’s machine"), &state.path)
-            .size(13).padding(8).style(field_input);
+            .id(REPAIR_INPUT).size(13).padding(8).style(field_input);
         if enabled { path = path.on_input(move |value| workspace(Event::Path(epoch, value))); }
         let mut actions = row![path].spacing(6).align_y(Alignment::Center);
         if !remote {
@@ -1005,7 +1008,8 @@ impl Mercury {
         }
         let apply = button(text(tr("Move chat")).size(12)).style(primary_button)
             .on_press_maybe((enabled && !state.path.trim().is_empty()).then(|| workspace(Event::Move(epoch))));
-        let content = body.push(actions.push(apply));
+        // Refreshing the suggested folders must not replace the editable path.
+        let content = column![body, actions.push(apply)].spacing(6);
         Some(container(content).padding(12).width(Fill)
             .style(move |_| panel(p.card, 8.0, Some(p.border))).into())
     }
@@ -1013,8 +1017,8 @@ impl Mercury {
     fn chat(&self) -> Element<'_, Message> {
         // Iced keeps focus and input method state by child position. Give notices and
         // controls stable slots so inserting a row never replaces the editor or transcript.
-        let notices = column![].extend(self.banner.as_ref().map(|banner| self.banner_view(banner)))
-            .extend(self.workspace_repair_bar());
+        let banner = column![].extend(self.banner.as_ref().map(|banner| self.banner_view(banner)));
+        let notices = column![banner].extend(self.workspace_repair_bar());
         #[cfg(feature = "onboarding-guide")]
         let notices = notices.extend(onboarding::guide_panel(self));
         let mut stage = column![notices].height(Fill);
