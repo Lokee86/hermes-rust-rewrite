@@ -134,7 +134,7 @@
     "crates/gateway/src/owner/cli/telegram.rs#run": 53,
     "crates/gateway/src/owner/migration.rs#migrate": 64,
     "crates/gateway/src/owner/migration.rs#plan_copy": 26,
-    "crates/gateway/src/owner/mod.rs#control_reply": 41,
+    "crates/gateway/src/owner/mod.rs#control_reply": 40,
     "crates/gateway/src/peer_routes.rs#transfer_route": 38,
     "crates/gateway/src/provider.rs#apply": 30,
     "crates/gateway/src/python_memory.rs#drain_python_session": 34,

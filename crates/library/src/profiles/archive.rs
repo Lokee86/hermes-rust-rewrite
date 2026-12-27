@@ -12,7 +12,15 @@ use std::{
 
 const WORKSPACES: &str = "profile-export-workspaces";
 
-fn desktop_state(name: &std::ffi::OsStr) -> bool {
+// Restart receipts identify the gateway installation and its local profile path.
+pub(super) const RESTART_FILES: [&str; 4] = [
+    "gateway-restarts.sqlite3",
+    "gateway-restarts.sqlite3-journal",
+    "gateway-restarts.sqlite3-wal",
+    "gateway-restarts.sqlite3-shm",
+];
+
+fn device_state(name: &std::ffi::OsStr) -> bool {
     [
         "mercury-handoffs",
         "mercury-handoff.lock",
@@ -23,17 +31,18 @@ fn desktop_state(name: &std::ffi::OsStr) -> bool {
     ]
     .iter()
     .any(|local| name.eq_ignore_ascii_case(local))
+        || RESTART_FILES.iter().any(|local| name == *local)
 }
 
 /// Mirror the profile registries visited during restore. Never drop a project
-/// file just because it shares a name with a desktop file.
-pub(super) fn desktop_entry(member: &Path) -> bool {
+/// file just because it shares a name with a device-local file.
+pub(super) fn device_entry(member: &Path) -> bool {
     fn profile_root(path: &Path) -> bool {
         path.as_os_str().is_empty()
             || (mercury_engine::profile_home::is_named_home(path)
                 && path.ancestors().nth(2).is_some_and(profile_root))
     }
-    member.file_name().is_some_and(desktop_state) && member.parent().is_some_and(profile_root)
+    member.file_name().is_some_and(device_state) && member.parent().is_some_and(profile_root)
 }
 
 /// Old archives may carry queued links or opt-in state from another device.
@@ -41,7 +50,7 @@ pub(super) fn remove_device_state(home: &Path, top_level: bool) -> Result<()> {
     for entry in fs::read_dir(home)? {
         let entry = entry?;
         let name = entry.file_name();
-        if desktop_state(&name) || (top_level && super::is_migration_store(&name)) {
+        if device_state(&name) || (top_level && super::is_migration_store(&name)) {
             if entry.file_type()?.is_dir() {
                 fs::remove_dir_all(entry.path())?;
             } else {
@@ -514,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_handoffs_stay_on_the_device_that_received_them() {
+    fn desktop_handoffs_and_gateway_restarts_stay_on_their_device() {
         use std::process::Command;
         let source = tempfile::tempdir().unwrap();
         let receiver = tempfile::tempdir().unwrap();
@@ -526,6 +535,10 @@ mod tests {
             "mercury-handoff.lock",
             "desktop-running.json",
             "desktop-recovery.json",
+            "gateway-restarts.sqlite3",
+            "gateway-restarts.sqlite3-journal",
+            "gateway-restarts.sqlite3-wal",
+            "gateway-restarts.sqlite3-shm",
             ".mercury-prompt-recall",
             ".mercury-prompt-recall.lock",
         ];

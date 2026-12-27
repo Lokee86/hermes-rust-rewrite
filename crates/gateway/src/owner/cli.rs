@@ -3,12 +3,13 @@ mod chat;
 mod client;
 mod import_sessions;
 mod operator;
+mod service;
 mod skills;
 mod profile;
 mod telegram;
 mod password;
 
-use super::{default_dir, discover, migration::existing_dir, serve_control, transport};
+use super::{default_dir, discover, migration::existing_dir, restart, serve_managed, transport};
 use crate::{Gateway, GatewayConfig, GatewayHost, TlsConfig};
 use anyhow::{Context, Result, bail, ensure};
 use mercury_engine::{Config, language::Language};
@@ -109,6 +110,7 @@ fn help(language: Language) -> String {
         language.select("Use ", "网关管理：", "閘道管理："),
         "mercury-gateway [gateway] admin --help",
         language.select(" for owner administration.", "", ""),
+        "\nmercury-gateway gateway run --supervised systemd|launchd --data-dir PATH\nmercury-gateway gateway service --help\nmercury-gateway gateway restart|restart-result --data-dir PATH --session ID",
     ].concat()
 }
 
@@ -119,6 +121,7 @@ enum Module {
     ImportSessions,
     Password,
     Skills,
+    Service,
     Profile,
     Telegram,
 }
@@ -130,6 +133,7 @@ impl Module {
             "import-sessions" => Some(Self::ImportSessions),
             "password" => Some(Self::Password),
             "skills" => Some(Self::Skills),
+            "service" => Some(Self::Service),
             "profile" => Some(Self::Profile),
             "telegram" => Some(Self::Telegram),
             _ => None,
@@ -142,6 +146,7 @@ impl Module {
             Self::ImportSessions => import_sessions::run(args),
             Self::Password => password::run(args).await,
             Self::Skills => skills::run(args).await,
+            Self::Service => service::run(args).await,
             Self::Profile => profile::run(args).await,
             Self::Telegram => telegram::run(args).await,
         }
@@ -159,6 +164,7 @@ pub async fn serve(
     let mut tls_key = None;
     let mut root = None;
     let mut ephemeral = false;
+    let mut manager = None;
     let mut hosted_rooms = false;
     let mut bound_provider = false;
     let mut token_file = None;
@@ -175,7 +181,7 @@ pub async fn serve(
         args.next();
         return serve_host(args, configure_stock_plugins).await;
     }
-    if args.peek().is_some_and(|argument| matches!(argument.as_str(), "status" | "drain")) {
+    if args.peek().is_some_and(|argument| matches!(argument.as_str(), "status" | "drain" | "restart" | "restart-result")) {
         let command = args.next().expect("matched a command");
         return control(&command, args).await;
     }
@@ -183,6 +189,10 @@ pub async fn serve(
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--ephemeral-token" => ephemeral = true,
+            "--supervised" => {
+                ensure!(manager.is_none(), "Specify --supervised only once");
+                manager = Some(args.next().context("Provide a supervisor name")?);
+            }
             "--hosted-rooms" => hosted_rooms = true,
             "--version" | "-V" => {
                 println!("mercury-gateway {}", env!("CARGO_PKG_VERSION"));
@@ -256,19 +266,34 @@ pub async fn serve(
     };
     fs::create_dir_all(&root).context("Could not create the data directory")?;
     let root = fs::canonicalize(&root)?;
+    let supervisor = std::sync::Arc::new(super::Supervisor::new(manager.as_deref(), drain_timeout)?);
     let Some(lock) = super::try_profile_lock(&root)? else {
         return Ok(());
     };
     if discover(&root).await?.is_some() {
         return Ok(());
     }
-    let provider = Config::from_profile_env((!bound_provider).then_some(root.as_path()));
-    let mut config = GatewayConfig::new(&root, provider);
+    let profile = super::profile_id(&root)?;
+    let replacement = restart::claim(&root, &profile, supervisor.name)?;
+    let mut config = GatewayConfig::new(&root, Config::from_profile_env((!bound_provider).then_some(root.as_path())));
     config.hosted_rooms = hosted_rooms;
     configure_stock_plugins(&mut config);
     config.bind = (host, port).into();
     config.allow_remote = allow_remote;
     config.tls = tls;
+    let token_path = configure_token(&mut config, &root, ephemeral, token_file)?;
+    let control = transport::Listener::bind(&root)?;
+    let name = mercury_library::profiles::name_for_home(&root);
+    let gateway = Gateway::start_profile(config, profile, name.into(), lock).await?;
+    if let Some(attempt) = replacement {
+        attempt.finish(gateway.shared.readiness_snapshot().state == crate::readiness::State::Ready)?;
+    }
+    run_owner(gateway, &root, control, supervisor, token_path).await
+}
+
+fn configure_token(
+    config: &mut GatewayConfig, root: &Path, ephemeral: bool, token_file: Option<PathBuf>,
+) -> Result<Option<PathBuf>> {
     let token_path = if ephemeral {
         None
     } else if let Some(file) = token_file {
@@ -282,21 +307,25 @@ pub async fn serve(
         config.token = read_or_create_token(&file)?;
         Some(file)
     };
-    let control = transport::Listener::bind(&root)?;
-    let profile = super::profile_id(&root)?;
-    let name = mercury_library::profiles::name_for_home(&root);
-    let gateway = Gateway::start_profile(config, profile, name.into(), lock).await?;
+    Ok(token_path)
+}
+
+async fn run_owner(
+    gateway: crate::RunningGateway, root: &Path, control: transport::Listener,
+    supervisor: std::sync::Arc<super::Supervisor>, token_path: Option<PathBuf>,
+) -> Result<()> {
+    let drain_timeout = supervisor.grace;
     println!(
         "{}",
         serde_json::json!({"implementation":"mercury","http_url":gateway.http_url(),"websocket_url":gateway.websocket_url(),"token_file":token_path,"protocol":"hermes-gateway-v1","scope":"documented subset"})
     );
 
-    crate::status_report::start(&gateway.shared, &root);
+    crate::status_report::start(&gateway.shared, root);
     let ctrl = tokio_util::sync::CancellationToken::new();
     let shared = gateway.shared.clone();
     let shutdown = shared.shutdown.clone();
     let drain_shared = shared.clone();
-    let service = serve_control(control, &root, shared, ctrl.clone());
+    let service = serve_managed(control, root, shared, ctrl.clone(), supervisor.clone());
     let cause = tokio::select! {
         result = service => result.map(|()| false),
         _ = ctrl.cancelled() => Ok(false),
@@ -346,7 +375,11 @@ pub async fn serve(
     };
     // The initiating cause wins: a shutdown failure must not mask why the
     // serve loop actually ended.
-    cause.and(shutdown_result).map(|_| ())
+    cause.and(shutdown_result)?;
+    // Failure-only supervisors leave clean drains alone. Request a fresh
+    // generation only after the outgoing owner has completed its teardown.
+    ensure!(!supervisor.requested(), "Gateway drained for a supervised restart");
+    Ok(())
 }
 
 /// Register the second-signal future and poll it once before teardown
@@ -370,13 +403,31 @@ async fn register_second_signal(
     }
 }
 
+fn control_help(command: &str) {
+    let drain = command == "drain";
+    let restart = matches!(command, "restart" | "restart-result");
+    let options = if drain { " [--grace-seconds 0-60]" } else if restart { " --session ID" } else { "" };
+    let title = if restart { "" } else if drain {
+        Language::detect().select("", "等待当前任务完成后停止网关。\n", "等待目前工作完成後停止閘道。\n")
+    } else {
+        Language::detect().select("", "查看网关就绪状态。\n", "檢視閘道就緒狀態。\n")
+    };
+    println!("{title}mercury-gateway gateway {command} [--data-dir PATH]{options}");
+}
+
 async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
+    let restart = matches!(command, "restart" | "restart-result");
+    let mut session = None;
     let drain = command == "drain";
     let mut root = None;
     let mut grace = crate::drain::DEFAULT_GRACE;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => root = Some(PathBuf::from(args.next().context("--data-dir requires a path")?)),
+            "--session" if restart => {
+                ensure!(session.is_none(), "Specify --session only once");
+                session = Some(args.next().context("--session requires an ID")?);
+            }
             "--grace-seconds" if drain => {
                 let seconds = args.next().context("--grace-seconds requires a duration")?
                     .parse().context("Invalid grace period")?;
@@ -384,13 +435,7 @@ async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Resul
                 crate::drain::validate_grace(grace)?;
             }
             "--help" | "-h" => {
-                let options = if drain { " [--grace-seconds 0-60]" } else { "" };
-                let title = if drain {
-                    Language::detect().select("", "等待当前任务完成后停止网关。\n", "等待目前工作完成後停止閘道。\n")
-                } else {
-                    Language::detect().select("", "查看网关就绪状态。\n", "檢視閘道就緒狀態。\n")
-                };
-                println!("{title}mercury-gateway gateway {command} [--data-dir PATH]{options}");
+                control_help(command);
                 return Ok(());
             }
             _ => bail!("Unknown {command} option {arg}. Use --help"),
@@ -400,6 +445,10 @@ async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Resul
         Some(root) => root,
         None => existing_dir()?,
     };
+    if restart {
+        let session = session.filter(|id| !id.trim().is_empty()).context("Restart requires --session ID")?;
+        return restart_command(command, &root, &session).await;
+    }
     let owner = discover(&root).await?.context("No gateway owns this profile")?;
     if drain {
         owner.drain(grace).await?;
@@ -407,6 +456,24 @@ async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Resul
     } else {
         println!("{}", serde_json::to_string_pretty(&owner.readiness().await?)?);
     }
+    Ok(())
+}
+
+async fn restart_command(command: &str, root: &Path, session: &str) -> Result<()> {
+    if command == "restart-result" {
+        return restart::deliver(root, &super::profile_id(root)?, session, |result| {
+            let result = result.context("No settled restart for this session")?;
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "{result}")?;
+            out.flush()?;
+            Ok(())
+        });
+    }
+    let owner = discover(root).await?.context("No gateway owns this profile")?;
+    ensure!(owner.is_native(), "Use the native profile owner for supervised restart");
+    let mut params = owner.identity();
+    params["session_id"] = serde_json::json!(session);
+    println!("{}", owner.request("rust.restart", params).await?);
     Ok(())
 }
 
