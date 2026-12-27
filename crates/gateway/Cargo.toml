@@ -16,6 +16,7 @@ prompt-history = ["dep:mercury-local-prompt-history-plugin"]
 openai-server = ["dep:mercury-openai-plugin"]
 a2a = ["dep:mercury-a2a-plugin"]
 acp = ["dep:mercury-acp-plugin"]
+codex-runtime = ["dep:mercury-codex-runtime-plugin"]
 signal-delivery = ["dep:mercury-signal-plugin"]
 warlock = ["mercury-gateway-core/warlock"]
 default = ["reliquary", "optimization", "kanban-github", "document"]
@@ -30,6 +31,7 @@ mercury-local-prompt-history-plugin = { path = "../plugins/prompt-history", opti
 mercury-openai-plugin = { path = "../plugins/openai", optional = true }
 mercury-a2a-plugin = { path = "../plugins/a2a", optional = true }
 mercury-acp-plugin = { path = "../plugins/acp", optional = true }
+mercury-codex-runtime-plugin = { path = "../plugins/codex-runtime", optional = true }
 mercury-pdf-plugin = { path = "../plugins/pdf", optional = true }
 mercury-optimization-plugin = { path = "../plugins/optimization", optional = true }
 anyhow.workspace = true
