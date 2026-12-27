@@ -25,6 +25,7 @@ kanban-github = ["mercury-kanban-plugin/github-checks"]
 optimization = ["dep:mercury-optimization-plugin"]
 reliquary = ["mercury-gateway-core/reliquary", "dep:mercury-reliquary-plugin"]
 timeline = ["dep:mercury-timeline-plugin", "dep:mercury-engine", "dep:serde_json"]
+management = ["dep:mercury-management-plugin"]
 
 [dependencies]
 mercury-local-prompt-history-plugin = { path = "../plugins/prompt-history", optional = true }
@@ -34,6 +35,7 @@ mercury-acp-plugin = { path = "../plugins/acp", optional = true }
 mercury-codex-runtime-plugin = { path = "../plugins/codex-runtime", optional = true }
 mercury-pdf-plugin = { path = "../plugins/pdf", optional = true }
 mercury-optimization-plugin = { path = "../plugins/optimization", optional = true }
+mercury-management-plugin = { path = "../plugins/management", optional = true }
 anyhow.workspace = true
 mercury-gateway-core = { path = "core" }
 mercury-discord-plugin = { path = "../plugins/discord" }

@@ -7,6 +7,8 @@ use std::{borrow::Cow, fs, io::Write, path::{Path,PathBuf}, sync::LazyLock, coll
 pub static PERSONALITIES: LazyLock<BTreeMap<String,String>> = LazyLock::new(||
     serde_json::from_str(include_str!("personalities.json")).expect("built-in personality resources"));
 
+pub mod managed;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum MemoryProvider {
     #[default]
@@ -264,16 +266,26 @@ impl ProfileSettings {
     }
 
     pub fn load(root:&Path)->Result<Self>{
-        match fs::File::open(root.join("agent-settings.json")) {
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Self::default()),
-            file=>{
-                let saved:serde_json::Value=serde_json::from_reader(file?)?;
+        let saved=Self::read_saved(root)?;
+        managed::Managed::load(root).resolve(&saved)
+    }
+    /// The profile's own stored settings, before any managed pin is applied.
+    pub(crate) fn read_saved(root:&Path)->Result<Self>{
+        match Self::saved_document(root)? {
+            None=>Ok(Self::default()),
+            Some(saved)=>{
                 let version=saved["settings_version"].as_u64().unwrap_or(0);
                 let mut value:Self=serde_json::from_value(saved)?;
                 if version==0 && value.max_turns==FORMER_MAX_TURNS {value.max_turns=DEFAULT_MAX_TURNS;}
                 value.settings_version=SETTINGS_VERSION;
                 value.validate()?;Ok(value)
             }
+        }
+    }
+    pub(crate) fn saved_document(root:&Path)->Result<Option<serde_json::Value>>{
+        match fs::File::open(root.join("agent-settings.json")) {
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),
+            file=>Ok(Some(serde_json::from_reader(file?)?)),
         }
     }
     pub fn validate(&self)->Result<()>{
@@ -322,11 +334,13 @@ impl ProfileSettings {
         })
     }
     pub fn update(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), changes:&serde_json::Map<String, serde_json::Value>)->Result<Self>{
-        Self::transact(profile, |previous| {
+        Self::transact_at(profile, |root, previous| {
+            let managed=managed::Managed::load(root);
             let mut current=serde_json::to_value(previous)?;
             let fields=current.as_object_mut().context("Invalid profile settings")?;
             for (key,value) in changes {
                 ensure!(!matches!(key.as_str(),"memory_provider_revision"|"settings_version") && (matches!(key.as_str(), "fallback_providers" | "provider_routing") || fields.contains_key(key)),"Unknown profile setting {key}");
+                managed.refuse(key)?;
                 fields.insert(key.clone(),value.clone());
             }
             let mut next:Self=serde_json::from_value(current)?;
@@ -342,7 +356,8 @@ impl ProfileSettings {
     /// Supported fields omitted from the serialized settings while unset
     /// (`fallback_providers`, `provider_routing`) may be set first.
     pub fn update_dotted(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), key:&str, value:serde_json::Value)->Result<Self>{
-        Self::transact(profile, |previous| {
+        Self::transact_at(profile, |root, previous| {
+            managed::Managed::load(root).refuse(key)?;
             let mut current=serde_json::to_value(previous)?;
             let mut segments=key.split('.');
             let top=segments.next().unwrap_or_default();
@@ -400,7 +415,8 @@ impl ProfileSettings {
     /// Apply a Warlock control to the current settings under the profile settings lock.
     #[cfg(feature = "warlock")]
     pub fn update_warlock(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), edit: impl FnOnce(&mut WarlockSettings)) -> Result<Self> {
-        Self::transact(profile, |previous| {
+        Self::transact_at(profile, |root, previous| {
+            managed::Managed::load(root).refuse("warlock")?;
             let mut next = previous.clone();
             edit(next.warlock.get_or_insert_with(WarlockSettings::default));
             Ok(next)
@@ -411,7 +427,8 @@ impl ProfileSettings {
     /// the settings lock, so sibling edits made concurrently are never
     /// overwritten by a load taken outside the lock.
     pub fn set_mcp_server_tools(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), url: &str, tools: McpToolFilter) -> Result<Self> {
-        Self::transact(profile, |previous| {
+        Self::transact_at(profile, |root, previous| {
+            managed::Managed::load(root).refuse(&format!("mcp_server_settings.{url}.tools"))?;
             let mut next = previous.clone();
             next.mcp_server_settings.entry(url.to_owned()).or_default().tools = tools;
             Ok(next)
@@ -465,12 +482,18 @@ impl ProfileSettings {
     fn update_locked(root: &Path, modify: impl FnOnce(&Self) -> Result<Self>) -> Result<Self> {
         let lock=fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(root.join("agent-settings.lock"))?;
         fs2::FileExt::lock_exclusive(&lock)?;
-        let previous = Self::load(root)?;
+        let saved = Self::read_saved(root)?;
+        let managed = managed::Managed::load(root);
+        let previous = managed.resolve(&saved)?;
         let next = modify(&previous)?;
-        if next != previous {
-            next.save(root)?;
+        if next == previous {
+            return Ok(next);
         }
-        Ok(next)
+        let mut document=serde_json::to_value(&next)?;
+        managed.restore(&mut document, &saved, &previous)?;
+        let persisted:Self=serde_json::from_value(document)?;
+        persisted.save(root)?;
+        managed.resolve(&persisted)
     }
     fn save(&self,root:&Path)->Result<()> {
         self.validate()?;
