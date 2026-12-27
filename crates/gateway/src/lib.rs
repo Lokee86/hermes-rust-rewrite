@@ -58,6 +58,7 @@ mod plugin_updates;
 mod scheduler;
 mod session_export;
 mod session_stats;
+mod session_listing;
 mod session_loop;
 mod catalog;
 mod drain;
@@ -270,7 +271,9 @@ pub struct GatewayConfig {
     pub worker_plugin: Option<stock_plugins::WorkerPlugin>,
     pub prompt_history: Option<stock_plugins::PromptHistoryPlugin>,
     pub document_plugin: Option<stock_plugins::DocumentPlugin>,
+    pub image_plugin: Option<mercury_engine::media_tools::ImagePlugin>,
     pub optimization_plugin: Option<OptimizationPlugin>,
+    pub plugin_tools: Vec<Arc<dyn mercury_engine::plugin_tools::Tool>>,
     pub peer_adapter: Option<peer_adapter::Loader>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -304,7 +307,9 @@ impl GatewayConfig {
             worker_plugin: None,
             prompt_history: None,
             document_plugin: None,
+            image_plugin: None,
             optimization_plugin: None,
+            plugin_tools: Vec::new(),
             peer_adapter: None,
             messaging_audio: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -412,6 +417,9 @@ impl RunningGateway {
     /// caller never reads success while other clones still hold the lock.
     pub async fn shutdown(mut self) -> Result<()> {
         self.shared.stop_now();
+        for tool in self.shared.plugin_tools.iter().cloned() {
+            tokio::task::spawn_blocking(move || tool.shutdown()).await?;
+        }
         if let Some(mut task) = self.scheduler_task.take() {
             if let Err(error) = await_shutdown_task(
                 "scheduler",
@@ -659,10 +667,12 @@ impl Gateway {
             library,
             provider,
             optimization_plugin: config.optimization_plugin,
+            plugin_tools: config.plugin_tools,
             worker_plugin: config.worker_plugin,
             forward: adapter.forward,
             prompt_history: config.prompt_history,
             document_plugin: config.document_plugin,
+            image_plugin: config.image_plugin,
             token: config.token,
             address,
             listen: bound,
@@ -856,6 +866,13 @@ fn usage_fields(model: &str, usage: &mercury_engine::usage::Usage) -> Value {
     }
     fields
 }
+fn latest_usage(record: mercury_engine::usage::Record) -> Value {
+    let mut usage = usage_fields(&record.model, &record.usage);
+    if let Some(tier) = record.cache_ttl {
+        usage["cache_ttl"] = json!(tier);
+    }
+    json!({"usage": usage, "latest": true})
+}
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -876,7 +893,6 @@ fn same_secret(left: &str, right: &str) -> bool {
 }
 
 struct ListFilter {
-    limit: usize,
     title: Option<String>,
     query: Option<String>,
     workspace: Option<PathBuf>,
@@ -893,9 +909,11 @@ pub use mercury_engine::prompt_cache::OptimizationPlugin;
 struct Shared {
     forward: Option<peer_adapter::Forward>,
     optimization_plugin: Option<OptimizationPlugin>,
+    plugin_tools: Vec<Arc<dyn mercury_engine::plugin_tools::Tool>>,
     worker_plugin: Option<stock_plugins::WorkerPlugin>,
     prompt_history: Option<stock_plugins::PromptHistoryPlugin>,
     document_plugin: Option<stock_plugins::DocumentPlugin>,
+    image_plugin: Option<mercury_engine::media_tools::ImagePlugin>,
     authority_epoch: u64,
     hosted_rooms: bool,
     profile_id: String,
@@ -1068,13 +1086,27 @@ impl Peer {
         let mut peers = lock(&session.peers);
         self.events.ensure_attached(sid);
         peers.insert(self.id.clone(), self.clone());
+        for tool in &session.plugin_tools {
+            tool.viewer_opened(&session.profile_root, sid);
+        }
     }
 
     fn unsubscribe(&self, session: &LiveSession, sid: &str) {
+        self.detach_viewer(session, sid, false);
+    }
+
+    fn detach_viewer(&self, session: &LiveSession, sid: &str, close: bool) -> Vec<Box<dyn FnOnce() + Send>> {
         let mut peers = lock(&session.peers);
-        if peers.remove(&self.id).is_some() {
-            self.events.remove(sid);
-        }
+        if peers.remove(&self.id).is_none() { return Vec::new(); }
+        self.events.remove(sid);
+        if !peers.is_empty() { return Vec::new(); }
+        session.plugin_tools.iter().filter_map(|tool| tool.viewer_detached(&session.profile_root, sid, close)).collect()
+    }
+}
+
+async fn finish_session_close(cleanup: Vec<Box<dyn FnOnce() + Send>>) {
+    for release in cleanup {
+        let _ = tokio::task::spawn_blocking(release).await;
     }
 }
 
@@ -1251,6 +1283,7 @@ struct PendingKeyRotation {
 }
 
 struct LiveSession {
+    plugin_tools: Vec<Arc<dyn mercury_engine::plugin_tools::Tool>>,
     summary: StdMutex<SessionSummary>,
     dir: PathBuf,
     profile_root: PathBuf,
@@ -1802,6 +1835,8 @@ impl Shared {
                 )
             })?;
         engine.set_optimization_plugin(self.optimization_plugin);
+        engine.set_image_plugin(self.image_plugin);
+        engine.set_plugin_tools(self.plugin_tools.clone());
         // Opening the engine now holds the same conversation lock as workspace remapping.
         if matches!(&summary.source, mercury_library::SessionSource::Upstream { .. }) && settings.source != "scheduled" {
             settings.verify_import_workspace(&self.library, &summary, workspace.as_deref())?;
@@ -1835,6 +1870,7 @@ impl Shared {
             config.model.clone_from(model);
         }
         let session = Arc::new(LiveSession {
+            plugin_tools: self.plugin_tools.clone(),
             summary: StdMutex::new(summary),
             dir,
             profile_root: profile,
@@ -2676,10 +2712,13 @@ impl Shared {
                 let id = required_string(params, "session_id")?;
                 let session = self.attached(params, peer).await?;
                 let mut sessions = self.sessions.lock().await;
-                peer.unsubscribe(&session, id);
+                let cleanup = peer.detach_viewer(&session, id, true);
                 if Arc::strong_count(&session) == 2 && Self::detached_idle(&session) {
                     sessions.remove(id);
                 }
+                drop(session);
+                drop(sessions);
+                finish_session_close(cleanup).await;
                 Ok(json!({"closed":true}))
             }
             "session.detach" => self.detach_session(params, peer).await,
@@ -2883,13 +2922,16 @@ impl Shared {
         {
             return Ok(refused);
         }
-        peer.unsubscribe(&session, &id);
+        let cleanup = peer.detach_viewer(&session, &id, end_reason.is_some());
         if end_reason.is_some()
             && Arc::strong_count(&session) == 2
             && Self::detached_idle(&session)
         {
             sessions.remove(&id);
         }
+        drop(session);
+        drop(sessions);
+        finish_session_close(cleanup).await;
         Ok(json!({"session_id":id,"subscription_id":subscription_id,"detached":true}))
     }
 
@@ -3283,11 +3325,6 @@ impl Shared {
     }
 
     async fn list(self: &Arc<Self>, params: &Value, peer: &Peer, active: bool) -> RpcResult {
-        if params["cursor"].is_string() {
-            return Err(RpcError::unsupported(
-                "Cursor pagination is not implemented; use limit",
-            ));
-        }
         let limit = params["limit"].as_u64().unwrap_or(200).min(1000) as usize;
         let title = optional_string(params, "title")?;
         let query = optional_string(params, "query")?.map(str::to_lowercase);
@@ -3307,7 +3344,6 @@ impl Shared {
             Some(_) => return Err(RpcError::invalid("archive must be active, archived, or all")),
         };
         let filter = ListFilter {
-            limit,
             title: title.map(str::to_owned),
             query,
             workspace,
@@ -3318,125 +3354,130 @@ impl Shared {
             compact: active && !peer.canonical,
             scoped_sessions: peer.principal.as_ref().and_then(|p| p.grant.as_ref()).map(|g| g.sessions.clone()),
         };
+        let page = if filter.canonical && !filter.live_only {
+            let member = peer.member.as_ref().map(|actor| (actor.profile(), actor.member()));
+            let view = (transcript_page::profile_key(&self.library), member, peer.grant(),
+                &filter.title, &filter.query, &filter.workspace, filter.archive, filter.include_hidden);
+            Some(session_listing::StoredPage::new(view, optional_string(params, "cursor")?)
+                .map_err(RpcError::invalid)?)
+        } else {
+            if params["cursor"].is_string() {
+                return Err(RpcError::unsupported("Cursors require a native stored session list"));
+            }
+            None
+        };
         // Snapshot the live table so disk reads never hold the gateway-wide session lock.
         let sessions: HashMap<String, Arc<LiveSession>> = self.sessions.lock().await.clone();
         let shared = Arc::clone(self);
         let member = peer.member;
-        let rows = tokio::task::spawn_blocking(move || shared.list_rows(&sessions, &filter, member.as_ref()))
-            .await
-            .map_err(RpcError::internal)??;
+        let session_listing::Page { rows, next_cursor } = tokio::task::spawn_blocking(move || {
+            let catalog = shared.library.catalog_snapshot()?;
+            let chats = catalog.list_sessions(&mercury_library::SessionQuery {
+                archive: filter.archive,
+                include_hidden: filter.include_hidden,
+                ..Default::default()
+            })?;
+            session_listing::select(chats, limit, page, |summary| {
+                shared.list_row(&sessions, &filter, member.as_ref(), &catalog, summary)
+            })
+        })
+        .await.map_err(RpcError::internal)?
+        .map_err(RpcError::internal)?
+        .ok_or_else(|| RpcError::invalid("Session list changed. Restart the listing"))?;
         if peer.canonical {
             Ok(json!({"sessions":rows,"scope":scope,"profile_name":self.profile_name,
-                "next_cursor":null,"project_scope_available":true,"audience_available":true}))
+                "next_cursor":next_cursor,"project_scope_available":true,"audience_available":true}))
         } else {
             Ok(json!({"sessions":rows}))
         }
     }
 
     /// One unreadable conversation is left out rather than hiding every other row.
-    fn list_rows(
+    fn list_row(
         &self,
         sessions: &HashMap<String, Arc<LiveSession>>,
         filter: &ListFilter,
         member: Option<&teams::PolicyActor>,
-    ) -> Result<Vec<Value>, RpcError> {
-        let mut rows = Vec::new();
-        for summary in self
-            .library
-            .list_sessions(&mercury_library::SessionQuery {
-                archive: filter.archive,
-                include_hidden: filter.include_hidden,
-                ..Default::default()
-            })
-            .map_err(RpcError::internal)?
-        {
-            if filter.scoped_sessions.as_ref().is_some_and(|ids| !ids.contains(&summary.id)) { continue; }
-            if rows.len() >= filter.limit {
-                break;
-            }
-            if member.is_some_and(|actor| !self.member_views_session(actor, &summary)) {
-                continue;
-            }
-            if filter.live_only && !sessions.contains_key(&summary.id) {
-                continue;
-            }
-            if filter.title.as_ref().is_some_and(|t| t != &summary.title) {
-                continue;
-            }
-            if filter.query.as_ref().is_some_and(|q| {
-                !summary.title.to_lowercase().contains(q) && !summary.id.contains(q)
-            }) {
-                continue;
-            }
-            let Ok(settings) = Settings::read(&summary.directory) else {
-                eprintln!("Skipped conversation {} with unreadable gateway settings", summary.id);
-                continue;
-            };
-            let cwd = self
-                .library
-                .workspace_for_session(&summary.id)
-                .map_err(RpcError::internal)?
-                .or(settings.cwd);
-            if filter
-                .workspace
-                .as_ref()
-                .is_some_and(|w| cwd.as_ref().is_none_or(|c| !c.starts_with(w)))
-            {
-                continue;
-            }
-            if filter.scoped_sessions.is_some() {
-                rows.push(json!({"id":summary.id,"session_id":summary.id,"title":summary.title,"archived":summary.archived}));
-                continue;
-            }
-            let (history, running, authority) = if let Some(session) = sessions.get(&summary.id) {
-                let view = lock(&session.view);
-                (view.history.clone(), view.running, Some(view.authority.clone()))
-            } else {
-                match read_record(&summary.directory) {
-                    Ok(record) => (record.history, false, record.authority),
-                    Err(_) => {
-                        eprintln!("Skipped conversation {} with an unreadable transcript", summary.id);
-                        continue;
-                    }
-                }
-            };
-            let message_count = message_count(&history);
-            let model = settings
-                .model
-                .unwrap_or_else(|| self.provider().model.clone());
-            let preview = history
-                .turns
-                .first()
-                .map(|t| shorten(&t.prompt, 160))
-                .unwrap_or_default();
-            let last_reply = visible_last_reply(&history, authority.as_ref());
-            if filter.compact {
-                rows.push(json!({"current":false,"id":summary.id,"last_active":epoch_time(&summary.updated_at),
-                    "message_count":message_count,"model":model,"preview":preview,"session_key":summary.id,
-                    "source":settings.source,"started_at":epoch_time(&summary.created_at),"status":if running {"running"} else {"idle"},"title":summary.title}));
-            } else {
-                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived,"hidden":summary.hidden,"pinned":summary.pinned});
-                if filter.canonical {
-                    row["session_id"] = json!(summary.id);
-                    row["project_id"] = json!(summary.project_id);
-                    row["audience"] = self.session_audience(&summary);
-                    row["roster_audience"] = json!(summary.roster_audience);
-                    if let Some(actor) = member {
-                        row["scope_id"] = json!(self.member_session_scope(actor.profile(), &summary).ok());
-                    }
-                    row["running"] = json!(running);
-                    row["model"] = json!(model);
-                    row["last_reply"] = json!(last_reply);
-                    row["cwd"] = json!(cwd);
-                    row["workspace"] = row["cwd"].clone();
-                    // Conversation activity, as the library orders chats: a rename or a pin changes
-                    // `updated_at` but is not activity.
-                    row["last_active_at"] = json!(epoch_time(summary.recency()));
-                }
-                rows.push(row);
-            }
+        catalog: &mercury_library::CatalogSnapshot,
+        summary: &SessionSummary,
+    ) -> Result<Option<Value>> {
+        if filter.scoped_sessions.as_ref().is_some_and(|ids| !ids.contains(&summary.id)) { return Ok(None); }
+        if member.is_some_and(|actor| !self.member_views_session(actor, summary)) {
+            return Ok(None);
         }
-        Ok(rows)
+        if filter.live_only && !sessions.contains_key(&summary.id) {
+            return Ok(None);
+        }
+        if filter.title.as_ref().is_some_and(|t| t != &summary.title) {
+            return Ok(None);
+        }
+        if filter.query.as_ref().is_some_and(|q| {
+            !summary.title.to_lowercase().contains(q) && !summary.id.contains(q)
+        }) {
+            return Ok(None);
+        }
+        let Ok(settings) = Settings::read(&summary.directory) else {
+            eprintln!("Skipped conversation {} with unreadable gateway settings", summary.id);
+            return Ok(None);
+        };
+        let cwd = match summary.project_id.as_deref() {
+            Some(id) => Some(catalog.projects().iter().find(|p| p.id == id)
+                .context("Workspace does not exist in this library")?.path.clone()),
+            None => settings.cwd,
+        };
+        if filter.workspace.as_ref().is_some_and(|w| cwd.as_ref().is_none_or(|c| !c.starts_with(w))) {
+            return Ok(None);
+        }
+        if filter.scoped_sessions.is_some() {
+            return Ok(Some(json!({"id":summary.id,"session_id":summary.id,"title":summary.title,"archived":summary.archived})));
+        }
+        let (history, running, authority) = if let Some(session) = sessions.get(&summary.id) {
+            let view = lock(&session.view);
+            (view.history.clone(), view.running, Some(view.authority.clone()))
+        } else {
+            match read_record(&summary.directory) {
+                Ok(record) => (record.history, false, record.authority),
+                Err(_) => {
+                    eprintln!("Skipped conversation {} with an unreadable transcript", summary.id);
+                    return Ok(None);
+                }
+            }
+        };
+        let message_count = message_count(&history);
+        let model = settings
+            .model
+            .unwrap_or_else(|| self.provider().model.clone());
+        let preview = history
+            .turns
+            .first()
+            .map(|t| shorten(&t.prompt, 160))
+            .unwrap_or_default();
+        let last_reply = visible_last_reply(&history, authority.as_ref());
+        if filter.compact {
+            Ok(Some(json!({"current":false,"id":summary.id,"last_active":epoch_time(&summary.updated_at),
+                "message_count":message_count,"model":model,"preview":preview,"session_key":summary.id,
+                "source":settings.source,"started_at":epoch_time(&summary.created_at),"status":if running {"running"} else {"idle"},"title":summary.title})))
+        } else {
+            let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived,"hidden":summary.hidden,"pinned":summary.pinned});
+            if filter.canonical {
+                row["session_id"] = json!(summary.id);
+                row["project_id"] = json!(summary.project_id);
+                row["audience"] = self.session_audience(summary);
+                row["roster_audience"] = json!(summary.roster_audience);
+                if let Some(actor) = member {
+                    row["scope_id"] = json!(self.member_session_scope(actor.profile(), summary).ok());
+                }
+                row["running"] = json!(running);
+                row["model"] = json!(model);
+                row["last_reply"] = json!(last_reply);
+                row["cwd"] = json!(cwd);
+                row["workspace"] = row["cwd"].clone();
+                // Conversation activity, as the library orders chats: a rename or a pin changes
+                // `updated_at` but is not activity.
+                row["last_active_at"] = json!(epoch_time(summary.recency()));
+            }
+            Ok(Some(row))
+        }
     }
 
     fn can_view_replay_approvals(&self, peer: &Peer, summary: &SessionSummary) -> bool {
@@ -4044,7 +4085,9 @@ impl Shared {
             members.insert(member.name.clone(), variant);
         }
         let target = members.get_mut(&member.name).expect("prepared group member");
+        target.set_image_plugin(self.image_plugin);
         target.set_plugin_runtime(self.plugin_runtime(&profile).await);
+        target.set_plugin_tools(self.plugin_tools.clone());
         Ok(())
     }
 
@@ -4148,6 +4191,7 @@ impl Shared {
             }) || admission.channel.as_ref().is_some_and(|channel| channel.model_route_pinned),
             delegate_wire: None,
             channel_policy: admission.channel.as_ref().map(|channel| channel.policy.clone()).unwrap_or_default(),
+            on_background_plan_limit: self.background_plan_limit(&session, hosted, restricted),
             on_approval_mode: Some(Box::new({
                 let shared = self.clone();
                 let session = session.clone();
@@ -4296,6 +4340,8 @@ impl Shared {
             )
         };
         feedback_stop.cancel();
+        // Cancelled children may still forward events. Reject new sends before the final drain.
+        rx.close();
         while let Ok(event) = rx.try_recv() {
             if !restricted {
                 self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
@@ -4613,13 +4659,8 @@ impl Shared {
             Event::Subagent(progress) => self.emit(session, "subagent.progress", serde_json::to_value(&progress).unwrap_or_default()),
             Event::MemoryRecall(status) => self.emit(session, "memory.recall", serde_json::to_value(status).unwrap_or_default()),
             // The stock gateway sends `session.usage` with a `usage` object; this one describes the latest request.
-            Event::Usage(record) => {
-                let mut usage = usage_fields(&record.model, &record.usage);
-                if let Some(tier) = record.cache_ttl {
-                    usage["cache_ttl"] = json!(tier);
-                }
-                self.emit(session, "session.usage", json!({"usage": usage, "latest": true}))
-            }
+            Event::Usage(record) => self.emit(session, "session.usage", latest_usage(record)),
+            Event::PlanLimit(limit) => self.emit(session, "session.plan_limit", json!(limit)),
             Event::Warning(message) => self.emit(session, "message.warning", json!({"message":message})),
             Event::Clarification { question, choices, answer } => {
                 if stream.unattended {

@@ -10,6 +10,24 @@ pub(super) use portal::{Action, State, update, view};
 #[cfg(not(feature = "portal-billing"))]
 pub(super) use absent::{Action, State, update, view};
 
+impl State {
+    pub(crate) fn enabled(&self) -> bool {
+        self.revision.is_some()
+    }
+}
+
+pub(super) fn sync(app: &mut Mercury) {
+    let revision = app.library.as_ref().and_then(|lib| crate::billing_plugin::revision(lib.root()));
+    if revision != app.billing.revision {
+        app.billing.clear();
+        app.billing.revision = revision;
+    }
+    crate::free_tier::sync_offer(app);
+    if !app.billing.enabled() && app.settings_view == settings::View::Billing {
+        app.settings_view = settings::View::Models;
+    }
+}
+
 #[cfg(feature = "portal-billing")]
 mod portal {
     use super::*;
@@ -19,8 +37,10 @@ mod portal {
 
     #[derive(Default)]
     pub(crate) struct State {
+        pub(crate) revision: Option<u64>,
         pub(in crate::billing) request: u64,
         pub(in crate::billing) loading: bool,
+        pub(in crate::billing) active: Option<iced::task::Handle>,
         /// The sign-in that `overview` and a running request belong to.
         pub(in crate::billing) account: Option<String>,
         pub(in crate::billing) overview: Option<Result<Overview, String>>,
@@ -28,6 +48,7 @@ mod portal {
 
     #[derive(Clone)]
     pub(crate) enum Action {
+        SetEnabled(bool),
         Refresh,
         Loaded(u64, Reply),
     }
@@ -38,16 +59,35 @@ mod portal {
     impl State {
         /// Forget the shown account. A reply still on its way belongs to the previous one.
         pub fn clear(&mut self) {
-            *self = Self { request: self.request.wrapping_add(1), ..Self::default() };
+            if let Some(active) = &self.active { active.abort(); }
+            *self = Self { revision: self.revision, request: self.request.wrapping_add(1), ..Self::default() };
         }
     }
 
     pub(crate) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
+        if !matches!(action, Action::SetEnabled(_)) {
+            sync(app);
+        }
         match action {
+            Action::SetEnabled(on) => {
+                if let Some(library) = &app.library
+                    && let Err(error) = crate::billing_plugin::set(library.root(), on)
+                {
+                    app.error(error);
+                }
+                sync(app);
+                Task::none()
+            }
+            _ if !app.billing.enabled() => Task::none(),
             Action::Refresh if app.portal_connected => {
+                let (Some(library), Some(revision)) = (&app.library, app.billing.revision) else { return Task::none() };
                 let current = mercury_engine::portal::account_identity();
                 let Some(id) = begin(&mut app.billing, current) else { return Task::none() };
-                Task::perform(fetch(), move |reply| Message::Billing(Action::Loaded(id, reply)))
+                let (task, handle) = Task::perform(fetch(library.root().to_owned(), revision), move |reply| {
+                    Message::Billing(Action::Loaded(id, reply))
+                }).abortable();
+                app.billing.active = Some(handle);
+                task
             }
             Action::Refresh => {
                 app.billing.clear();
@@ -74,8 +114,23 @@ mod portal {
         Some(state.request)
     }
 
-    async fn fetch() -> Reply {
-        let reply = mercury_engine::portal::billing_state().await.map_err(|error| error.to_string())?;
+    #[test]
+    fn a_queued_read_must_match_the_current_billing_revision() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let old = crate::billing_plugin::revision(root).unwrap();
+            crate::billing_plugin::set(root, false).unwrap();
+            crate::billing_plugin::set(root, true).unwrap();
+            let result = iced::futures::executor::block_on(fetch(root.to_owned(), old));
+            assert_eq!(result.err().as_deref(), Some("Portal billing request canceled."));
+        });
+    }
+
+    async fn fetch(root: std::path::PathBuf, revision: u64) -> Reply {
+        let reply = mercury_engine::portal::billing_state_if(|| {
+            crate::billing_plugin::revision(&root) == Some(revision)
+        }).await.map_err(|error| error.to_string())?;
         Ok((reply.account, mercury_portal_billing_plugin::overview(reply.status, &reply.body)))
     }
 
@@ -84,6 +139,7 @@ mod portal {
     pub(in crate::billing) fn settle(state: &mut State, id: u64, reply: Reply, current: Option<String>) {
         if id != state.request { return; }
         state.loading = false;
+        state.active = None;
         let same = current.is_some() && state.account == current;
         state.overview = match reply {
             Ok((account, overview)) => (same && Some(account) == current).then_some(Ok(overview)),
@@ -94,6 +150,9 @@ mod portal {
 
     pub(crate) fn view(app: &Mercury) -> Element<'_, Message> {
         let state = &app.billing;
+        if !state.enabled() {
+            return settings::settings_content(text(tr(crate::billing_plugin::ABSENT)).size(13).into());
+        }
         let p = ui::palette(app.dark);
         if !app.portal_connected {
             return settings::settings_content(sign_in(tr("Sign in to see your Nous account balance and billing settings.")));
@@ -137,7 +196,9 @@ mod absent {
     use crate::billing_plugin::ABSENT;
 
     #[derive(Default)]
-    pub(crate) struct State;
+    pub(crate) struct State {
+        pub(crate) revision: Option<u64>,
+    }
 
     impl State {
         pub fn clear(&mut self) {}

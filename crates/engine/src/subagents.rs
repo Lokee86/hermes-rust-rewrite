@@ -153,7 +153,9 @@ impl Session {
             native_enrolled: self.native_enrolled,
             processes: self.processes.as_ref().map(crate::processes::Registry::terminals),
             runtime: runtime.clone(),
+            image_plugin: self.image_plugin,
             controls: self.delegation.clone(),
+            on_background_plan_limit: controls.on_background_plan_limit.clone(),
             writer: self.writer(),
             settings: self.settings.clone(),
             grant: self.delegation_grant.clone(),
@@ -380,6 +382,7 @@ fn open_child(
     )?;
     progress.model.clone_from(&config.model);
     child.set_plugin_runtime(parent.runtime.clone());
+    child.set_image_plugin(parent.image_plugin);
     child.child = true;
     if work.grant.limits.terminal_tools && let Some(terminals) = &parent.processes {
         child.enable_child_processes(terminals.clone());
@@ -451,9 +454,16 @@ async fn run_child(
     progress.status = "running".into(); progress.updated_at = now();
     if let Some(events) = events { let _ = events.send(Event::Subagent(progress.clone())).await; }
     let (tx, rx) = async_channel::unbounded();
-    let forward = tokio::spawn(forward_child_events(rx, events.cloned(), progress.clone(), previous_calls));
+    #[cfg(test)]
+    {
+        *parent.controls.child_events().lock().unwrap() = Some(tx.downgrade());
+    }
+    let forward = tokio::spawn(forward_child_events(
+        rx, events.cloned(), progress.clone(), previous_calls, parent.on_background_plan_limit.clone(),
+    ));
     let expires_at = crate::hosted_effects::expires_at_ms();
     let mut controls = child_turn_controls(parent.unattended, progress.background, expires_at, wire);
+    controls.on_background_plan_limit.clone_from(&parent.on_background_plan_limit);
     // The parent session may steer this child mid-turn: register the
     // correction channel on the parent ledger for the turn's span so
     // `subagent.steer` delivers into the same correction path a parent
@@ -501,7 +511,7 @@ async fn run_child(
 
 async fn forward_child_events(
     rx: async_channel::Receiver<Event>, events: Option<Sender<Event>>, mut live: Progress,
-    previous_calls: usize,
+    previous_calls: usize, on_background_limit: Option<crate::PlanLimitHandler>,
 ) {
     while let Ok(event) = rx.recv().await {
         match event {
@@ -523,6 +533,17 @@ async fn forward_child_events(
                 live.updated_at = now();
                 if let Some(events) = &events { let _ = events.send(Event::Subagent(live.clone())).await; }
             },
+            // A delegated request can exhaust the same plan before its fallback answers.
+            Event::PlanLimit(limit) => {
+                if let Some(events) = &events
+                    && events.send(Event::PlanLimit(limit.clone())).await.is_ok()
+                {
+                    continue;
+                }
+                if let Some(report) = &on_background_limit {
+                    report(limit);
+                }
+            }
             Event::Text(_) | Event::Warning(_) | Event::Subagent(_) | Event::MemoryRecall(_) | Event::Usage(_) | Event::Clarification { .. } | Event::Correction { .. } => {}
         }
     }

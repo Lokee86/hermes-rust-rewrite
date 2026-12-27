@@ -36,10 +36,16 @@ const FILE_PAGE_SIZE: usize = 100;
 const TEXT_PREVIEW_BYTES: usize = 96 * 1024;
 const IMAGE_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefreshKind {
+    Explicit,
+    Turn,
+}
+
 #[derive(Clone)]
 pub(super) enum Message {
     Refresh,
-    Loaded(u64, Result<Arc<Index>, String>),
+    Loaded(u64, RefreshKind, Result<Arc<Index>, String>),
     Search(String),
     Filter(Filter),
     ImagePage(usize),
@@ -111,6 +117,8 @@ pub(super) struct Artifacts {
     image_page: usize,
     file_page: usize,
     refreshing: bool,
+    pending_refresh: Option<RefreshKind>,
+    requested: Option<(String, usize)>,
     error: Option<String>,
     generation: u64,
     preview_generation: u64,
@@ -118,6 +126,24 @@ pub(super) struct Artifacts {
     preview: Option<Arc<Preview>>,
     preview_loading: bool,
     portal: portal::State,
+}
+
+// A busy gateway can send committed history with or without a running tail.
+pub(super) fn on_snapshot(app: &mut crate::Mercury, history: &History, was_running: bool) -> Task<crate::Message> {
+    if app.screen != crate::Screen::Artifacts || app.chat.is_remote() {
+        return Task::none();
+    }
+    // A terminal event may already have changed the local status by the time
+    // the confirming snapshot arrives.
+    let Some(session) = app.current.as_ref() else { return Task::none() };
+    if (!was_running || app.running)
+        && app.artifacts.requested.as_ref().is_some_and(|(id, end)| *id == session.id && *end == model::settled_end(history))
+        && model::latest_settled(&app.history) == model::latest_settled(history)
+    {
+        return Task::none();
+    }
+    app.artifacts.scan(app.library.clone(), Some((session.clone(), history.clone())), RefreshKind::Turn)
+        .map(crate::Message::Artifacts)
 }
 
 impl Artifacts {
@@ -128,10 +154,23 @@ impl Artifacts {
         library: Option<Library>,
         live: Option<(SessionSummary, History)>,
     ) -> Task<Message> {
+        self.scan(library, live, RefreshKind::Explicit)
+    }
+
+    fn scan(
+        &mut self,
+        library: Option<Library>,
+        live: Option<(SessionSummary, History)>,
+        kind: RefreshKind,
+    ) -> Task<Message> {
+        self.requested = live.as_ref().map(|(session, history)| (session.id.clone(), model::settled_end(history)));
         if self.refreshing {
+            // A new visit or a finished turn can supersede the in-flight snapshot.
+            self.pending_refresh = Some(kind);
             return Task::none();
         }
         let Some(library) = library else {
+            self.requested = None;
             self.error = Some(tr("Artifacts failed to load: chat library is unavailable.").to_owned());
             return Task::none();
         };
@@ -139,6 +178,13 @@ impl Artifacts {
         self.error = None;
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
+        // Superseded scans never published their image changes. Start at the
+        // last applied index, not the last request.
+        let live = live.map(|(session, history)| {
+            let since = self.index.as_ref().and_then(|index| index.applied.as_ref())
+                .filter(|(id, _)| *id == session.id).map_or(0, |(_, end)| *end);
+            (session, history, since)
+        });
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || model::load(&library, live))
@@ -147,7 +193,7 @@ impl Artifacts {
                     .and_then(|result| result)
                     .map(Arc::new)
             },
-            move |result| Message::Loaded(generation, result),
+            move |result| Message::Loaded(generation, kind, result),
         )
     }
 
@@ -155,7 +201,51 @@ impl Artifacts {
     #[cfg(test)]
     pub(super) fn load_now(&mut self, library: &Library) {
         let index = model::load(library, None).map(Arc::new);
-        let _ = self.update(Message::Loaded(self.generation, index), None, None);
+        let _ = self.update(Message::Loaded(self.generation, RefreshKind::Explicit, index), None, None);
+    }
+
+    fn loaded(
+        &mut self,
+        result: Result<Arc<Index>, String>,
+        kind: RefreshKind,
+        library: Option<Library>,
+        live: Option<(SessionSummary, History)>,
+    ) -> (Task<Message>, Option<Effect>) {
+        self.refreshing = false;
+        if let Some(pending) = self.pending_refresh.take() {
+            return (self.scan(library, live, pending), None);
+        }
+        if kind == RefreshKind::Explicit {
+            self.image_page = 1;
+            self.file_page = 1;
+        }
+        self.portal.failed = result.is_err();
+        match result {
+            Ok(index) => {
+                self.portal.reload(kind, &index.updated_images);
+                self.portal.checked = Some(Local::now());
+                #[cfg(feature = "ui-test")]
+                let first_html = std::env::var_os("MERCURY_OPEN_ARTIFACT").and_then(|_| index.artifacts.iter()
+                    .find(|a| a.value.to_ascii_lowercase().ends_with(".html")).map(|a| a.id.clone()));
+                self.index = Some(index);
+                // A background update must not move the reader or reopen a file.
+                if kind == RefreshKind::Turn {
+                    return (Task::none(), None);
+                }
+                if let Some(id) = self.preview_id.clone() {
+                    return self.update(Message::Open(id), library, live);
+                }
+                #[cfg(feature = "ui-test")]
+                if let Some(id) = first_html {
+                    return self.update(Message::Open(id), library, live);
+                }
+            }
+            Err(error) => {
+                self.requested = None;
+                self.error = Some(crate::tr_format!("Artifacts failed to load: {error}", "无法加载产物：{error}", "無法載入成果：{error}"));
+            }
+        }
+        (Task::none(), None)
     }
 
     pub(super) fn update(
@@ -166,28 +256,8 @@ impl Artifacts {
     ) -> (Task<Message>, Option<Effect>) {
         match message {
             Message::Refresh => return (self.refresh(library, live), None),
-            Message::Loaded(generation, result) if generation == self.generation => {
-                self.refreshing = false;
-                self.image_page = 1;
-                self.file_page = 1;
-                self.portal.reload();
-                self.portal.failed = result.is_err();
-                match result {
-                    Ok(index) => {
-                        self.portal.checked = Some(Local::now());
-                        // Test-only (ui-test builds): open the first HTML artifact to verify the native preview.
-                        #[cfg(feature = "ui-test")]
-                        let first_html = std::env::var_os("MERCURY_OPEN_ARTIFACT").and_then(|_| index.artifacts.iter()
-                            .find(|a| a.value.to_ascii_lowercase().ends_with(".html")).map(|a| a.id.clone()));
-                        self.index = Some(index);
-                        if let Some(id) = self.preview_id.clone() {
-                            return self.update(Message::Open(id), library, live);
-                        }
-                        #[cfg(feature = "ui-test")]
-                        if let Some(id) = first_html { return self.update(Message::Open(id), library, live); }
-                    }
-                    Err(error) => self.error = Some(crate::tr_format!("Artifacts failed to load: {error}", "无法加载产物：{error}", "無法載入成果：{error}")),
-                }
+            Message::Loaded(generation, kind, result) if generation == self.generation => {
+                return self.loaded(result, kind, library, live);
             }
             Message::Search(query) => {
                 self.query = query;

@@ -1523,6 +1523,7 @@ impl Mercury {
                         self.refresh_sessions();
                     }
                 }
+                let library = super::artifacts::on_snapshot(self, &history, was_running);
                 self.accept_snapshot(history);
                 let plugin= self.chat.sid.clone().map(|sid|self.dispatch_pending_plugin(&sid)).unwrap_or_else(Task::none);
                 if was_running && !self.running && let Some(sid) = self.chat.sid.clone()
@@ -1532,9 +1533,8 @@ impl Mercury {
                 }
                 let reply = if was_running && !self.running { self.read_finished_reply() } else { Task::none() };
                 let scroll = if self.follow_stream { self.schedule_chat_scroll_restore() } else { Task::none() };
-                followup = Task::batch([plugin, super::slash::refresh(self), reply, scroll]);
                 // A resume re-anchors the goal row, but only a read tells what the owner holds now.
-                followup = Task::batch([followup, self.refresh_goal()]);
+                followup = Task::batch([plugin, super::slash::refresh(self), reply, scroll, library, self.refresh_goal()]);
                 self.approvals = snapshot["prompts"]
                     .as_array()
                     .map(|v| v.iter().collect::<Vec<_>>())
@@ -1631,7 +1631,6 @@ impl Mercury {
                             }
                         }
                     }
-                    // The owner pushed the goal and loop it now holds; no extra read is needed.
                     _ => self.accept_other_event(&frame),
                 }
             }
@@ -1759,7 +1758,7 @@ fn dispatch_plugin_command(connection:Arc<remote::Connection>,session_id:String,
 mod transcript_resend_tests;
 
 #[cfg(test)]
-mod remote_settings_tests;
+pub(super) mod remote_settings_tests;
 
 #[cfg(test)]
 mod interrupt_send_tests;
@@ -1908,8 +1907,10 @@ impl Mercury {
     /// Event kinds the transcript dispatch does not name itself. The owner's pushed control
     /// snapshot is applied here, so the dispatch's default arm stays one arm.
     pub(crate) fn accept_other_event(&mut self, frame: &Value) {
-        if frame["type"] == "session.control.update" {
-            self.accept_goal_event(&frame["payload"]);
+        match frame["type"].as_str() {
+            Some("session.control.update") => self.accept_goal_event(&frame["payload"]),
+            Some("session.plan_limit") => self.accept_plan_limit(frame),
+            _ => {}
         }
     }
 

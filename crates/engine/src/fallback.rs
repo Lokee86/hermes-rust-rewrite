@@ -607,6 +607,26 @@ impl Chain {
         Ok(next.protect_fallback(self.primary.credential_values().map(str::to_owned).collect()))
     }
 
+    pub(crate) async fn after_cooldown(
+        &mut self,
+        primary: Provider,
+        profile: &Path,
+        tried: &mut HashSet<[u8; 32]>,
+        events: &async_channel::Sender<crate::Event>,
+    ) -> Provider {
+        tried.insert(primary.route_identity());
+        if self.has_next() && cooling(&primary.cooldown_identity())
+            && let Some(next) = self.next(profile, tried).await
+        {
+            let _ = events.try_send(crate::Event::Warning(format!(
+                "The primary provider is rate limited. Using fallback model {}.", next.config().model
+            )));
+            next.protect_fallback(primary.failed_credentials())
+        } else {
+            primary
+        }
+    }
+
     pub(crate) async fn next(
         &mut self,
         profile: &Path,
@@ -1122,6 +1142,15 @@ mod route_selection_tests {
         let picked = chain.start_primary(
             profile.path(), &mut HashSet::new(), broken, GenerationOptions::default(), None, &events,
         ).await.expect("the second fallback starts");
+        let route = crate::media_tools::Route::for_turn(&picked, profile.path(), &primary);
+        assert_eq!(route.model, primary.model);
+        assert!(route.client.is_none());
+        let settings = crate::settings::ProfileSettings {
+            image_model: "image".into(), speech_model: "voice".into(), ..Default::default()
+        };
+        for name in ["vision_analyze", "image_generate", "text_to_speech"] {
+            assert!(!crate::media_tools::available(name, &settings, &route, true), "{name}");
+        }
         assert_eq!(picked.config().model, "secondary");
         assert!(
             picked.failed_credentials().iter().any(|key| key == "primary-key"),

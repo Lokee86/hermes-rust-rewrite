@@ -127,6 +127,7 @@ fn named_efforts(value: &Value) -> Option<Vec<String>> {
 
 fn external(row: &Value) -> Metadata {
     let input = &row["modalities"]["input"];
+    let output = &row["modalities"]["output"];
     let levels = named_efforts(&row["reasoning_efforts"]);
     Metadata {
         context_length: number(&row["limit"]["context"]),
@@ -134,6 +135,7 @@ fn external(row: &Value) -> Metadata {
         supports_vision: modality(input, "image"),
         supports_pdf: modality(input, "pdf"),
         supports_audio: modality(input, "audio"),
+        supports_image_output: modality(output, "image"),
         supports_structured_output: row["structured_output"].as_bool(),
         supports_tools: row["tool_call"].as_bool(),
         supports_reasoning: row["reasoning"].as_bool(),
@@ -150,6 +152,7 @@ fn model_override(row: &Value) -> Metadata {
         supports_vision: row["supports_vision"].as_bool(),
         supports_pdf: row["supports_pdf"].as_bool(),
         supports_audio: row["supports_audio"].as_bool(),
+        supports_image_output: row["supports_image_output"].as_bool(),
         supports_structured_output: row["supports_structured_output"].as_bool(),
         supports_tools: row["supports_tools"].as_bool(),
         supports_reasoning: row["supports_reasoning"].as_bool().or_else(|| {

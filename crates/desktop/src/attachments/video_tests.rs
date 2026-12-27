@@ -68,21 +68,39 @@ fn only_matching_bounded_storyboards_are_restored() {
         Attachment::capture_bytes(dir.path(), name.into(), &preview(w, h).jpeg).unwrap()
     };
     let name = "video-1-frames-no-audio.jpg";
-    let valid = capture(name, 1024, 864);
-    let digest = valid.content_digest().to_owned();
-    let mut mislabeled = capture(name, 3, 1);
+    let valid = capture(name, 512, 288);
+    let mut mislabeled = valid.clone();
     mislabeled.media_type = "image/png".into();
     let files = [
-        valid,
+        valid.clone(),
         mislabeled,
+        capture(name, 80, 80),
+        capture(name, 1024, 864),
+        capture("video-2-frames-no-audio.jpg", 512, 288),
         capture(name, 1025, 1),
         capture(name, 1, 865),
-        capture("other-frames-no-audio.jpg", 1, 1),
-        capture("video-1.jpg", 2, 1),
+        capture("other-frames-no-audio.jpg", 512, 288),
+        capture("video-1.jpg", 512, 288),
+        capture("video-0-frames-no-audio.jpg", 512, 288),
+        capture("video-7-frames-no-audio.jpg", 1024, 864),
+        capture("video-holiday-frames-no-audio.jpg", 512, 288),
     ];
-    let previews = video::previews(dir.path(), &files);
+    // Legacy drafts only stored native attachment descriptors.
+    let legacy = |file| SavedFile {
+        file,
+        video_preview: None,
+    };
+    let previews = video::previews(dir.path(), &files.map(legacy));
     assert_eq!(previews.len(), 1);
-    assert!(previews.contains_key(&digest));
+    assert_eq!(previews[0].0, valid);
+    for (count, height) in [(2, 288), (3, 576), (4, 576), (5, 864), (6, 864)] {
+        let file = capture(&format!("video-{count}-frames-no-audio.jpg"), 1024, height);
+        assert_eq!(
+            video::previews(dir.path(), &[legacy(file)]).len(),
+            1,
+            "{count}"
+        );
+    }
 }
 
 #[test]
@@ -90,7 +108,7 @@ fn only_the_original_job_can_publish_to_its_session_and_model() {
     isolated_ui_test(|| {
         let mut app = chat(Some(true));
         let directory = app.current.as_ref().unwrap().directory.clone();
-        let sheet = preview(2, 1);
+        let sheet = preview(512, 288);
         for changed in ["session", "run", "draft", "owner", "model", "group", "none"] {
             let work = app.attachment_action(Action::Drop("clip.MP4".into()));
             assert!(work.units() > 0);
@@ -305,6 +323,12 @@ fn short_video_stays_on_the_selected_draft_as_one_reviewable_image() {
                     "lavfi",
                     "-i",
                     "testsrc2=size=128x72:rate=10",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=16000:cl=mono",
+                    "-c:a",
+                    "aac",
                     "-t",
                     "0.2",
                     "-threads",
@@ -316,6 +340,12 @@ fn short_video_stays_on_the_selected_draft_as_one_reviewable_image() {
                 .status()
                 .unwrap()
                 .success()
+        );
+        // With the plugin absent, the normal file path must reject the original clip.
+        assert!(
+            capture_selection(before.directory.clone(), path.clone(), vec![])
+                .await
+                .is_err()
         );
         window.dispatch(Message::Attachment(Action::Drop(path)));
         window.until(|app| app.draft_files.pending == 0).await;
@@ -333,7 +363,34 @@ fn short_video_stays_on_the_selected_draft_as_one_reviewable_image() {
         assert!(!app.running);
         let reviewed = draft.files[0].data(&before.directory).unwrap();
         assert!(received.try_recv().is_err(), "preparing the preview must not submit it");
+        // Reopen the draft after the catalog stops advertising image input.
+        window.app.draft_files = draft;
+        let set_vision = |app: &mut Mercury, enabled| {
+            let model = app
+                .models
+                .catalog
+                .iter_mut()
+                .find(|m| m.id == selected)
+                .unwrap();
+            model.supports_vision = Some(enabled);
+        };
+        set_vision(&mut window.app, false);
         window.send("Describe the frames");
+        window.until(|app| !app.chat.submitting).await;
+        assert!(
+            window.app.banner.as_ref()
+                .is_some_and(|b| b.error && b.text.contains("image-capable model"))
+        );
+        assert!(window.app.history.turns.is_empty());
+        assert_eq!(window.app.draft_files.files.len(), 1);
+        assert!(
+            received.try_recv().is_err(),
+            "a text-only route must not receive the preview"
+        );
+
+        assert_eq!(window.app.composer.text().trim(), "Describe the frames");
+        set_vision(&mut window.app, true);
+        window.dispatch(Message::Send);
         window.until(|app| !app.running && !app.chat.submitting && !app.history.turns.is_empty()).await;
         assert_eq!(window.app.current.as_ref().unwrap().id, before.id);
         assert_eq!(window.app.config.model, selected);
@@ -342,6 +399,7 @@ fn short_video_stays_on_the_selected_draft_as_one_reviewable_image() {
         let body = received.try_recv().expect("the selected Responses route must receive the image");
         assert!(received.try_recv().is_err());
         assert_eq!(body["model"], selected);
+        assert!(!body.to_string().contains("video_preview"));
         let parts: Vec<_> = body["input"]
             .as_array()
             .unwrap()
@@ -367,6 +425,104 @@ fn short_video_stays_on_the_selected_draft_as_one_reviewable_image() {
 }
 
 #[test]
+fn only_the_saved_video_retains_the_sampling_notice() {
+    isolated_ui_test(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut draft = DraftFiles::default();
+        let sheet = preview(512, 288);
+        let photo = Attachment::capture_bytes(dir.path(), "still.jpg".into(), &sheet.jpeg).unwrap();
+        admit_video(&mut draft, dir.path(), sheet).unwrap();
+        draft
+            .append(dir.path(), Selection::File(photo.clone()))
+            .unwrap();
+
+        let mut saved = DraftFiles::load(dir.path()).unwrap();
+        let notices = |draft: &DraftFiles| {
+            crate::interaction_tests::element_texts(draft.view().map(Message::Attachment))
+                .into_iter()
+                .filter(|line| line.contains("12 seconds") && line.contains("Audio"))
+                .count()
+        };
+        assert_eq!(notices(&saved), 1);
+        let video = saved.files[0].clone();
+        assert!(saved.preview_for(&video).is_some());
+        assert!(saved.preview_for(&photo).is_none());
+        let raw = std::fs::read(dir.path().join("draft-attachments.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Vec<Attachment>>(&raw).unwrap(),
+            saved.files
+        );
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&raw).unwrap()[0]["video_preview"] == true
+        );
+        saved.replace(dir.path(), vec![photo]).unwrap();
+        assert!(saved.previews.is_empty());
+        assert_eq!(notices(&saved), 0);
+
+        // Reattaching the exact same JPEG as a regular file does not make it a preview.
+        saved.append(dir.path(), Selection::File(video)).unwrap();
+        let mut saved = DraftFiles::load(dir.path()).unwrap();
+        assert!(saved.previews.is_empty());
+        assert_eq!(notices(&saved), 0);
+
+        // Preparing the video again promotes that file without duplicating it.
+        admit_video(&mut saved, dir.path(), preview(512, 288)).unwrap();
+        let restored = DraftFiles::load(dir.path()).unwrap();
+        assert_eq!(restored.files.len(), 2);
+        assert_eq!(notices(&restored), 1);
+        assert!(restored.preview_for(&restored.files[0]).is_none());
+        assert!(restored.preview_for(&restored.files[1]).is_some());
+    });
+}
+
+#[test]
+fn a_failed_preview_promotion_leaves_the_photo_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let sheet = preview(512, 288);
+    let photo = Attachment::capture_bytes(
+        dir.path(),
+        "video-1-frames-no-audio.jpg".into(),
+        &sheet.jpeg,
+    )
+    .unwrap();
+    let mut draft = DraftFiles::default();
+    draft
+        .append(dir.path(), Selection::File(photo.clone()))
+        .unwrap();
+    let path = dir.path().join("draft-attachments.json");
+    std::fs::rename(&path, dir.path().join("original.json")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(admit_video(&mut draft, dir.path(), sheet).is_err());
+    assert_eq!(draft.files, [photo]);
+    assert_eq!(draft.saved[0].video_preview, Some(false));
+    assert!(draft.previews.is_empty());
+}
+
+#[test]
+fn unrelated_edits_keep_legacy_and_marked_previews_when_rendering_is_unavailable() {
+    for legacy in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut draft = DraftFiles::default();
+        let sheet = preview(512, 288);
+        admit_video(&mut draft, dir.path(), sheet.clone()).unwrap();
+        let path = dir.path().join("draft-attachments.json");
+        if legacy {
+            std::fs::write(&path, serde_json::to_vec(&draft.files).unwrap()).unwrap();
+        }
+        let blob = draft.files[0].blob_path(dir.path());
+        std::fs::write(&blob, b"damaged").unwrap();
+        let mut loaded = DraftFiles::load(dir.path()).unwrap();
+        assert!(loaded.previews.is_empty());
+        let note = Attachment::capture_bytes(dir.path(), "note.txt".into(), b"hello").unwrap();
+        loaded.append(dir.path(), Selection::File(note)).unwrap();
+        std::fs::write(blob, &sheet.jpeg).unwrap();
+        let restored = DraftFiles::load(dir.path()).unwrap();
+        assert_eq!(restored.saved[0].video_preview, (!legacy).then_some(true));
+        assert_eq!(restored.previews.len(), 1);
+    }
+}
+
+#[test]
 fn eight_previews_leave_space_for_the_composer_at_minimum_window_size() {
     use iced_core::{layout::Limits, renderer::Headless, widget::Tree};
     isolated_ui_test(|| {
@@ -389,6 +545,14 @@ fn eight_previews_leave_space_for_the_composer_at_minimum_window_size() {
             admit_video(&mut draft, temp.path(), sheet).unwrap();
         }
         assert_eq!(draft.previews.len(), MAX_ATTACHMENTS);
+        let labels = crate::interaction_tests::element_texts(draft.view().map(Message::Attachment));
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|s| *s == video::sampling_notice())
+                .count(),
+            1
+        );
         let extra = preview(3, 2);
         let file =
             Attachment::preview_bytes("video-1-frames-no-audio.jpg".into(), &extra.jpeg).unwrap();

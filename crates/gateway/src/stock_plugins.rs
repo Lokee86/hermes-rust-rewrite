@@ -72,6 +72,10 @@ pub struct DocumentRenderError {
     pub message: &'static str,
 }
 
+/// The optional stock image-generation client is built in the gateway assembly from the
+/// `mercury-image-plugin` crate; core carries the engine's tool-side type unchanged.
+pub use mercury_engine::media_tools::{ImageOutput as ImagePluginOutput, ImagePlugin as ImageClient};
+
 /// Rendering entry points supplied by the stock document plugin.
 #[derive(Clone, Copy)]
 pub struct DocumentPlugin {

@@ -180,6 +180,16 @@ impl Default for Messaging {
         }
     }
 }
+#[tokio::test]
+async fn startup_search_keeps_the_query_and_loads_settings() {
+    let home = tempfile::tempdir().unwrap();
+    let library = Library::open(home.path()).unwrap();
+    let mut messaging = Messaging::default();
+    let (task, _) = messaging.update(Message::Search("qqbot".into()), Some(library), None);
+    assert_eq!(messaging.query, "qqbot");
+    assert_eq!(task.units(), 1);
+}
+
 impl Drop for Messaging {
     fn drop(&mut self) {
         if let Some(cancel) = self.cancel.take() {
@@ -202,7 +212,7 @@ impl Messaging {
         self.store = Some(store.clone());
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        Task::perform(
+        let settings = Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let settings = store.load_settings()?;
@@ -218,7 +228,8 @@ impl Messaging {
                 .and_then(|result| result)
             },
             move |result| Message::Loaded(generation, result),
-        )
+        );
+        Task::batch([settings, self.platforms.check_package()])
     }
     pub(super) fn shutdown(&mut self) {
         if let Some(cancel) = self.cancel.take() {
@@ -329,10 +340,11 @@ impl Messaging {
         library: Option<Library>,
         gateway: Option<GatewayProfile>,
     ) -> (Task<Message>, Vec<Effect>) {
+        let mut startup = Task::none();
         if self.store.is_none() && !matches!(message, Message::Loaded(..)) {
-            let task = self.load(library.clone());
+            startup = self.load(library.clone());
             if !matches!(message, Message::Search(_) | Message::SelectTelegram | Message::Platform(_)) {
-                return (task, vec![]);
+                return (startup, vec![]);
             }
         }
         match message {
@@ -352,8 +364,8 @@ impl Messaging {
                 return (self.load(library), vec![]);
             }
             Message::Search(query) => self.query = query,
-            Message::SelectTelegram => self.platforms.selected = None,
-            Message::Platform(action) => self.platforms.update(action),
+            Message::SelectTelegram => self.platforms.deselect(),
+            Message::Platform(action) => return (Task::batch([startup, self.platforms.update(action)]), vec![]),
             Message::Token(token) if !self.saving => {
                 self.token = token;
                 self.dirty = true;
@@ -670,7 +682,7 @@ impl Messaging {
             Message::OpenLink(url) => return (Task::none(), vec![Effect::OpenLink(url)]),
             _ => {}
         }
-        (Task::none(), vec![])
+        (startup, vec![])
     }
     fn apply_inbox_if_present(&mut self) {
         if let Some(inbox) = self.inbox.clone() {

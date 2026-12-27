@@ -18,6 +18,7 @@ struct Terminal<'a> {
     client: GatewayClient,
     events: Receiver<ClientMessage>,
     cursor: Cursor,
+    session_cursor: Option<String>,
     session: String,
     methods: BTreeSet<String>,
     approvals: BTreeMap<String, u64>,
@@ -132,6 +133,7 @@ const MISSING_ARGUMENT: &str = "Unknown control or missing argument. Use :help";
 const CONTROLS: &[(&str, &str)] = &[
     (":new", "session.create"),
     (":sessions", "session.list"),
+    (":sessions more", "session.list"),
     (":attach ID", "session.resume"),
     (":reconnect", "session.resume"),
     (":status", "session.resume"),
@@ -147,6 +149,29 @@ const CONTROLS: &[(&str, &str)] = &[
     (":quit", "rpc.discover"),
 ];
 
+fn render_sessions(mut out: impl Write, page: &Value, more: bool) -> io::Result<()> {
+    for row in page["sessions"].as_array().into_iter().flatten() {
+        writeln!(
+            out,
+            "{}  {}",
+            single_line(row["id"].as_str().unwrap_or_default()),
+            single_line(row["title"].as_str().unwrap_or_default())
+        )?;
+    }
+    if more {
+        writeln!(
+            out,
+            "{}",
+            Language::detect().select(
+                "Use :sessions more for the next page.",
+                "输入 :sessions more 查看下一页。",
+                "輸入 :sessions more 查看下一頁。"
+            )
+        )?;
+    }
+    Ok(())
+}
+
 fn render_transcript(mut out: impl Write, snapshot: &Value) -> io::Result<()> {
     for message in snapshot["messages"].as_array().into_iter().flatten() {
         let role = match message["role"].as_str() {
@@ -157,6 +182,9 @@ fn render_transcript(mut out: impl Write, snapshot: &Value) -> io::Result<()> {
         let id = message["turn_id"].as_str().unwrap_or_default();
         let text = message["text"].as_str().unwrap_or_default();
         writeln!(out, "{}  {}  {}", single_line(id), role, single_line(text))?;
+    }
+    if let Some(state) = snapshot["restart"]["state"].as_str() {
+        writeln!(out, "Gateway restart: {}", single_line(state))?;
     }
     Ok(())
 }
@@ -188,6 +216,7 @@ impl<'a> Terminal<'a> {
             events,
             session,
             cursor,
+            session_cursor: None,
             methods,
             approvals: BTreeMap::new(),
             unknown: BTreeMap::new(),
@@ -250,16 +279,7 @@ impl<'a> Terminal<'a> {
             )?,
             "message.complete" => writeln!(out, "\n{}", detail["status"])?,
             "prompt.accepted" => writeln!(out, "{}  {}", detail["admission_id"], detail["status"])?,
-            "session.list" => {
-                for row in detail["sessions"].as_array().into_iter().flatten() {
-                    writeln!(
-                        out,
-                        "{}  {}",
-                        single_line(row["id"].as_str().unwrap_or_default()),
-                        single_line(row["title"].as_str().unwrap_or_default())
-                    )?;
-                }
-            }
+            "session.list" => render_sessions(&mut out, detail, self.session_cursor.is_some())?,
             "chat.help" | "command.complete" => {
                 for control in detail["controls"].as_array().into_iter().flatten() {
                     writeln!(out, "{}", control.as_str().unwrap_or_default())?;
@@ -294,7 +314,7 @@ impl<'a> Terminal<'a> {
         }
     }
 
-    fn snapshot(&mut self, snapshot: Value) -> Result<()> {
+    fn snapshot(&mut self, mut snapshot: Value) -> Result<()> {
         self.cursor = Cursor::from_snapshot(&snapshot)?;
         self.approvals.clear();
         self.rewind = None;
@@ -315,8 +335,10 @@ impl<'a> Terminal<'a> {
                 ))
             })
             .collect();
-        self.output(&json!({"type":"session.resume","session_id":self.session,
-            "seq":self.cursor.seq,"replay_epoch":self.cursor.epoch,"payload":snapshot}))
+        self.target.write_resume(&self.session, &mut snapshot, |payload| {
+            self.output(&json!({"type":"session.resume","session_id":self.session,
+                "seq":self.cursor.seq,"replay_epoch":self.cursor.epoch,"payload":payload}))
+        })
     }
 
     async fn replace(&mut self, session: Option<&str>) -> Result<()> {
@@ -337,6 +359,7 @@ impl<'a> Terminal<'a> {
             Ok(ClientMessage::State(ConnectionState::Closed | ConnectionState::Error))
             | Err(RecvError::Closed) => {
                 self.listening = false;
+                self.session_cursor = None;
                 self.approvals.clear();
                 self.unknown.clear();
                 self.rewind = None;
@@ -502,29 +525,41 @@ impl<'a> Terminal<'a> {
         self.output(&json!({"type":"prompt.accepted","session_id":self.session,"admission_id":accepted["admission_id"],"payload":accepted}))
     }
 
+    async fn list_sessions(&mut self, arg: &str) -> Result<()> {
+        let more = match arg.trim_end() {
+            "" => false,
+            "more" => true,
+            _ => bail!("Use :sessions or :sessions more"),
+        };
+        ensure!(
+            self.methods.contains("session.list"),
+            "Session listing is unavailable"
+        );
+        let mut params = json!({"scope":"stored"});
+        let previous = self.session_cursor.take().filter(|_| more);
+        if more {
+            params["cursor"] = json!(previous.as_deref().context("No next page. Use :sessions to start again")?);
+        }
+        let page = self.client.request("session.list", params).await?;
+        self.session_cursor = page["next_cursor"]
+            .as_str()
+            .filter(|cursor| !cursor.trim().is_empty() && Some(*cursor) != previous.as_deref())
+            .map(str::to_owned);
+        self.show("session.list", page)
+    }
+
     async fn control(&mut self, line: &str) -> Result<()> {
         let (cmd, arg) = line
             .split_once(char::is_whitespace)
             .map_or((line, ""), |(cmd, arg)| (cmd, arg.trim_start()));
         match cmd {
-            ":reconnect" if arg.is_empty() => {
-                let session = self.session.clone();
-                self.replace(Some(&session)).await
+            ":reconnect" | ":new" if arg.is_empty() => {
+                let session = (cmd == ":reconnect").then(|| self.session.clone());
+                self.replace(session.as_deref()).await
             }
-            ":new" if arg.is_empty() => self.replace(None).await,
             ":attach" if !arg.trim().is_empty() => self.replace(Some(arg.trim())).await,
             ":status" if arg.is_empty() => self.refresh().await,
-            ":sessions" if arg.is_empty() => {
-                ensure!(
-                    self.methods.contains("session.list"),
-                    "Session listing is unavailable"
-                );
-                let sessions = self
-                    .client
-                    .request("session.list", json!({"scope":"stored"}))
-                    .await?;
-                self.show("session.list", sessions)
-            }
+            ":sessions" => self.list_sessions(arg).await,
             ":help" if arg.is_empty() => self.help("", true).await,
             ":complete" => self.help(arg, false).await,
             ":once" | ":deny" => self.answer(arg.trim(), &cmd[1..]).await,

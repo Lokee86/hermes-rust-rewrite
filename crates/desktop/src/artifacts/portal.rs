@@ -54,8 +54,8 @@ pub(crate) enum Msg {
     Fit,
     Enlarge,
     CloseLightbox,
-    Thumb(String, Result<Picture, String>),
-    Full(String, Result<Picture, String>),
+    Thumb(u64, String, Result<Picture, String>),
+    Full(u64, String, Result<Picture, String>),
     Download(String),
     Saved(Result<Option<PathBuf>, String>),
     OpenItem(String),
@@ -64,7 +64,7 @@ pub(crate) enum Msg {
 }
 
 enum Load {
-    Pending,
+    Pending(u64),
     Ready(Picture),
     Missing,
 }
@@ -77,6 +77,8 @@ pub(super) struct State {
     preview: Option<String>,
     lightbox: bool,
     zoom: Option<f32>,
+    decode_generation: u64,
+    full_generation: u64,
     thumbs: HashMap<String, Load>,
     full: Option<(String, Option<Result<Picture, String>>)>,
     pub(super) checked: Option<DateTime<Local>>,
@@ -84,12 +86,34 @@ pub(super) struct State {
 }
 
 impl State {
-    /// A fresh index: pictures are decoded again, since the files behind them may have changed.
-    pub(super) fn reload(&mut self) {
-        self.thumbs.clear();
-        self.full = None;
+    pub(super) fn reload(&mut self, kind: super::RefreshKind, updated: &std::collections::HashSet<String>) {
+        if kind == super::RefreshKind::Explicit {
+            self.thumbs.clear();
+            self.full = None;
+            return;
+        }
+        // Retry only images referenced by the finished turn. Leave an open picture in place.
+        for id in updated {
+            self.thumbs.remove(id);
+        }
+        if let Some((id, None | Some(Err(_)))) = &self.full && updated.contains(id) {
+            self.full = None;
+        }
     }
+    fn thumbnail(&mut self, generation: u64, id: String, result: Result<Picture, String>) {
+        if matches!(self.thumbs.get(&id), Some(Load::Pending(g)) if *g == generation) {
+            self.thumbs.insert(id, result.map_or(Load::Missing, Load::Ready));
+        }
+    }
+
+    fn full_image(&mut self, generation: u64, id: String, result: Result<Picture, String>) {
+        if generation == self.full_generation && let Some((current, pending)) = &mut self.full && *current == id {
+            *pending = Some(result);
+        }
+    }
+
     fn close(&mut self) {
+        self.full = None;
         self.preview = None;
         self.lightbox = false;
         self.zoom = None;
@@ -179,12 +203,8 @@ pub(super) fn update(a: &mut Artifacts, message: Msg) -> (Task<Outer>, Option<Ef
         Msg::Fit => a.portal.zoom = None,
         Msg::Enlarge => a.portal.lightbox = a.portal.preview.is_some(),
         Msg::CloseLightbox => a.portal.lightbox = false,
-        Msg::Thumb(id, result) => {
-            a.portal.thumbs.insert(id, result.map_or(Load::Missing, Load::Ready));
-        }
-        Msg::Full(id, result) => {
-            if let Some((current, pending)) = &mut a.portal.full && *current == id { *pending = Some(result); }
-        }
+        Msg::Thumb(generation, id, result) => a.portal.thumbnail(generation, id, result),
+        Msg::Full(generation, id, result) => a.portal.full_image(generation, id, result),
         Msg::Download(id) => {
             let Some(item) = a.artifact(&id).cloned() else { return (Task::none(), None) };
             let save = async move { tokio::task::spawn_blocking(move || save_with(&item, crate::picker::save)).await.map_err(|error| error.to_string()).and_then(|result| result) };
@@ -224,8 +244,9 @@ pub(super) fn update(a: &mut Artifacts, message: Msg) -> (Task<Outer>, Option<Ef
 /// decode the pictures now on screen that are not decoded yet.
 pub(super) fn sync(a: &mut Artifacts) -> Task<Outer> {
     let (thumbs, full) = due(a);
-    let mut tasks: Vec<_> = thumbs.into_iter().map(|item| decode_task(item, Some(THUMB_EDGE), Msg::Thumb)).collect();
-    tasks.extend(full.map(|item| decode_task(item, None, Msg::Full)));
+    let generation = a.portal.decode_generation;
+    let mut tasks: Vec<_> = thumbs.into_iter().map(|item| decode_task(generation, item, Some(THUMB_EDGE), Msg::Thumb)).collect();
+    tasks.extend(full.map(|item| decode_task(generation, item, None, Msg::Full)));
     Task::batch(tasks)
 }
 
@@ -245,9 +266,14 @@ fn due(a: &mut Artifacts) -> (Vec<Artifact>, Option<Artifact>) {
     let full = open.map(|index| images[index].clone());
     if open.is_none() && a.portal.preview.is_some() { a.portal.close(); }
     let thumbs: Vec<Artifact> = shown.into_iter().filter(|item| !a.portal.thumbs.contains_key(&item.id)).collect();
-    for item in &thumbs { a.portal.thumbs.insert(item.id.clone(), Load::Pending); }
+    // A path can be rewritten while an earlier decode of the same ID is in flight.
+    a.portal.decode_generation = a.portal.decode_generation.wrapping_add(1);
+    for item in &thumbs { a.portal.thumbs.insert(item.id.clone(), Load::Pending(a.portal.decode_generation)); }
     let full = full.filter(|item| a.portal.full.as_ref().is_none_or(|(id, _)| *id != item.id));
-    if let Some(item) = &full { a.portal.full = Some((item.id.clone(), None)); }
+    if let Some(item) = &full {
+        a.portal.full_generation = a.portal.decode_generation;
+        a.portal.full = Some((item.id.clone(), None));
+    }
     (thumbs, full)
 }
 
@@ -256,17 +282,20 @@ fn due(a: &mut Artifacts) -> (Vec<Artifact>, Option<Artifact>) {
 pub(super) fn settle(a: &mut Artifacts) {
     let _ = due(a);
     // Everything pending, including what an update already handed to a task that will not run here.
-    let thumbs: Vec<Artifact> = items(a).iter().filter(|item| matches!(a.portal.thumbs.get(&item.id), Some(Load::Pending))).cloned().collect();
-    for item in thumbs { let _ = update(a, Msg::Thumb(item.id.clone(), decode(&item, Some(THUMB_EDGE)))); }
+    let thumbs: Vec<_> = items(a).iter().filter_map(|item| {
+        let Load::Pending(generation) = a.portal.thumbs.get(&item.id)? else { return None };
+        Some((*generation, item.clone()))
+    }).collect();
+    for (generation, item) in thumbs { let _ = update(a, Msg::Thumb(generation, item.id.clone(), decode(&item, Some(THUMB_EDGE)))); }
     let full = match &a.portal.full { Some((id, None)) => a.artifact(id).cloned(), _ => None };
-    if let Some(item) = full { let _ = update(a, Msg::Full(item.id.clone(), decode(&item, None))); }
+    if let Some(item) = full { let _ = update(a, Msg::Full(a.portal.full_generation, item.id.clone(), decode(&item, None))); }
 }
 
-fn decode_task(item: Artifact, edge: Option<u32>, done: fn(String, Result<Picture, String>) -> Msg) -> Task<Outer> {
+fn decode_task(generation: u64, item: Artifact, edge: Option<u32>, done: fn(u64, String, Result<Picture, String>) -> Msg) -> Task<Outer> {
     let id = item.id.clone();
     Task::perform(
         async move { tokio::task::spawn_blocking(move || decode(&item, edge)).await.map_err(|error| error.to_string()).and_then(|result| result) },
-        move |result| Outer::Portal(done(id.clone(), result)),
+        move |result| Outer::Portal(done(generation, id.clone(), result)),
     )
 }
 

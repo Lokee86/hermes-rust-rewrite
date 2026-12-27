@@ -1,4 +1,31 @@
 use super::*;
+
+#[test]
+fn plan_allowance_receives_a_fast_refusal_even_when_a_snapshot_overtakes_it() {
+    let mut watermark = 9;
+    let mut last_limit = watermark;
+    assert_eq!(event_gap("session.plan_limit", None, &mut watermark, &mut last_limit), None);
+    assert_eq!(event_gap("message.delta", None, &mut watermark, &mut last_limit), Some(false));
+    assert_eq!((watermark, last_limit), (9, 9));
+    assert_eq!(event_gap("message.start", Some(10), &mut watermark, &mut last_limit), Some(false));
+    watermark = 12; // The snapshot requested on start has already seen the refusal and end.
+    assert_eq!(event_gap("session.plan_limit", Some(11), &mut watermark, &mut last_limit), Some(false));
+    assert_eq!(watermark, 12);
+    assert_eq!(event_gap("session.plan_limit", Some(11), &mut watermark, &mut last_limit), None);
+    assert_eq!(event_gap("message.delta", Some(12), &mut watermark, &mut last_limit), None);
+    assert_eq!(event_gap("session.plan_limit", Some(14), &mut watermark, &mut last_limit), Some(true));
+    assert_eq!((watermark, last_limit), (14, 14));
+}
+
+#[test]
+fn only_plan_limits_bypass_the_snapshot_gap() {
+    for gap in [false, true] {
+        assert!(forward_event("session.plan_limit", gap));
+        assert_eq!(forward_event("message.delta", gap), !gap);
+        assert!(!forward_event("session.snapshot_required", gap));
+    }
+}
+
 #[test]
 fn remote_gateway_times_keep_fractional_creation_and_recent_activity() {
     use crate::{date_groups, session_order::SessionOrder};

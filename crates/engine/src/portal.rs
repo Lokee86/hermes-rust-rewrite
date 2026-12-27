@@ -463,6 +463,15 @@ mod tests {
             let account = account_identity().unwrap();
             assert!(!account.contains("fixture"));
 
+            // Disable billing while the read is waiting for another window to finish refreshing.
+            let guard = lock(&path).await.unwrap();
+            let enabled = std::cell::Cell::new(true);
+            let mut waiting = Box::pin(billing_credentials(|| enabled.get()));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            enabled.set(false);
+            drop(guard);
+            assert_eq!(waiting.await.err().unwrap().to_string(), "Portal billing request canceled.");
+
             token.inference_base_url = WELCOME.into();
             std::fs::write(&path, serde_json::to_vec(&token).unwrap()).unwrap();
             assert_eq!(current_inference_endpoint().as_deref(), Some(WELCOME));
@@ -477,6 +486,8 @@ mod tests {
             assert_eq!(current_inference_endpoint(), None);
 
             std::fs::write(&path, b"invalid json").unwrap();
+            let canceled = billing_credentials(|| false).await.err().unwrap();
+            assert_eq!(canceled.to_string(), "Portal billing request canceled.");
             let error = billing_state().await.err().unwrap();
             assert_eq!(error.to_string(), "Could not read the desktop Portal session");
 
@@ -584,9 +595,21 @@ pub fn account_identity() -> Option<String> {
 /// The stock desktop resolves billing on the Portal origin, independently of
 /// the chosen inference provider. This only reads; the optional billing plugin interprets the reply.
 pub async fn billing_state() -> Result<BillingReply> {
-    let token = credentials().await?;
+    billing_state_if(|| true).await
+}
+
+/// Credential lookup can wait on a refresh. Recheck the caller's profile choice before the GET.
+pub async fn billing_state_if(enabled: impl Fn() -> bool) -> Result<BillingReply> {
+    let token = billing_credentials(enabled).await?;
     let (status, body) = read_billing(PORTAL, &token.access_token).await?;
     Ok(BillingReply { account: token.grant(), status, body })
+}
+
+async fn billing_credentials(enabled: impl Fn() -> bool) -> Result<Tokens> {
+    ensure!(enabled(), "Portal billing request canceled.");
+    let token = credentials().await?;
+    ensure!(enabled(), "Portal billing request canceled.");
+    Ok(token)
 }
 
 async fn read_billing(origin: &str, bearer: &str) -> Result<(u16, Vec<u8>)> {

@@ -96,6 +96,32 @@ pub(crate) fn refresh_profile_tools(
             _ => {}
         }
     }
+    // Web and media tools follow their live route availability: a tool pinned before the route
+    // became unavailable is removed, and one whose optional plugin or setting appeared is added.
+    for name in crate::media_tools::TOOLS {
+        let current = live.owners.get(name).map(String::as_str);
+        let pinned = snapshot.owners.get(name).map(String::as_str);
+        match (pinned, current) {
+            (Some("media"), Some("media")) => {}
+            (Some("media"), _) => {
+                snapshot.owners.remove(name);
+                snapshot
+                    .tools
+                    .retain(|spec| spec["function"]["name"] != name);
+            }
+            (None, Some("media")) => {
+                if let Some(spec) = live
+                    .tools
+                    .iter()
+                    .find(|spec| spec["function"]["name"] == name)
+                    && safe_tool_definition(spec, credentials)
+                {
+                    add_tools(&mut snapshot, "media", [spec.clone()]);
+                }
+            }
+            _ => {}
+        }
+    }
     if changed
         && let Some(builtin) = memory
         && snapshot
@@ -293,4 +319,29 @@ mod tests {
             assert_eq!(next.tools[1], spec("skills_list", "list"));
         }
     }
+    #[test]
+    fn media_tools_follow_live_route_availability_in_a_pinned_snapshot() {
+        let mut live = snapshot();
+        add_tools(&mut live, "media", [spec("image_generate", "render")]);
+        let refreshed = refresh_profile_tools(snapshot(), &live, None, &[]);
+        assert_eq!(refreshed.owners.get("image_generate").map(String::as_str), Some("media"));
+        assert!(refreshed.tools.iter().any(|tool| tool["function"]["name"] == "image_generate"));
+
+        let mut pinned = snapshot();
+        add_tools(&mut pinned, "media", [spec("image_generate", "render")]);
+        let refreshed = refresh_profile_tools(pinned, &snapshot(), None, &[]);
+        assert!(!refreshed.owners.contains_key("image_generate"));
+        assert!(refreshed.tools.is_empty());
+
+        let mut external = snapshot();
+        add_tools(&mut external, "mcp-other", [spec("web_search", "external")]);
+        let refreshed = refresh_profile_tools(external, &snapshot(), None, &[]);
+        assert_eq!(refreshed.owners.get("web_search").map(String::as_str), Some("mcp-other"));
+
+        let mut secret = snapshot();
+        add_tools(&mut secret, "media", [spec("web_search", "token sk-live-secret")]);
+        let refreshed = refresh_profile_tools(snapshot(), &secret, None, &["sk-live-secret".into()]);
+        assert!(refreshed.tools.is_empty());
+    }
+
 }

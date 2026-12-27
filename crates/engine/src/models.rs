@@ -48,6 +48,9 @@ pub struct Model {
     /// Whether the catalog lists audio among the model's inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_audio: Option<bool>,
+    /// Whether the catalog lists image among the model's outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_image_output: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_structured_output: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,6 +231,8 @@ pub struct ModelMetadata {
     pub supports_pdf: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_image_output: Option<bool>,
     pub supports_structured_output: Option<bool>,
     pub supports_tools: Option<bool>,
     pub supports_reasoning: Option<bool>,
@@ -243,6 +248,7 @@ impl From<&Model> for ModelMetadata {
             supports_vision: model.supports_vision,
             supports_pdf: model.supports_pdf,
             supports_audio: model.supports_audio,
+            supports_image_output: model.supports_image_output,
             supports_structured_output: model.supports_structured_output,
             supports_tools: model.supports_tools,
             supports_reasoning: model.supports_reasoning.or_else(|| {
@@ -262,6 +268,8 @@ impl ModelMetadata {
         self.supports_vision = preferred.supports_vision.or(self.supports_vision);
         self.supports_pdf = preferred.supports_pdf.or(self.supports_pdf);
         self.supports_audio = preferred.supports_audio.or(self.supports_audio);
+        self.supports_image_output =
+            preferred.supports_image_output.or(self.supports_image_output);
         self.supports_structured_output =
             preferred.supports_structured_output.or(self.supports_structured_output);
         self.supports_tools = preferred.supports_tools.or(self.supports_tools);
@@ -288,6 +296,7 @@ impl ModelMetadata {
         model.supports_vision = self.supports_vision;
         model.supports_pdf = self.supports_pdf;
         model.supports_audio = self.supports_audio;
+        model.supports_image_output = self.supports_image_output;
         model.supports_structured_output = self.supports_structured_output;
         model.supports_tools = self.supports_tools;
         model.supports_reasoning = self.supports_reasoning.or_else(|| {
@@ -597,11 +606,10 @@ pub fn cached_catalog(config: &Config) -> Option<Vec<Model>> {
     cliproxyapi::cached_catalog(config)
 }
 
-/// A remote composer needs this routing fact without the endpoint or credentials.
+/// Check the selected route before resolving the saved sign-in into a request token.
 pub fn direct_codex(config: &Config) -> bool {
     config.kind == ProviderKind::Auto
-        && accounts::for_base_url(&config.base_url)
-            .is_some_and(|provider| provider.id == "openai-codex")
+        && accounts::plan_allowance::applies(&config.base_url, &config.api_key)
 }
 
 pub fn supports_persistent_reasoning(config: &Config, model: &Model) -> bool {
@@ -611,8 +619,11 @@ pub fn supports_persistent_reasoning(config: &Config, model: &Model) -> bool {
 pub fn persistent_model(model: &Model) -> bool {
     model.supports_reasoning != Some(false)
         && crate::provider::is_persistent_model(&model.id)
-        && (model.reasoning_efforts.is_empty()
-            || model.reasoning_efforts.iter().any(|level| level == "persistent"))
+        && offers_persistent(&model.reasoning_efforts)
+}
+
+pub(crate) fn offers_persistent(efforts: &[String]) -> bool {
+    efforts.is_empty() || efforts.iter().any(|level| level == "persistent")
 }
 
 /// GET /models only: selecting or inspecting a model never invokes inference.
@@ -915,6 +926,20 @@ fn catalog_entries(
         let supports_audio = modalities_known.then(|| {
             inputs.iter().any(|kind| matches!(*kind, "audio") || kind.starts_with("audio/"))
         });
+        let outputs = ["/modalities/output", "/architecture/output_modalities"]
+            .into_iter()
+            .filter_map(|field| entry.pointer(field).and_then(Value::as_array))
+            .map(|values| {
+                values.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|kind| !kind.trim().is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .find(|values| !values.is_empty())
+            .unwrap_or_default();
+        let supports_image_output = (!outputs.is_empty()).then(|| {
+            outputs.iter().any(|kind| matches!(*kind, "image") || kind.starts_with("image/"))
+        });
         let supports_tools = capabilities
             .and_then(|capabilities| capabilities.pointer("/tools/supported"))
             .and_then(Value::as_bool);
@@ -1019,6 +1044,7 @@ fn catalog_entries(
             supports_vision,
             supports_pdf,
             supports_audio,
+            supports_image_output,
             supports_structured_output,
             supports_tools,
             supports_reasoning,
@@ -1048,6 +1074,22 @@ fn catalog_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_image_output_distinguishes_unknown_from_text_only() {
+        let rows = [
+            serde_json::json!({"id":"unknown"}),
+            serde_json::json!({"id":"text","modalities":{"output":["text"]}}),
+            serde_json::json!({"id":"art","modalities":{"output":["image"]}}),
+            serde_json::json!({"id":"both","modalities":{"output":[" "]}, "architecture":{"output_modalities":["text","image/png"]}}),
+        ];
+        let models = catalog_entries(&rows, &|_, _| None, true).unwrap();
+        let capability = |id: &str| models.iter().find(|m| m.id == id).unwrap().supports_image_output;
+        assert_eq!(capability("unknown"), None);
+        assert_eq!(capability("text"), Some(false));
+        assert_eq!(capability("art"), Some(true));
+        assert_eq!(capability("both"), Some(true));
+    }
 
     #[test]
     fn explicit_audio_capabilities_override_a_catalog_default_and_survive_a_missing_value() {
@@ -1123,6 +1165,9 @@ mod tests {
         assert!(supports_persistent_reasoning(&codex, &astra(&[])), "empty catalog efforts offer it");
         let wide = Model { id: "gpt-6.3-astra-900k".into(), reasoning_efforts: vec!["persistent".into()], ..Model::default() };
         assert!(supports_persistent_reasoning(&codex, &wide));
+        let typed = Config { api_key: "explicit-key".into(), ..codex.clone() };
+        assert!(!direct_codex(&typed), "the session must not advertise a saved sign-in");
+        assert!(!supports_persistent_reasoning(&typed, &wide));
         assert!(!supports_persistent_reasoning(&codex, &astra(&["low", "medium", "high"])),
             "a non-empty efforts list without persistent hides it");
         let gpt54 = Model { id: "gpt-5.4".into(), reasoning_efforts: vec!["persistent".into()], ..Model::default() };
