@@ -72,7 +72,8 @@ pub(super) async fn clarify(
 }
 
 pub(super) async fn invoke_plugin(tool: &dyn Tool, call: &ToolCall, events: &Sender<Event>,
-    settings: &ProfileSettings, profile: &Path, session: Option<&str>) -> Result<(bool, String)> {
+    settings: &ProfileSettings, profile: &Path, session: Option<&str>,
+    media: &mut Option<Value>) -> Result<(bool, String)> {
     let args = match serde_json::from_str(&call.arguments) {
         Ok(args @ Value::Object(_)) => args,
         _ => return Ok((false, json!({"error":"Tool arguments must be a JSON object"}).to_string())),
@@ -85,5 +86,9 @@ pub(super) async fn invoke_plugin(tool: &dyn Tool, call: &ToolCall, events: &Sen
     let _effect = hosted_effects::enter()?;
     let value = tool.invoke(&args, profile, session)
         .unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
+    if super::tool_media::has_media(&value) {
+        *media = Some(value);
+        return Ok((true, String::new()));
+    }
     Ok((true, value.to_string()))
 }

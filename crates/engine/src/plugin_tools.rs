@@ -20,6 +20,7 @@ pub trait Tool: Send + Sync {
     fn viewer_detached(&self, _profile: &Path, _session: &str, _close: bool) -> Option<Box<dyn FnOnce() + Send>> { None }
     fn shutdown(&self) {}
     /// Run one approved call for `profile` (the session's profile root) and `session` (the
-    /// conversation id when the turn has one).
+    /// conversation id when the turn has one). Return binary media in MCP-style
+    /// `content` blocks so attachments stay separate from the bounded text summary.
     fn invoke(&self, args: &Value, profile: &Path, session: Option<&str>) -> Result<Value>;
 }

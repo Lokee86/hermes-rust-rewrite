@@ -1436,7 +1436,7 @@ impl Session {
                 } else if let Some(tool) = plugin {
                     let conversation = db::place(&self.directory).1;
                     turn_controls::invoke_plugin(tool.as_ref(), &call, events, &self.settings, &self.profile_root,
-                        conversation.strip_prefix("sessions/")).await?
+                        conversation.strip_prefix("sessions/"), &mut media_result).await?
                 } else if call.name == "clarify" && clarify {
                     turn_controls::clarify(&call, events, self.settings.approval_timeout).await?
                 } else if !allow_tools && !(scoped_memory

@@ -442,8 +442,13 @@ fn send(desktop: &Desktop, epoch: u64, bytes: &[u8]) -> Result<()> {
 
 fn capture(desktop: &Desktop) -> Result<Value> {
     let jpeg = desktop.screenshot()?.context("The bot screen is not running or is held by a person")?;
-    let image = base64::engine::general_purpose::STANDARD.encode(&jpeg);
-    Ok(json!({"ok":true,"action":"capture","mime":"image/jpeg","image":format!("data:image/jpeg;base64,{image}")}))
+    Ok(screenshot_result(&jpeg))
+}
+
+fn screenshot_result(jpeg: &[u8]) -> Value {
+    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    json!({"content":[{"type":"image","mimeType":"image/jpeg","data":data}],
+        "structuredContent":{"ok":true,"action":"capture"}})
 }
 
 fn point(args: &Value) -> Result<(u16, u16)> {

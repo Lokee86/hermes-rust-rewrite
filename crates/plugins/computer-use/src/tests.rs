@@ -1,6 +1,14 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[test]
+fn capture_returns_a_jpeg_block_instead_of_embedding_bytes_in_text() {
+    let bytes = [0xff, 0xd8, 0xff, 0xd9];
+    let output = screenshot_result(&bytes);
+    assert_eq!(output["structuredContent"], json!({"ok":true,"action":"capture"}));
+    assert_eq!(output["content"], json!([{"type":"image","mimeType":"image/jpeg","data":"/9j/2Q=="}]));
+}
+
 /// A lease the test drives: `epoch` rises on every change and `human` says who holds control.
 struct FakePolicy {
     epoch: AtomicU64,
