@@ -490,7 +490,7 @@ impl ProfileSettings {
             return Ok(next);
         }
         let mut document=serde_json::to_value(&next)?;
-        managed.restore(&mut document, &saved)?;
+        managed.restore(&mut document, &saved, &previous)?;
         let persisted:Self=serde_json::from_value(document)?;
         persisted.save(root)?;
         managed.resolve(&persisted)

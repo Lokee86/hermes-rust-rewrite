@@ -271,3 +271,39 @@ fn a_pinned_warlock_refuses_the_warlock_control() {
     assert_eq!(refused, "Cannot set 'warlock': it is managed by managed/config.json and cannot be changed.");
     assert!(ProfileSettings::load(home.path()).unwrap().warlock.unwrap().use_mcp, "the refused edit changed nothing");
 }
+
+#[test]
+fn a_pin_under_a_container_the_operator_never_stored_leaves_it_absent() {
+    let home = home();
+    managed_pins(home.path(), json!({ "warlock.enabled": true }));
+    assert!(ProfileSettings::load(home.path()).unwrap().warlock.unwrap().enabled, "the pin applies");
+    ProfileSettings::update_dotted(home.path(), "timezone", json!("UTC")).unwrap();
+    let stored: Value = serde_json::from_str(&fs::read_to_string(home.path().join("agent-settings.json")).unwrap()).unwrap();
+    assert_eq!(stored["warlock"], Value::Null, "the container the pin materialized is not stored: {stored}");
+    assert_eq!(stored["timezone"], json!("UTC"));
+    fs::remove_file(home.path().join(MANAGED_DOCUMENT)).unwrap();
+    let settings = ProfileSettings::load(home.path()).unwrap();
+    assert!(settings.warlock.is_none(), "the operator's absent container returns with the pin gone");
+    assert_eq!(settings.timezone, "UTC");
+}
+
+#[test]
+fn a_pin_under_a_missing_optional_container_leaves_the_key_out() {
+    let home = home();
+    managed_pins(home.path(), json!({ "provider_routing.data_collection": "deny" }));
+    assert_eq!(ProfileSettings::load(home.path()).unwrap().provider_routing.unwrap().defaults.data_collection.as_deref(), Some("deny"));
+    ProfileSettings::update_dotted(home.path(), "timezone", json!("UTC")).unwrap();
+    let stored: Value = serde_json::from_str(&fs::read_to_string(home.path().join("agent-settings.json")).unwrap()).unwrap();
+    assert!(stored.get("provider_routing").is_none(), "a skipped container stays out of the file: {stored}");
+}
+
+#[test]
+fn a_pin_under_an_absent_container_keeps_a_sibling_edit_made_in_the_same_save() {
+    let home = home();
+    managed_pins(home.path(), json!({ "warlock.enabled": true }));
+    ProfileSettings::update_dotted(home.path(), "warlock.use_mcp", json!(true)).unwrap();
+    let stored: Value = serde_json::from_str(&fs::read_to_string(home.path().join("agent-settings.json")).unwrap()).unwrap();
+    assert_eq!(stored["warlock"]["use_mcp"], json!(true), "the edit inside the container is stored: {stored}");
+    assert_eq!(stored["warlock"]["enabled"], json!(false), "the pinned field is not stored as the pin's value");
+    assert!(ProfileSettings::load(home.path()).unwrap().warlock.unwrap().enabled, "the pin still decides the effective value");
+}

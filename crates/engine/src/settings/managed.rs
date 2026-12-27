@@ -159,18 +159,57 @@ impl Managed {
     }
 
     /// Put the operator's stored value back under every pin, so an edit made while a pin is
-    /// active still leaves their own override in `agent-settings.json`.
-    pub fn restore(&self, document: &mut Value, saved: &ProfileSettings) -> Result<()> {
+    /// active still leaves their own override in `agent-settings.json`. A pin inside a container
+    /// the operator never stored (`warlock: null`) also drops the container the resolved
+    /// settings materialized, unless another edit in the same save changed something inside it.
+    pub fn restore(&self, document: &mut Value, saved: &ProfileSettings, previous: &ProfileSettings) -> Result<()> {
         let saved = serde_json::to_value(saved)?;
+        let previous = serde_json::to_value(previous)?;
         for layer in &self.layers {
             for key in layer.pins.keys() {
                 match get_path(&saved, key) {
                     Some(value) => set_path(document, key, value.clone()),
-                    None => remove_path(document, key),
+                    None => {
+                        remove_path(document, key);
+                        self.drop_materialized(document, &saved, &previous, key);
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Undo a container the resolved settings materialized for a pin the operator never stored,
+    /// while no field inside it that the pins do not own differs from the settings before the
+    /// edit: the operator's absent (`null`) or missing container comes back as it was.
+    fn drop_materialized(&self, document: &mut Value, saved: &Value, previous: &Value, key: &str) {
+        let Some((mut container, _)) = key.rsplit_once('.') else { return };
+        loop {
+            let stored = get_path(saved, container).cloned();
+            if matches!(stored, Some(Value::Object(_))) {
+                return;
+            }
+            let current = get_path(document, container).cloned().unwrap_or(Value::Null);
+            let before = get_path(previous, container).cloned().unwrap_or(Value::Null);
+            if self.unpinned_leaves(container, &current) != self.unpinned_leaves(container, &before) {
+                return;
+            }
+            match stored {
+                Some(value) => set_path(document, container, value),
+                None => remove_path(document, container),
+            }
+            let Some((parent, _)) = container.rsplit_once('.') else { return };
+            container = parent;
+        }
+    }
+
+    /// The leaves of one container that no pin owns, under their full dotted path.
+    fn unpinned_leaves(&self, container: &str, value: &Value) -> BTreeMap<String, Value> {
+        leaves_of(value)
+            .into_iter()
+            .map(|(leaf, value)| (format!("{container}.{leaf}"), value))
+            .filter(|(leaf, _)| self.pinned_by(leaf).is_none())
+            .collect()
     }
 }
 
