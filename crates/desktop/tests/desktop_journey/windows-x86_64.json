@@ -1,0 +1,9 @@
+{
+  "os": "windows",
+  "arch": "x86_64",
+  "debug_assertions": false,
+  "startup_us": 3500000,
+  "idle_rss_bytes": 100663296,
+  "first_delta_us": 900000,
+  "stop_us": 650000
+}
