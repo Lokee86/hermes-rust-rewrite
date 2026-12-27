@@ -97,18 +97,23 @@ pub(super) struct State {
     remote_unread: Vec<String>,
 }
 
-struct Form { editing: Option<String>, name: String, description: String, emoji: String, soul: text_editor::Content }
+struct Form { editing: Option<(mercury_library::RegisteredBot, String)>, name: String, description: String, emoji: String, soul: text_editor::Content }
 
 impl Form {
+    fn save(&self, library: &mercury_library::Library) -> anyhow::Result<Bot> {
+        let soul = self.soul.text();
+        match &self.editing {
+            Some((original, saved)) => library.save_bot_edit(original, saved, &self.name, &self.description, &self.emoji, &soul),
+            None => library.create_bot(&self.name, &self.description, &soul, &self.emoji),
+        }
+    }
+
     fn refresh_profile(&self, app: &Mercury) -> Option<std::path::PathBuf> {
         if self.name.trim().is_empty() {
             return None;
         }
-        let profile = app
-            .library
-            .as_ref()?
-            .bot_profile(self.editing.as_deref()?)
-            .ok()?;
+        let (original, _) = self.editing.as_ref()?;
+        let profile = app.library.as_ref()?.bot_profile(&original.bot.name).ok()?;
         super::profiles::can_refresh_instructions(app, &profile).then_some(profile)
     }
 }
@@ -232,9 +237,14 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         }
         Action::Edit(name) => {
             app.screen = Screen::Bots; state.error = None;
-            let Some(bot) = state.bots.iter().find(|b| b.name == name).cloned() else { return Task::none() };
-            let soul = library.as_ref().and_then(|l| l.bot_soul(&name).ok()).unwrap_or_default();
-            state.form = Some(Form { editing: Some(name), name: bot.display_name, description: bot.description, emoji: bot.emoji, soul: text_editor::Content::with_text(&soul) });
+            let Some(library) = library else { return Task::none() };
+            match library.bot_edit_snapshot(&name) {
+                Ok((original, soul)) => state.form = Some(Form {
+                    name: original.bot.display_name.clone(), description: original.bot.description.clone(), emoji: original.bot.emoji.clone(),
+                    soul: text_editor::Content::with_text(&soul), editing: Some((original, soul)),
+                }),
+                Err(error) => { state.form = None; state.error = Some(format!("{error:#}")); }
+            }
         }
         Action::Cancel => {
             if state.dialog.take().is_some() { return Task::none(); }
@@ -247,19 +257,13 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Soul(a) => if let Some(f) = &mut state.form { f.soul.perform(a) },
         Action::Save | Action::SaveAndRefresh => {
             let (Some(library), Some(form)) = (library, &state.form) else { return Task::none() };
-            let soul = form.soul.text();
-            let result = match &form.editing {
-                Some(name) => library.update_bot(name, &form.name, &form.description, &form.emoji)
-                    .and_then(|bot| library.set_bot_soul(&bot.name, &soul).map(|_| bot)),
-                None => library.create_bot(&form.name, &form.description, &soul, &form.emoji),
-            };
-            match result {
+            match form.save(&library) {
                 Ok(bot) => { let created = form.editing.is_none(); state.form = None; state.error = None; state.refresh(Some(&library));
                     if created { return update(app, Action::Open(bot.name)); } app.screen = Screen::Chat;
                     app.note(tr(super::profiles::INSTRUCTION_SAVE_NOTICE));
                     if let Some(profile) = refresh_profile { return super::profiles::refresh_instructions(app, profile); }
                 }
-                Err(e) => state.error = Some(format!("{e:#}")),
+                Err(e) => state.error = Some(tr(&format!("{e:#}")).into()),
             }
         }
         Action::Delete(name) => { state.deleting = Some(name); state.form = None; app.screen = Screen::Bots; }

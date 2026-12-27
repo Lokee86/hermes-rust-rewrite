@@ -16,6 +16,7 @@ pub(super) fn subscription() -> iced::Subscription<super::Message> {
 pub(super) fn tick(app: &mut Mercury) {
     let Some(library) = app.library.clone() else { return };
     super::notifications::refresh(app);
+    super::billing::sync(app);
     let catalog = library.catalog_revision();
     if catalog == app.sync.catalog { return }
     let first = app.sync.catalog.is_none();

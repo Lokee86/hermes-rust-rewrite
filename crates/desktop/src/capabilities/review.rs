@@ -123,6 +123,25 @@ fn block<'a>(label: &'a str, body: &'a str, p: ui::Palette) -> Element<'a, Messa
         .spacing(4).into()
 }
 
+fn proposal_title(open: &Review) -> String {
+    use mercury_engine::managed_skills::ProposalOrigin;
+    let names = open.skills.join(", ");
+    match open.origin {
+        Some(ProposalOrigin::AgentAuthored) => crate::tr_format!(
+            "Agent proposal · {names}", "智能体提案 · {names}", "代理提案 · {names}"
+        ),
+        Some(ProposalOrigin::ProfileImport) => crate::tr_format!(
+            "Profile import · {names}", "配置导入 · {names}", "設定檔匯入 · {names}"
+        ),
+        Some(ProposalOrigin::UserTaught) => format!("/learn · {names}"),
+        Some(ProposalOrigin::Refined) => format!("/refine · {names}"),
+        Some(ProposalOrigin::Consolidation) => crate::tr_format!(
+            "Skill consolidation · {names}", "技能合并 · {names}", "技能合併 · {names}"
+        ),
+        None => names,
+    }
+}
+
 /// The whole proposal, file by file, with the exact revision the buttons settle.
 pub(super) fn detail(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
@@ -135,11 +154,7 @@ pub(super) fn detail(app: &Mercury) -> Element<'_, Message> {
             .style(move |_, status| review_button(p.accent, status)),
         button(text(tr("Reject")).size(12)).padding([5, 14]).on_press(review(settle(false))).style(ui::quiet_button),
     ].spacing(8).align_y(Alignment::Center);
-    let title = if open.origin == Some(mercury_engine::managed_skills::ProposalOrigin::ProfileImport) {
-        crate::tr_format!("Profile import · {}", "配置导入 · {}", "設定檔匯入 · {}", open.skills.join(", "))
-    } else {
-        open.skills.join(", ")
-    };
+    let title = proposal_title(open);
     let mut col = column![back, text(title).size(24).font(ui::medium()),
         text(tr("Read what Mercury wants to save. Approving makes it available in new messages; rejecting discards it.")).size(13).color(p.muted),
         actions, rule::horizontal(1)].spacing(14);

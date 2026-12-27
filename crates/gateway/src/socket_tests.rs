@@ -227,6 +227,198 @@ async fn only_the_current_parent_generation_can_stop_pending_automatic_recovery(
     gateway.shutdown().await.unwrap();
 }
 
+async fn assert_stale_listing(client: &super::client::GatewayClient, params: serde_json::Value) {
+    let error = client.request("session.list", params).await.unwrap_err();
+    assert_eq!(error.reason(), Some("invalid_params"));
+    assert_eq!(error.to_string(), "Session list changed. Restart the listing");
+}
+
+#[tokio::test]
+async fn stored_session_pages_follow_the_last_visible_chat_across_restart() {
+    use super::client::{ClientOptions, GatewayClient};
+    use super::RunningGateway;
+
+    async fn open(path: &std::path::Path) -> (RunningGateway, GatewayClient) {
+        let gateway = Gateway::start(GatewayConfig::new(path, Config::default())).await.unwrap();
+        let client = GatewayClient::new(ClientOptions::default());
+        let ticket = gateway.shared.issue_ticket().unwrap();
+        client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+        (gateway, client)
+    }
+
+    let profile = tempfile::tempdir().unwrap();
+    let (gateway, client) = open(profile.path()).await;
+    let library = &gateway.shared.library;
+    let workspace = tempfile::tempdir().unwrap();
+    let project = library.create_project(&workspace.path().canonicalize().unwrap(), Some("Reports"), false).unwrap();
+    let in_project = library.create_session(Some(&project.id), Some("Report one")).unwrap();
+    for title in ["Other", "Report two", "Report three"] {
+        library.create_session(None, Some(title)).unwrap();
+    }
+    let hidden = library.create_session(None, Some("Report hidden")).unwrap();
+    library.set_hidden(&hidden.id, true).unwrap();
+
+    let folder = json!({"scope":"stored","workspace":project.path,"query":"Report","limit":1});
+    let filtered = client.request("session.list", folder.clone()).await.unwrap();
+    assert_eq!(filtered["sessions"][0]["id"], in_project.id);
+    assert_eq!(filtered["sessions"][0]["cwd"], json!(project.path));
+    assert!(filtered["next_cursor"].is_null());
+
+    let first = json!({"scope":"stored","query":"Report","limit":1});
+    let all = client.request("session.list", json!({"scope":"stored","query":"Report"})).await.unwrap();
+    assert_eq!(all["sessions"].as_array().unwrap().len(), 3);
+    let page = client.request("session.list", first.clone()).await.unwrap();
+    assert_eq!(page["sessions"], json!([all["sessions"][0]]));
+    let cursor = page["next_cursor"].as_str().expect("more visible chats");
+    // Explicit defaults keep the same listing as omitted filters.
+    let more = json!({"scope":"stored","query":"Report","cursor":cursor,"limit":2,
+                      "archive":"active","include_hidden":false});
+    // The anchor is still visible under each of these filters.
+    for (key, value) in [("archive", json!("all")), ("include_hidden", json!(true)),
+                         ("title", page["sessions"][0]["title"].clone())] {
+        let mut changed = more.clone();
+        changed[key] = value;
+        assert_stale_listing(&client, changed).await;
+    }
+    assert_stale_listing(&client, json!({"scope":"stored","cursor":cursor})).await;
+    assert!(client.request("session.list", json!({"scope":"live","cursor":cursor})).await.is_err());
+    assert!(client.request("session.active_list", json!({"cursor":cursor})).await.is_err());
+    assert!(client.request("session.active_list", json!({"cursor":false})).await.is_ok());
+    assert!(client.request("session.list", json!({"scope":"live","cursor":false})).await.is_ok());
+    assert!(client.request("session.list", json!({"scope":"stored","cursor":false})).await.is_err());
+    assert!(client.request("session.list", json!({"scope":"stored","cursor":"bad"})).await.is_err());
+    client.close();
+    gateway.shutdown().await.unwrap();
+
+    let (restarted, client) = open(profile.path()).await;
+    let library = &restarted.shared.library;
+    let newer = library.create_session(None, Some("Report new")).unwrap();
+    let tail = client.request("session.list", more.clone()).await.unwrap();
+    library.set_pinned(&newer.id, true).unwrap();
+    assert_eq!(tail["profile_name"], page["profile_name"]);
+    assert_eq!(client.request("session.list", folder).await.unwrap(), filtered);
+    assert_eq!(tail["sessions"], json!([all["sessions"][1], all["sessions"][2]]));
+    assert!(tail["next_cursor"].is_null());
+    assert_eq!(client.request("session.list", more.clone()).await.unwrap(), tail);
+    library.set_hidden(page["sessions"][0]["id"].as_str().unwrap(), true).unwrap();
+    assert_stale_listing(&client, more).await;
+    client.close();
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stored_session_pages_leave_the_legacy_wire_unchanged() {
+    let home = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(home.path(), Config::default())).await.unwrap();
+    let shared = &gateway.shared;
+    shared.library.create_session(None, Some("First")).unwrap();
+    shared.library.create_session(None, Some("Second")).unwrap();
+    let legacy = super::Peer {
+        id: super::new_id(), events: Default::default(), stop: super::CancellationToken::new(),
+        canonical: false, local_native: false, principal: None, allow_unattached: false,
+        verified_identity: None, member: None, provider_admin: false,
+    };
+    let reply = shared.list(&json!({"cursor":false,"limit":1}), &legacy, false).await.unwrap();
+    assert_eq!(reply["sessions"].as_array().unwrap().len(), 1);
+    assert!(reply.get("next_cursor").is_none());
+    assert!(shared.list(&json!({"cursor":"page"}), &legacy, false).await.is_err());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stored_session_pages_belong_to_one_home_and_listing_grant() {
+    use super::client::{ClientOptions, GatewayClient};
+    use super::permissions::{SessionGrant, SessionOperation};
+
+    // Reuse the same catalog, including pin order and exact timestamps, at a
+    // different default home. Only the serving library distinguishes the two.
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original");
+    let moved = dir.path().join("moved");
+    let library = super::Library::open(&original).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let project = library.create_project(&workspace.path().canonicalize().unwrap(), Some("Shared"), false).unwrap();
+    let ids = ["First", "Skipped", "Third"].map(|title| {
+        library.create_session(Some(&project.id), Some(title)).unwrap().id
+    });
+    library.set_pinned(&ids[0], true).unwrap();
+    drop(library);
+    let mut previous = None;
+    for home in [&original, &moved] {
+        if home == &moved {
+            fs::rename(&original, &moved).unwrap();
+        }
+        let gateway = Gateway::start(GatewayConfig::new(home, Config::default())).await.unwrap();
+        let library = &gateway.shared.library;
+        let native = GatewayClient::new(ClientOptions::default());
+        let ticket = gateway.shared.issue_ticket().unwrap();
+        native.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+        let first = json!({"scope":"stored","limit":1});
+        let owner = native.request("session.list", first.clone()).await.unwrap();
+        assert_eq!(owner["sessions"][0]["id"], ids[0]);
+        assert!(owner["next_cursor"].is_string());
+        let mut more = first.clone();
+        if let Some(other) = previous.take() {
+            more["cursor"] = other;
+            assert_stale_listing(&native, more.clone()).await;
+        }
+        previous = Some(owner["next_cursor"].clone());
+
+        // The same chats are visible, but the workspace filter changes the listing.
+        let mut folder = json!({"scope":"stored","workspace":project.path,"limit":1});
+        let filtered = native.request("session.list", folder.clone()).await.unwrap();
+        assert_eq!(filtered["sessions"], owner["sessions"]);
+        folder["cursor"] = owner["next_cursor"].clone();
+        assert_stale_listing(&native, folder.clone()).await;
+        folder["cursor"] = filtered["next_cursor"].clone();
+        folder["limit"] = json!(2);
+        let rest = native.request("session.list", folder).await.unwrap();
+        let rows = rest["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(ids[1..].iter().all(|id| rows.iter().any(|row| row["id"] == *id)));
+        assert!(rest["next_cursor"].is_null());
+
+        let reader = SessionGrant {
+            actor: "reader".into(),
+            sessions: [ids[0].clone(), ids[2].clone()].into(),
+            operations: [SessionOperation::Discover, SessionOperation::Read].into(),
+        };
+        let ticket = gateway.shared.issue_scoped_ticket(reader.clone()).unwrap();
+        let scoped = GatewayClient::new(ClientOptions::default());
+        scoped.connect_scoped_grant(&gateway.http_url(), &ticket).await.unwrap();
+        more["cursor"] = owner["next_cursor"].clone();
+        assert_stale_listing(&scoped, more.clone()).await;
+        let page = scoped.request("session.list", first).await.unwrap();
+        assert_eq!(page["sessions"][0]["id"], ids[0]);
+        more["cursor"] = page["next_cursor"].clone();
+        let ticket = gateway.shared.issue_scoped_ticket(SessionGrant {
+            actor: "other-reader".into(), ..reader
+        }).unwrap();
+        let other = GatewayClient::new(ClientOptions::default());
+        other.connect_scoped_grant(&gateway.http_url(), &ticket).await.unwrap();
+        assert_stale_listing(&other, more.clone()).await;
+        other.close();
+
+        // A different chat moves ahead of this reader's first pin but is
+        // outside their grant. Their visible list has not changed.
+        library.set_pinned(&ids[1], true).unwrap();
+        library.move_pinned(&ids[1], Some(&ids[0])).unwrap();
+        let tail = scoped.request("session.list", more.clone()).await.unwrap();
+        library.set_pinned(&ids[1], false).unwrap();
+        assert_eq!(tail["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(tail["sessions"][0]["id"], ids[2]);
+        assert!(tail["sessions"][0].get("preview").is_none());
+        assert!(tail["next_cursor"].is_null());
+        library.set_pinned(&ids[2], true).unwrap();
+        library.move_pinned(&ids[2], Some(&ids[0])).unwrap();
+        assert_stale_listing(&scoped, more).await;
+        library.set_pinned(&ids[2], false).unwrap();
+        scoped.close();
+        native.close();
+        gateway.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn reconnect_recovers_delegations_for_the_attached_parent_only() {
     use super::client::{ClientOptions, GatewayClient};

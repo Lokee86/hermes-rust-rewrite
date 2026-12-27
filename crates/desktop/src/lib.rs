@@ -764,9 +764,7 @@ impl Mercury {
         // The sidebar's machine card lists every agent on this device.
         let _ = profiles::update(&mut app, profiles::Action::Refresh);
         initial.append(&mut app.chat.tasks);
-        let (free_tier, claim) = free_tier::boot(&app.config);
-        app.free_tier = free_tier;
-        initial.push(claim);
+        initial.push(free_tier::start(&mut app));
         (app, Task::batch(initial))
     }
     fn subscription(&self) -> Subscription<Message> {

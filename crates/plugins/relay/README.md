@@ -39,7 +39,7 @@ Each active socket gets one WebSocket ping after 30 seconds of silence. A furthe
 
 The [transport](src/session.rs) sends a buffered input acknowledgement only after the native owner records the event. The chat and message ID identify the input within its verified connection. A reconnect can replay that input with a different buffer ID. The owner retains the original route and one turn.
 
-Replies use the negotiated character or UTF-16 limit. A scheduled notification can use a previously verified private destination immediately after restart. Groups, threads, media, editing, commands, interactive prompts and shared multiplexed sockets are outside this version. Unsupported frames do not start turns. A missing outbound acknowledgement leaves delivery uncertain. Inspect the owner record before resolving it. A credential refusal or a 4401 close stops automatic retries.
+Replies use the negotiated character or UTF-16 limit. A scheduled notification can use a previously verified private destination immediately after restart. Groups, threads, media, editing, commands, interactive prompts and shared multiplexed sockets are outside this version. Unsupported frames do not start turns. A missing outbound acknowledgement or a failure result with a non-null message ID leaves delivery uncertain. Inspect the owner record before resolving it. A credential refusal or a 4401 close stops automatic retries.
 
 ## Verify locally
 
