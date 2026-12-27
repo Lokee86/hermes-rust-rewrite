@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::pem::PemObject;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt,
     path::{Path, PathBuf},
     sync::{
@@ -324,15 +324,14 @@ pub enum ClientMessage {
     },
     State(ConnectionState),
 }
-/// First response wins, including across clones of the same delivered card.
+/// First response wins across clones and repeated listings of the same open request.
 /// Answers belong to the connection that delivered the request. A new socket may reuse ids.
 #[derive(Clone)]
 pub struct ServerResponse {
     generation: u64,
     inner: Weak<Inner>,
     id: String,
-    /// Set once an answer is queued. Held while sending, so a retry after a failed send goes out
-    /// and a concurrent second answer waits to see whether the first one was queued.
+    /// Shared by all handles for this round. Lock the connection before this flag.
     settled: Arc<Mutex<bool>>,
 }
 impl fmt::Debug for ServerResponse {
@@ -348,21 +347,20 @@ impl ServerResponse {
         self.send(json!({"error":{"code":code,"message":message}}))
     }
     fn send(&self, mut frame: Value) -> Result<(), ClientError> {
+        let inner = self.inner.upgrade().ok_or(ClientError::NotConnected)?;
+        let socket = lock(&inner.connection);
         let mut settled = lock(&self.settled);
         if *settled {
             return Ok(());
         }
-        let inner = self.inner.upgrade().ok_or(ClientError::NotConnected)?;
-        let mut socket = lock(&inner.connection);
         let connection = socket
-            .as_mut()
+            .as_ref()
             .filter(|connection| connection.generation == self.generation)
             .ok_or(ClientError::NotConnected)?;
         frame["jsonrpc"] = json!("2.0");
         frame["id"] = json!(self.id);
         connection.tx.try_send(frame)
             .map_err(|_| ClientError::Transport("server response could not be queued"))?;
-        connection.answered.insert(self.id.clone());
         *settled = true;
         Ok(())
     }
@@ -457,7 +455,7 @@ pub struct GatewayClient {
     inner: Arc<Inner>,
 }
 struct Connection {
-    answered: HashSet<String>,
+    responses: HashMap<String, Arc<Mutex<bool>>>,
     generation: u64,
     allow_reuse: bool,
     tx: mpsc::Sender<Value>,
@@ -708,7 +706,7 @@ impl GatewayClient {
         let stop = CancellationToken::new();
         let _processing = lock(&self.inner.processing);
         *lock(&self.inner.connection) = Some(Connection {
-            answered: HashSet::new(),
+            responses: HashMap::new(),
             generation,
             allow_reuse,
             tx,
@@ -965,19 +963,19 @@ impl Inner {
         params: Option<&Value>,
         replayed: bool,
     ) {
-        let generation = {
-            let socket = lock(&self.connection);
-            let Some(connection) = socket.as_ref() else { return };
-            if connection.answered.contains(id) {
+        let response = {
+            let mut socket = lock(&self.connection);
+            let Some(connection) = socket.as_mut() else { return };
+            let settled = connection.responses.entry(id.into()).or_default();
+            if *lock(settled) {
                 return;
             }
-            connection.generation
-        };
-        let response = ServerResponse {
-            generation,
-            inner: Arc::downgrade(self),
-            id: id.into(),
-            settled: Arc::new(Mutex::new(false)),
+            ServerResponse {
+                generation: connection.generation,
+                inner: Arc::downgrade(self),
+                id: id.into(),
+                settled: settled.clone(),
+            }
         };
         if !self.options.server_requests || self.events.receiver_count() == 0 {
             let _ = response.fail(-32601, "no handler for server request");
@@ -1057,8 +1055,10 @@ impl Inner {
         for request in result["open_requests"].as_array().into_iter().flatten() {
             if let (Some(id), Some(method)) = (request["id"].as_str(), request["method"].as_str())
             {
-                if authoritative && let Some(connection) = lock(&self.connection).as_mut() {
-                    connection.answered.remove(id);
+                if authoritative && let Some(connection) = lock(&self.connection).as_mut()
+                    && connection.responses.get(id).is_some_and(|settled| *lock(settled))
+                {
+                    connection.responses.remove(id);
                 }
                 self.deliver_request(id, method, request.get("params"), true);
             }
@@ -1087,7 +1087,7 @@ mod tests {
         let client = GatewayClient::new(options);
         let (tx, rx) = mpsc::channel(16);
         *lock(&client.inner.connection) = Some(Connection {
-            answered: HashSet::new(),
+            responses: HashMap::new(),
             allow_reuse: true,
             generation: 1,
             tx,
@@ -1100,7 +1100,7 @@ mod tests {
     fn reconnected(client: &GatewayClient) -> mpsc::Receiver<Value> {
         let (tx, rx) = mpsc::channel(16);
         *lock(&client.inner.connection) = Some(Connection {
-            answered: HashSet::new(),
+            responses: HashMap::new(),
             allow_reuse: true,
             generation: 2,
             tx,
@@ -1344,6 +1344,38 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_listings_share_one_answer_until_the_request_is_reopened() {
+        let (client, mut outgoing) = synthetic_connection_with(ClientOptions {
+            server_requests: true,
+            ..ClientOptions::default()
+        });
+        let mut events = client.subscribe();
+        let open = json!({"open_requests":[open_question("srq-repeat")]});
+        // hello, a history page and a live repeat can all arrive before the user answers.
+        client.inner.deliver_open_requests(&open, false);
+        let (_, early) = next_server_request(&mut events, "srq-repeat").await;
+        client.inner.deliver_open_requests(&open, false);
+        let (_, page) = next_server_request(&mut events, "srq-repeat").await;
+        client.inner.deliver_open_requests(&open, true);
+        let (_, resume) = next_server_request(&mut events, "srq-repeat").await;
+        client.inner.frame(1, open_question("srq-repeat"));
+        let (_, delayed) = next_server_request(&mut events, "srq-repeat").await;
+
+        page.respond(json!("first")).unwrap();
+        early.fail(-1, "duplicate").unwrap();
+        resume.respond(json!("duplicate")).unwrap();
+        assert_eq!(outgoing.recv().await.unwrap()["result"], "first");
+        assert!(outgoing.try_recv().is_err());
+
+        client.inner.deliver_open_requests(&open, true);
+        let (_, reopened) = next_server_request(&mut events, "srq-repeat").await;
+        delayed.respond(json!("stale")).unwrap();
+        reopened.respond(json!("new")).unwrap();
+        assert_eq!(outgoing.recv().await.unwrap()["result"], "new");
+        assert!(outgoing.try_recv().is_err());
     }
 
     #[tokio::test]
