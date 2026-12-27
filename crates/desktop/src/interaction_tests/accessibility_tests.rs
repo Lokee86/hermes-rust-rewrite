@@ -497,6 +497,85 @@ fn reader_annotations_do_not_add_render_layers() {
 }
 
 #[test]
+fn reader_reconnect_keeps_editor_focus_and_a_link_press_survives_detaching() {
+    use crate::accessibility;
+    use iced_core::{Event, clipboard, mouse};
+
+    isolated_ui_test(|| {
+        let mut app = chat();
+        reply(&mut app, "[Open docs](https://example.org/docs)");
+        let id = app.webview.window.unwrap();
+        let mut renderer = block_on(iced::Renderer::new(
+            crate::appearance::UI_FONT,
+            14.into(),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let build = |cache, renderer: &mut iced::Renderer| {
+            UserInterface::build(app.view_window(id), Size::new(1200., 850.), cache, renderer)
+        };
+        accessibility::close();
+        let mut ui = build(Cache::new(), &mut renderer);
+        ui.operate(&renderer, &mut focusable::focus(Id::new(COMPOSER_ID)));
+        accessibility::simulate_reader();
+        ui = build(ui.into_cache(), &mut renderer);
+        accessibility::close();
+        ui = build(ui.into_cache(), &mut renderer);
+        accessibility::simulate_reader();
+        ui = build(ui.into_cache(), &mut renderer);
+
+        let mut read = Read::new(id, 1., Point::ORIGIN, None);
+        ui.operate(&renderer, &mut read);
+        let tree = read.tree().unwrap();
+        assert_eq!(focused(&tree).value(), Some("深蓝色 draft"));
+        let link = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.value() == Some("Open docs"))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        let cursor = mouse::Cursor::Available(Point::new(
+            link.x0 as f32 + 4.,
+            ((link.y0 + link.y1) / 2.) as f32,
+        ));
+
+        // Start the press with a reader attached. Finish with the plain widget.
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left,
+            ))],
+            cursor,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(!messages.iter().any(|m| matches!(m, Message::Link(_))));
+        accessibility::close();
+        ui = build(ui.into_cache(), &mut renderer);
+        let _ = ui.update(
+            &[Event::Mouse(mouse::Event::ButtonReleased(
+                mouse::Button::Left,
+            ))],
+            cursor,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        let links: Vec<_> = messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Link(href) => Some(href.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, ["https://example.org/docs"]);
+    });
+}
+
+#[test]
 fn rendered_reply_includes_link_text_and_emphasis_but_no_hidden_destination() {
     isolated_ui_test(|| {
         let mut app = chat();
