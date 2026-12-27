@@ -24,6 +24,35 @@ fn refresh_requires_a_valid_bot_name_and_its_idle_chat() {
 }
 
 #[test]
+fn a_stale_bot_form_keeps_its_draft_until_the_latest_details_are_reopened() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let library = app.library.clone().unwrap();
+        let bot = library.create_bot("Helper", "", "Original", "").unwrap();
+        app.bots.refresh(Some(&library));
+        let _ = update(&mut app, Action::Edit(bot.name.clone()));
+        let _ = update(&mut app, Action::Name("Local draft".into()));
+        app.bots.form.as_mut().unwrap().soul = text_editor::Content::with_text("Draft instructions");
+
+        library.update_bot(&bot.name, "New name", "Other window", "!").unwrap();
+        let _ = update(&mut app, Action::Save);
+        let draft = app.bots.form.as_ref().unwrap();
+        assert_eq!(draft.name, "Local draft");
+        assert_eq!(draft.soul.text(), "Draft instructions");
+        assert!(app.bots.error.as_deref().unwrap().contains("changed"));
+
+        let _ = update(&mut app, Action::Cancel);
+        let _ = update(&mut app, Action::Edit(bot.name.clone()));
+        let latest = app.bots.form.as_ref().unwrap();
+        assert_eq!(latest.name, "New name");
+        assert_eq!(latest.description, "Other window");
+        assert_eq!(latest.emoji, "!");
+        assert!(latest.soul.text().contains("Original"));
+        assert!(app.bots.error.is_none());
+    });
+}
+
+#[test]
 fn groups_remain_readable_and_deletable_after_the_last_bot_is_removed() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();

@@ -127,8 +127,6 @@
     "crates/gateway/src/owner/cli/admin.rs#request": 35,
     "crates/gateway/src/owner/cli/chat.rs#follow": 49,
     "crates/gateway/src/owner/cli/chat.rs#parse": 30,
-    "crates/gateway/src/owner/cli/chat/interactive.rs#control": 29,
-    "crates/gateway/src/owner/cli/chat/interactive.rs#output": 26,
     "crates/gateway/src/owner/cli/client.rs#run": 32,
     "crates/gateway/src/owner/cli/skills.rs#run": 40,
     "crates/gateway/src/owner/cli/telegram.rs#run": 53,

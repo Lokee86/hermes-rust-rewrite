@@ -317,20 +317,66 @@ impl Library {
     }
 
     pub fn update_bot(&self, name: &str, display_name: &str, description: &str, emoji: &str) -> Result<Bot> {
+        self.change_bot(name, display_name, description, emoji, None)
+    }
+
+    /// Load the bot editor from disk under the same locks as its save.
+    pub fn bot_edit_snapshot(&self, name: &str) -> Result<(RegisteredBot, String)> {
+        let _profiles = self.lock_profiles()?;
+        let _lock = self.lock_roster()?;
+        let roster = self.read_roster()?;
+        ensure!(!roster.profile_deletions.contains_key(name), "Retry deleting this bot before changing it");
+        let (profile, _) = self.checked_bot_profile(&roster, name)?.context("The bot profile is unavailable")?;
+        let bot = roster.bots.iter().find(|bot| bot.name == name).context("This bot no longer exists")?;
+        let original = RegisteredBot { id: roster.registration(bot), bot: bot.clone() };
+        Ok((original, profiles::soul::read_soul(&profile)?))
+    }
+
+    pub fn save_bot_edit(
+        &self, original: &RegisteredBot, saved: &str, display_name: &str,
+        description: &str, emoji: &str, text: &str,
+    ) -> Result<Bot> {
+        self.change_bot(&original.bot.name, display_name, description, emoji, Some((original, saved, text)))
+    }
+
+    fn change_bot(
+        &self, name: &str, display_name: &str, description: &str, emoji: &str,
+        edit: Option<(&RegisteredBot, &str, &str)>,
+    ) -> Result<Bot> {
         let _profiles = self.lock_profiles()?;
         let _lock = self.lock_roster()?;
         let mut roster = self.read_roster()?;
         ensure!(!roster.profile_deletions.contains_key(name), "Retry deleting this bot before changing it");
-        let bot = roster.bots.iter_mut().find(|bot| bot.name == name).context("This bot no longer exists")?;
+        let change = if let Some((original, saved, text)) = edit {
+            ensure!(roster.bot_by_registration(&original.id) == Some(&original.bot), "{}", profiles::soul::EDIT_CONFLICT);
+            let (profile, _) = self.checked_bot_profile(&roster, name)?
+                .context("The bot profile is unavailable")?;
+            profiles::soul::check_soul(&profile, saved)?;
+            (saved != text).then_some((profile, text))
+        } else {
+            None
+        };
+        let index = roster.bots.iter().position(|bot| bot.name == name).context("This bot no longer exists")?;
         ensure!(!display_name.trim().is_empty(), "Give the bot a name");
+        let bot = &mut roster.bots[index];
+        let previous = bot.clone();
         bot.display_name = display_name.trim().into(); bot.description = description.trim().into(); bot.emoji = emoji.trim().chars().take(4).collect();
         let updated = bot.clone();
-        atomic_json(&self.roster_path(), &roster)?;
+        if previous != updated {
+            atomic_json(&self.roster_path(), &roster)?;
+        }
+        if let Some((profile, text)) = change && let Err(error) = profiles::soul::write_soul(&profile, text) {
+            if previous != updated {
+                roster.bots[index] = previous;
+                atomic_json(&self.roster_path(), &roster).context("Could not restore bot details after saving the instructions failed")?;
+            }
+            return Err(error);
+        }
         Ok(updated)
     }
 
     pub fn bot_soul(&self, name: &str) -> Result<String> {
-        Ok(fs::read_to_string(self.bot_profile(name)?.join("SOUL.md")).unwrap_or_default())
+        profiles::soul::read_soul(&self.bot_profile(name)?)
     }
     pub fn set_bot_soul(&self, name: &str, text: &str) -> Result<()> {
         let _profiles_lock = self.lock_profiles()?;
@@ -339,8 +385,7 @@ impl Library {
         ensure!(!roster.profile_deletions.contains_key(name), "Retry deleting this bot before changing it");
         let (profile, _) = self.checked_bot_profile(&roster, name)?
             .context("The bot profile is unavailable")?;
-        let mut file = NamedTempFile::new_in(&profile)?; file.write_all(text.as_bytes())?; file.persist(profile.join("SOUL.md"))?;
-        Ok(())
+        profiles::soul::write_soul(&profile, text)
     }
 
     /// Removes the bot and its owned profile. Legacy directories are retained.
