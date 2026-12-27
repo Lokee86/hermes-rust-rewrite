@@ -1,5 +1,5 @@
-//! A disposable daemon that answers like signal-cli 0.14.10: accounts load when the event stream
-//! names them, and an unlinked account keeps its open stream.
+//! A disposable daemon that answers like signal-cli 0.14.10: accounts load on a targeted RPC
+//! or event stream, and an unlinked account keeps its open stream.
 use super::*;
 use axum::{
     Json, Router,
@@ -49,11 +49,19 @@ struct Fixture {
     page: Mutex<bool>,
     /// Accounts on disk, and the ones the daemon has loaded.
     linked: Mutex<bool>,
+    number: Mutex<Option<&'static str>>,
     loaded: Mutex<bool>,
     streams: Mutex<Vec<mpsc::UnboundedSender<Bytes>>>,
     opened: AtomicUsize,
     resumed: Mutex<Option<String>>,
     lists: AtomicUsize,
+    fail_list: Mutex<bool>,
+    targeted: AtomicUsize,
+    hold_version: Mutex<Option<Arc<Notify>>>,
+    hold_send: Mutex<Option<Arc<Notify>>>,
+    waiting: Notify,
+    sent: Mutex<Vec<Value>>,
+    uncertain: Mutex<bool>,
 }
 
 type Shared = State<Arc<Fixture>>;
@@ -62,21 +70,57 @@ async fn rpc(State(daemon): Shared, Json(request): Json<Value>) -> Reply {
     let mut reply = json!({"jsonrpc":"2.0","id":request["id"]});
     if request["method"] == "listAccounts" {
         daemon.lists.fetch_add(1, Ordering::SeqCst);
+        if std::mem::take(&mut *daemon.fail_list.lock().unwrap()) {
+            return Status::SERVICE_UNAVAILABLE.into_response();
+        }
     }
     match request["method"].as_str().unwrap() {
         "version" if *daemon.version_error.lock().unwrap() => {
             reply["error"] = json!({"code":-32603,"message":"temporarily unavailable"});
         }
-        "version" => reply["result"] = json!({"version":*daemon.version.lock().unwrap()}),
+        "version" => {
+            let gate = daemon.hold_version.lock().unwrap().take();
+            if let Some(gate) = gate {
+                daemon.waiting.notify_one();
+                gate.notified().await;
+            }
+            if let Some(account) = request["params"].get("account") {
+                assert_eq!(account, ACI);
+                daemon.targeted.fetch_add(1, Ordering::SeqCst);
+                if !*daemon.linked.lock().unwrap() {
+                    reply["error"] = json!({"code":-32602,"message":"Account not found"});
+                    return Json(reply).into_response();
+                }
+                *daemon.loaded.lock().unwrap() = true;
+            }
+            reply["result"] = json!({"version":*daemon.version.lock().unwrap()});
+        }
         "listAccounts" if *daemon.single.lock().unwrap() => {
             reply["error"] = json!({"code":-32601,"message":"Method not implemented"});
         }
         "listAccounts" => {
             let mut accounts = vec![json!({"number":"+15550199","aci":Uuid::from_u128(7)})];
             if *daemon.loaded.lock().unwrap() {
-                accounts.push(json!({"number":NUMBER,"aci":ACI}));
+                accounts.push(json!({"number":*daemon.number.lock().unwrap(),"aci":ACI}));
             }
             reply["result"] = json!(accounts);
+        }
+        "send" => {
+            let params = &request["params"];
+            daemon.sent.lock().unwrap().push(request.clone());
+            let gate = daemon.hold_send.lock().unwrap().take();
+            if let Some(gate) = gate {
+                daemon.waiting.notify_one();
+                gate.notified().await;
+            }
+            let timestamp = if *daemon.uncertain.lock().unwrap() {
+                0
+            } else {
+                params["timestamp"].as_i64().unwrap()
+            };
+            reply["result"] = json!({"timestamp":timestamp,"results":[{
+                "recipientAddress":{"uuid":params["recipient"][0]},"type":"SUCCESS"
+            }]});
         }
         other => panic!("unexpected method {other}"),
     }
@@ -113,6 +157,7 @@ async fn events(State(daemon): Shared, Query(query): Query<BTreeMap<String, Stri
 impl Fixture {
     async fn start() -> (Arc<Self>, String, Server) {
         let daemon = Arc::new(Self::default());
+        *daemon.number.lock().unwrap() = Some(NUMBER);
         *daemon.version.lock().unwrap() = "0.14.10".into();
         *daemon.linked.lock().unwrap() = true;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -129,6 +174,10 @@ impl Fixture {
     /// Streams whose client is still connected.
     fn listening(&self) -> usize {
         self.streams.lock().unwrap().iter().filter(|stream| !stream.is_closed()).count()
+    }
+
+    fn number(&self) -> &'static str {
+        self.number.lock().unwrap().unwrap_or(NUMBER)
     }
 
     fn unlink(&self) {
@@ -578,6 +627,8 @@ fn retries_spread_between_half_and_the_whole_delay() {
     assert!(waits.iter().all(|wait| (delay / 2..=delay).contains(wait)));
     assert!(waits.len() > 1);
 }
+
+mod profile;
 
 mod owner {
     use crate::intake::{LinkedDevice, parse_envelope};

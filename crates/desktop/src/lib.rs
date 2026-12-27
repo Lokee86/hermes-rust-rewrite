@@ -1276,6 +1276,9 @@ impl Mercury {
         if self.screen == Screen::Cron {
             return self.escape_scheduled(*modifiers, window);
         }
+        if let Some(task) = self.escape_chat_input(*modifiers, window) {
+            return Some(task);
+        }
         if status != iced::event::Status::Ignored { return None; }
         if self.artwork.is_some() && self.screen == Screen::Artifacts
             && let Some(message) = self.artifacts.portal_key(event) { return Some(self.update(Message::Artifacts(message))); }
@@ -1285,6 +1288,19 @@ impl Mercury {
         self.layout_menu = false;
         self.attach_menu = false;
         Some(Task::none())
+    }
+    /// Cancel an inline chat rename or close sidebar chat search on plain Escape in the main
+    /// window, even when the text input captured the key, and return focus to the composer.
+    fn escape_chat_input(&mut self, modifiers: keyboard::Modifiers, window: iced::window::Id) -> Option<Task<Message>> {
+        if self.screen != Screen::Chat || (!self.chat_search && self.rename.is_none()) { return None; }
+        if self.layout_menu || self.attach_menu || self.statusbar.menu.is_some() { return None; }
+        if self.webview.window != Some(window) || !modifiers.is_empty() || !self.main_window_uncovered() { return None; }
+        if self.rename.is_some() {
+            self.rename = None;
+            return Some(widget::operation::focus(COMPOSER_ID));
+        }
+        let _ = self.toggle_chat_search();
+        Some(widget::operation::focus(COMPOSER_ID))
     }
     /// Handle plain Escape on the uncovered Routines screen (even when a form or search input
     /// captured the key): step back through dialogs, gallery, editor, or search before returning

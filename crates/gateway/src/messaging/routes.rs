@@ -1,6 +1,6 @@
 use super::{
     runtime::{Ingress, blocking, db, valid_id},
-    store::{Route, Store, key, read_route},
+    store::{Route, Store, read_route},
     types::*,
 };
 use anyhow::{Result, ensure};
@@ -121,30 +121,6 @@ impl Store {
             )?;
             Ok(())
         })
-    }
-
-    pub(super) fn notification(
-        &self,
-        route: &Route,
-        producer: &str,
-        text: String,
-    ) -> Result<String> {
-        ensure!(
-            !text.trim().is_empty() && text.len() <= super::runtime::MAX_TEXT,
-            "Invalid messaging notification"
-        );
-        let id = key("notification", &producer)?;
-        self.enqueue(
-            route,
-            &DeliveryIntent {
-                id: id.clone(),
-                room: route.room.clone(),
-                reply_anchor: None,
-                edit_target: None,
-                body: DeliveryBody::Reply(Message::text(text)),
-            },
-        )?;
-        Ok(id)
     }
 }
 

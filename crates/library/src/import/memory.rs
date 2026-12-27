@@ -99,20 +99,27 @@ pub(super) fn opted_out(config: &Value) -> bool {
 }
 
 fn provider_notice(config: &Value) -> Option<String> {
-    if opted_out(config) {
-        return Some("Memory is switched off in the source. A default destination switches off too. Check any existing provider choice before starting a chat.".into());
+    let mut notices = Vec::new();
+    let off = opted_out(config);
+    if off {
+        notices.push("Memory is switched off in the source. A default destination switches off too. No Markdown notes transfer. Check any existing provider choice before starting a chat.".to_owned());
     }
-    let id = config["memory"]["provider"].as_str()?.trim();
-    let provider = match id {
-        "" | "auto" | "notes" | "builtin" => return None,
-        "reliquary" => return Some("Reliquary records, approved identity, project grants and shared stores stay with their owners. Enroll and authorize them separately.".into()),
+    let stored = config["memory"]["provider"].as_str().unwrap_or_default();
+    let id = stored.trim();
+    match id {
+        "" | "auto" | "notes" | "builtin" => {}
+        "off" if stored == "off" => {}
+        "reliquary" => notices.push("Reliquary records, approved identity, project grants and shared stores stay with their owners. Enroll and authorize them separately.".into()),
+        "external" => notices.push("External memory records and connector credentials stay with their owners. Access requires a separate connection to the designated server.".into()),
+        _ if id.starts_with("plugin:") => notices.push("Memory plugin records, settings and credentials stay with the source plugin. Set up the plugin separately to use them.".into()),
         "honcho" | "hindsight" | "supermemory" | "mem0" | "openviking" | "holographic"
-        | "byterover" | "retaindb" => id,
-        _ => "External or plugin",
-    };
-    Some(format!(
-        "{provider} memory records and credentials stay with the provider. Choose a supported provider in Memory settings and reconnect it separately. Only enabled Markdown notes can transfer."
-    ))
+        | "byterover" | "retaindb" => notices.push(format!("{id} memory records and credentials stay with the provider. Reconnect it separately to use them.")),
+        _ => notices.push("External or plugin memory records and credentials stay with the provider. Choose a supported provider in Memory settings and reconnect it separately.".into()),
+    }
+    if !off && !notices.is_empty() {
+        notices.push("Only enabled Markdown notes can transfer.".into());
+    }
+    (!notices.is_empty()).then(|| notices.join(" "))
 }
 
 fn skipped(origin: &str, label: &str, reason: &str) -> PreviewItem {

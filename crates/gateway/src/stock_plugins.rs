@@ -7,6 +7,15 @@ use reliquary_governance::{PolicyCatalog, ProfileId, ScopeId, VerifiedIdentity};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// An optional local messaging queue can commit its own state in the same
+/// profile transaction as the gateway notification. Only the owner sends.
+#[derive(Clone, Copy)]
+pub struct MessagingPlugin {
+    pub enabled: fn(&Path) -> bool,
+    pub methods: &'static [&'static str],
+    pub command: fn(&rusqlite::Transaction<'_>, &str, &serde_json::Value) -> Result<serde_json::Value>,
+}
+
 /// Cross-chat suggestions live in an optional store. The gateway chooses the
 /// root and proves the caller owns it before any callback receives a prompt.
 #[derive(Clone, Copy)]

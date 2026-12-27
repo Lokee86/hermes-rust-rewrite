@@ -8,7 +8,7 @@ use std::{net::SocketAddr, path::Path, process::ExitCode};
 
 pub use mercury_gateway_core::capture_report_environment;
 
-/// Offline, typed delivery evidence only. No device registration or listener.
+/// Signal helpers. Only the `signal` feature registers profile methods.
 #[cfg(feature = "signal-delivery")]
 pub use mercury_signal_plugin as signal_delivery;
 
@@ -22,6 +22,8 @@ const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
     mercury_whatsapp_plugin::CLOUD_ADAPTER,
     #[cfg(feature = "relay")]
     mercury_relay_plugin::STOCK_ADAPTER,
+    #[cfg(feature = "signal")]
+    mercury_signal_plugin::STOCK_ADAPTER,
 ];
 
 fn configure_optional_plugins(config: &mut GatewayConfig) {
@@ -104,6 +106,10 @@ fn configure_document(config: &mut GatewayConfig) {
 fn configure_stock_plugins(config: &mut GatewayConfig) {
     configure_optional_plugins(config);
     configure_document(config);
+    #[cfg(feature = "handoff")]
+    {
+        config.messaging_plugin = Some(mercury_handoff_plugin::PLUGIN);
+    }
     #[cfg(feature = "prompt-history")]
     {
         use mercury_local_prompt_history_plugin as history;
@@ -146,6 +152,7 @@ fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     assert!(config.document_plugin.is_none());
     assert!(config.image_plugin.is_none());
     assert!(config.prompt_history.is_none());
+    assert!(config.messaging_plugin.is_none());
     assert!(config.peer_adapter.is_none());
     assert!(config.teams_plugin.is_none());
     configure_stock_plugins(&mut config);
@@ -157,6 +164,7 @@ fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     assert_eq!(config.document_plugin.is_some(), cfg!(feature = "document"));
     assert_eq!(config.image_plugin.is_some(), cfg!(feature = "image-generation"));
     assert_eq!(config.prompt_history.is_some(), cfg!(feature = "prompt-history"));
+    assert_eq!(config.messaging_plugin.is_some(), cfg!(feature = "handoff"));
     assert_eq!(config.peer_adapter.is_some(), cfg!(feature = "a2a"));
     assert!(config.teams_plugin.is_some());
     assert_eq!(config.stock_adapters.len(), STOCK_MESSENGERS.len());

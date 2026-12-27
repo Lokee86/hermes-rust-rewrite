@@ -12,6 +12,7 @@ name = "status_report_environment"
 harness = false
 
 [features]
+handoff = ["dep:mercury-handoff-plugin"]
 prompt-history = ["dep:mercury-local-prompt-history-plugin"]
 openai-server = ["dep:mercury-openai-plugin"]
 a2a = ["dep:mercury-a2a-plugin"]
@@ -19,6 +20,7 @@ acp = ["dep:mercury-acp-plugin"]
 codex-runtime = ["dep:mercury-codex-runtime-plugin"]
 signal-delivery = ["dep:mercury-signal-plugin"]
 relay = ["dep:mercury-relay-plugin"]
+signal = ["signal-delivery"]
 warlock = ["mercury-gateway-core/warlock"]
 default = ["reliquary", "optimization", "kanban-github", "document", "image-generation"]
 computer-use = ["dep:mercury-computer-use-plugin"]
@@ -31,6 +33,7 @@ timeline = ["dep:mercury-timeline-plugin", "dep:mercury-engine"]
 management = ["dep:mercury-management-plugin"]
 
 [dependencies]
+mercury-handoff-plugin = { path = "../plugins/handoff", optional = true }
 mercury-local-prompt-history-plugin = { path = "../plugins/prompt-history", optional = true }
 mercury-openai-plugin = { path = "../plugins/openai", optional = true }
 mercury-a2a-plugin = { path = "../plugins/a2a", optional = true }

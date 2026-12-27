@@ -42,6 +42,95 @@ fn blob_names(live: &LiveSession) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn bmp_uploads_are_staged_as_png_and_admitted() {
+    use base64::Engine as _;
+    let bmp = |pixel: [u8; 3]| {
+        let mut data = b"BM".to_vec();
+        data.extend_from_slice(&62u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&54u32.to_le_bytes());
+        data.extend_from_slice(&40u32.to_le_bytes());
+        data.extend_from_slice(&2i32.to_le_bytes());
+        data.extend_from_slice(&1i32.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&24u16.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&0i32.to_le_bytes());
+        data.extend_from_slice(&0i32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&pixel);
+        data.extend_from_slice(&[0xff, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(data.len(), 62);
+        data
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bmp([0x00, 0x00, 0xff]));
+    for (filename, expected) in [("photo.bmp", "photo.png"), ("PHOTO.BMP", "PHOTO.png"), ("", "image.png")] {
+        let (_dir, gateway, sid, local) = started_session().await;
+        let attached = gateway.shared
+            .dispatch("image.attach_bytes", &json!({
+                "session_id":sid, "content_base64":encoded, "filename":filename,
+            }), &local)
+            .await
+            .unwrap();
+        assert_eq!(attached["name"], expected);
+        let live = gateway.shared.session(&sid).await.unwrap();
+        let (staged, preview) = {
+            let view = lock(&live.view);
+            let (path, attachment) = view.authority.staged.iter().next().unwrap();
+            (path.clone(), attachment.clone())
+        };
+        assert_eq!(attached["path"], staged);
+        assert_eq!((preview.name.as_str(), preview.media_type.as_str()), (expected, "image/png"));
+        let blob = preview.data(&live.dir).unwrap();
+        assert!(blob.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(attached["bytes"], blob.len());
+        // The staged path is admitted as a PNG snapshot.
+        gateway.shared
+            .dispatch("prompt.submit", &json!({
+                "session_id":sid, "request_id":"bmp-turn", "text":"look",
+                "attachments":[{"path":staged, "mime":"image/png"}],
+            }), &local)
+            .await
+            .unwrap();
+        let receipt = lock(&live.view).authority.receipts.back().unwrap().clone();
+        assert_eq!(receipt.attachments[0].media_type, "image/png");
+        gateway.shutdown().await.unwrap();
+    }
+    let (dir, gateway, sid, local) = started_session().await;
+    let live = gateway.shared.session(&sid).await.unwrap();
+    for (filename, media) in [("lie.png", "image/bmp"), ("ok.bmp", "image/jpeg")] {
+        let result = gateway.shared.dispatch("image.attach_bytes", &json!({
+            "session_id":sid, "content_base64":format!("data:{media};base64,{encoded}"), "filename":filename,
+        }), &local).await.unwrap_err();
+        assert!(result.message.contains("does not match"), "{}", result.message);
+    }
+    assert!(blob_names(&live).is_empty());
+    let path = dir.path().join("local.BMP");
+    fs::write(&path, bmp([0x00, 0x00, 0xff])).unwrap();
+    let attached = gateway.shared.dispatch("image.attach", &json!({"session_id":sid, "path":path}), &local).await.unwrap();
+    assert_eq!(attached["name"], "local.png");
+    assert_eq!(lock(&live.view).authority.staged.values().next().unwrap().media_type, "image/png");
+    gateway.shutdown().await.unwrap();
+
+    // Undecodable BMP data refuses instead of staging a corrupt image.
+    let (_dir, gateway, sid, local) = started_session().await;
+    let broken = base64::engine::general_purpose::STANDARD.encode(b"BM".iter().chain(b"not a bitmap").copied().collect::<Vec<_>>());
+    let probe = gateway.shared
+        .dispatch("image.attach_bytes", &json!({
+            "session_id":sid, "content_base64":broken, "filename":"photo.bmp",
+        }), &local)
+        .await
+        .unwrap_err();
+    assert!(probe.message.contains("unreadable BMP"), "{}", probe.message);
+    let live = gateway.shared.session(&sid).await.unwrap();
+    assert!(lock(&live.view).authority.staged.is_empty());
+    assert!(blob_names(&live).is_empty());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn refused_image_staging_leaves_no_new_blob() {
     use base64::Engine as _;
     let (_dir, gateway, sid, local) = started_session().await;

@@ -8,7 +8,8 @@
 [hidden] { display:none !important }
 body { margin:auto; max-width:78rem; padding:1rem }
 header, main { display:flex; gap:1rem; justify-content:space-between }
-header { align-items:center; padding-bottom:1rem; border-bottom:1px solid var(--line) }
+header { flex-wrap:wrap; align-items:center; padding-bottom:1rem; border-bottom:1px solid var(--line) }
+#profile-settings, #profile { max-width:100% }
 #profile-settings { align-items:center; gap:.4rem }
 #profile-summary { margin:.4rem 0 0; color:GrayText }
 nav { width:17rem; flex:none }
@@ -25,6 +26,7 @@ nav { width:17rem; flex:none }
 section { flex:1; min-width:0; padding-inline:1rem }
 h1,h2 { font-size:1.18rem; margin:1rem 0 }
 button { color:inherit; background:Canvas; border:1px solid var(--line); border-radius:.5rem; padding:.55rem .85rem; font:inherit; cursor:pointer }
+:focus-visible { outline:3px solid Highlight; outline-offset:2px }
 button:hover, [aria-current=true] { background:var(--active) }
 textarea { display:block; box-sizing:border-box; width:100%; padding:.75rem; font:inherit; margin:.45rem 0; border:1px solid var(--line); border-radius:.5rem; resize:vertical }
 #live { white-space:pre-wrap; overflow-wrap:anywhere }
@@ -34,12 +36,13 @@ button,h2,article { overflow-wrap:anywhere }
 article { border-bottom:1px solid var(--line); padding-block:1rem }
 article p { white-space:pre-wrap; margin:.35rem 0 }
 #controls { display:grid; gap:.5rem; margin-bottom:1rem }
-.control { border:1px solid var(--line); border-radius:.5rem; padding:.75rem }
+.control { min-width:0; overflow-wrap:anywhere; border:1px solid var(--line); border-radius:.5rem; padding:.75rem }
+.control h3 { font-size:1rem; margin:0 }
 .control pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:.4rem 0; font:inherit }
 .control textarea { margin:.35rem 0 }
 #pending { margin:.35rem 0; padding-left:1.2rem }
 #pending li { overflow-wrap:anywhere }
-#file { display:block; margin:.35rem 0 }
+#file { display:block; max-width:100%; margin:.35rem 0 }
 @media(max-width:44rem){ main{display:block} nav{width:auto} section{padding:0} #chats{max-height:32vh;overflow:auto} }
 </style>
 <header><strong>Mercury</strong>
@@ -90,7 +93,7 @@ article p { white-space:pre-wrap; margin:.35rem 0 }
 <textarea id="prompt" rows="3"></textarea>
 <label for="file">Attach file</label>
 <input id="file" type="file" multiple>
-<ul id="pending" aria-label="Files to send"></ul>
+<ul id="pending" aria-label="Files to send" aria-live="polite" aria-relevant="additions removals text"></ul>
 <button id="send" disabled>Send</button>
 </form>
 </section>
@@ -132,8 +135,6 @@ function resetList() {
   offset = 0;
   known.clear();
   clearInbox();
-  el('controls').replaceChildren();
-  el('controls').dataset.signature = '';
   el('more').hidden = el('earlier').hidden = true;
   el('more').removeAttribute('aria-disabled');
   el('chats').replaceChildren();
@@ -234,7 +235,8 @@ function draftSignature(chat) {
 function display() {
   const chat = selected?.state;
   el('compose').hidden = !chat || !canSend || !profilesReady;
-  el('live').textContent = chat?.preview || '';
+  const preview = chat?.preview || '';
+  if (el('live').textContent !== preview) el('live').textContent = preview;
   const notice = chat?.notice || '';
   if (el('receipt').textContent !== notice) el('receipt').textContent = notice;
   renderControls(chat);
@@ -297,18 +299,41 @@ el('file').onchange = () => {
 };
 function renderAttachments(chat) {
   const items = chat?.attachments || [];
-  el('pending').replaceChildren(...items.map((item, index) => {
-    const row = document.createElement('li');
-    row.textContent = item.name + (item.path ? ' · ready' : '');
-    if (chat && canSend && !chat.sending) {
-      row.append(' ', action('Remove', () => {
+  const pending = el('pending');
+  const file = el('file');
+  file.disabled = !chat || !canSend || !!chat.sending || !!chat.run;
+  const focused = [...pending.children].findIndex(row => row.contains(document.activeElement));
+  const rows = items.map(item => {
+    if (!item.row) {
+      const row = item.row = document.createElement('li');
+      const remove = action('Remove', () => {
+        const index = chat.attachments.indexOf(item);
+        if (index < 0 || selected?.state !== chat || !canSend || chat.sending) return;
         chat.attachments.splice(index, 1);
         display();
-      }));
+      });
+      remove.setAttribute('aria-label', 'Remove ' + item.name);
+      row.append(document.createTextNode(''), ' ', remove);
     }
-    return row;
-  }));
-  el('file').disabled = !chat || !canSend || !!chat.sending || !!chat.run;
+    const label = item.name + (item.path ? ' · ready' : '');
+    if (item.row.firstChild.data !== label) item.row.firstChild.data = label;
+    item.row.lastChild.hidden = !canSend || !!chat.sending;
+    return item.row;
+  });
+  const removedFocus = focused >= 0 && !rows.includes(pending.children[focused]);
+  syncControls(pending, rows);
+  if (removedFocus) (rows[Math.min(focused, rows.length - 1)]?.lastChild || file).focus();
+}
+function syncControls(panel, nodes) {
+  const keep = new Set(nodes);
+  for (const child of [...panel.children]) if (!keep.has(child)) child.remove();
+  // Follow replay order without detaching the focused field during composition.
+  let previous = null;
+  for (const node of nodes) {
+    const slot = previous ? previous.nextElementSibling : panel.firstElementChild;
+    if (node !== slot && !node.contains(document.activeElement)) panel.insertBefore(node, slot);
+    previous = node;
+  }
 }
 async function attachStaged(sessionId, name, staged, profile) {
   const ticketResponse = await fetch(base + withProfile('api/auth/ws-ticket', profile), {
@@ -379,67 +404,101 @@ async function stageAttachments(chat, profile, current) {
     item.path = attached;
   }
 }
-function promptId(prompt) {
-  return prompt?.prompt_id || prompt?.request_id;
-}
-function rememberPrompt(run, prompt, kind) {
-  const id = promptId(prompt);
+// Replayed controls share their input and in-flight state only for the same question or action.
+function rememberPrompt(run, prompt, kind, previous = run.pending) {
+  const id = prompt?.prompt_id || prompt?.request_id;
   if (!id) return;
-  run.pending.set(id, {...prompt, id, kind:prompt?.kind || kind});
+  kind = prompt.kind || kind;
+  const key = JSON.stringify([kind, prompt.execution_generation, prompt.question, prompt.choices,
+    prompt.tool_name, prompt.command, prompt.description]);
+  const prior = previous.get(id);
+  run.pending.set(id, prior?.key === key ? prior : {...prompt, id, kind, key, view:null, error:'', sending:false});
 }
 function pendingNotice(run) {
   const first = run.pending.keys().next().value;
   if (!first) return '';
   return run.pending.get(first).kind === 'clarification' ? 'Waiting for your answer.' : 'Waiting for your approval.';
 }
-function controlsSignature(chat) {
-  if (!canSend || !chat?.run?.pending) return '';
-  return [...chat.run.pending.values()]
-    .map(prompt => [prompt.id, prompt.kind, prompt.sending ? 1 : 0, prompt.error || ''].join(':'))
-    .join('|');
+let controlNumber = 0;
+function controlView(chat, prompt) {
+  const card = document.createElement('div');
+  card.className = 'control';
+  card.dataset.promptKind = prompt.kind;
+  card.setAttribute('role', 'group');
+  const heading = document.createElement('h3');
+  heading.tabIndex = -1;
+  heading.id = 'control-' + ++controlNumber;
+  card.setAttribute('aria-labelledby', heading.id);
+  const error = document.createElement('p');
+  error.setAttribute('role', 'alert');
+  error.id = heading.id + '-error';
+  const description = document.createElement('p');
+  description.id = heading.id + '-description';
+  const buttons = [];
+  let input;
+  if (prompt.kind === 'clarification') {
+    heading.textContent = 'Mercury needs an answer';
+    description.textContent = prompt.question || '';
+    const label = document.createElement('label');
+    label.textContent = 'Answer';
+    input = document.createElement('textarea');
+    input.rows = 2;
+    input.id = heading.id + '-answer';
+    label.htmlFor = input.id;
+    input.setAttribute('aria-describedby', description.id + ' ' + error.id);
+    input.oninput = () => {
+      if (input.hasAttribute('aria-invalid') && input.value.trim()) {
+        input.removeAttribute('aria-invalid');
+        error.textContent = prompt.error = '';
+      }
+    };
+    const submit = action('Answer', () => respond(chat, prompt, {answer:input.value.trim()}));
+    buttons.push(submit);
+    card.append(heading, description, label, input, submit, error);
+  } else {
+    heading.textContent = 'Approval needed · ' + (prompt.tool_name || 'tool');
+    const command = document.createElement('pre');
+    command.id = heading.id + '-command';
+    command.textContent = prompt.command || '';
+    description.textContent = prompt.description || 'Approve this tool call once?';
+    const approve = action('Approve once', () => respond(chat, prompt, {choice:'once'}));
+    const deny = action('Deny', () => respond(chat, prompt, {choice:'deny'}));
+    buttons.push(approve, deny);
+    card.append(heading, command, description, approve, ' ', deny, error);
+    card.setAttribute('aria-describedby', command.id + ' ' + description.id);
+  }
+  const context = card.getAttribute('aria-describedby') || description.id;
+  for (const button of buttons) button.setAttribute('aria-describedby', context + ' ' + error.id);
+  return {card, input, buttons, error};
 }
 function renderControls(chat) {
   const panel = el('controls');
-  const signature = controlsSignature(chat);
-  if (panel.dataset.signature === signature) return;
-  panel.dataset.signature = signature;
-  panel.replaceChildren();
-  if (!canSend || !chat?.run?.pending) return;
-  for (const prompt of chat.run.pending.values()) {
-    const card = document.createElement('div');
-    card.className = 'control';
-    card.dataset.promptKind = prompt.kind;
-    const error = document.createElement('p');
-    error.setAttribute('role', 'alert');
-    error.textContent = prompt.error || '';
-    if (prompt.kind === 'clarification') {
-      const heading = document.createElement('strong');
-      heading.textContent = 'Mercury needs an answer';
-      const question = document.createElement('p');
-      question.textContent = prompt.question || '';
-      const label = document.createElement('label');
-      label.textContent = 'Answer';
-      const input = document.createElement('textarea');
-      input.rows = 2;
-      input.value = prompt.answer || '';
-      input.disabled = !!prompt.sending;
-      input.oninput = () => { prompt.answer = input.value; };
-      const submit = action('Answer', () => answerClarification(chat, prompt, input));
-      submit.disabled = !!prompt.sending;
-      card.append(heading, question, label, input, submit, error);
-    } else {
-      const heading = document.createElement('strong');
-      heading.textContent = 'Approval needed · ' + (prompt.tool_name || 'tool');
-      const command = document.createElement('pre');
-      command.textContent = prompt.command || '';
-      const description = document.createElement('p');
-      description.textContent = prompt.description || 'Approve this tool call once?';
-      const approve = action('Approve once', () => settleApproval(chat, prompt, 'once'));
-      const deny = action('Deny', () => settleApproval(chat, prompt, 'deny'));
-      approve.disabled = deny.disabled = !!prompt.sending;
-      card.append(heading, command, description, approve, ' ', deny, error);
+  const active = document.activeElement;
+  const focused = panel.contains(active) && active.closest('.control');
+  const cards = [];
+  if (canSend && chat?.run) {
+    for (const prompt of chat.run.pending.values()) {
+      const {card, input, buttons, error} = prompt.view ??= controlView(chat, prompt);
+      cards.push(card);
+      if (card.hasAttribute('aria-busy') !== prompt.sending) {
+        if (prompt.sending) card.setAttribute('aria-busy', 'true');
+        else card.removeAttribute('aria-busy');
+      }
+      if (input && input.readOnly !== prompt.sending) input.readOnly = prompt.sending;
+      for (const button of buttons) {
+        if (button.hasAttribute('aria-disabled') === prompt.sending) continue;
+        if (prompt.sending) button.setAttribute('aria-disabled', 'true');
+        else button.removeAttribute('aria-disabled');
+      }
+      if (error.textContent !== prompt.error) error.textContent = prompt.error;
     }
-    panel.append(card);
+  }
+  let next = focused && focused.nextElementSibling;
+  while (next && !cards.includes(next)) next = next.nextElementSibling;
+  syncControls(panel, cards);
+  // Never move focus to an approval button as a side effect of settling another prompt.
+  if (focused && !active.isConnected && !el('compose').hidden) {
+    ((next || panel.lastElementChild)?.querySelector('h3') || el('prompt')).focus();
   }
 }
 async function control(path, body, profile) {
@@ -451,56 +510,39 @@ async function control(path, body, profile) {
   if (!response.ok) throw Object.assign(Error('control'), {status:response.status});
   return response.json();
 }
-async function settleApproval(chat, prompt, choice) {
-  if (!chat.run || prompt.sending) return;
-  prompt.sending = true;
-  prompt.error = '';
-  display();
-  try {
-    const path = '/' + encodeURIComponent(chat.id) + '/runs/' + encodeURIComponent(chat.run.id) +
-      '/approvals/' + encodeURIComponent(promptId(prompt));
-    await control(path, {choice, execution_generation:prompt.execution_generation}, chat.profile);
-    chat.run?.pending.delete(prompt.id);
-    if (chat.run) chat.notice = pendingNotice(chat.run) || 'Working…';
-  } catch (error) {
-    if (error.status === 401) {
-      reset();
-      clearRoutine();
-      el('notice').textContent = 'Access unavailable. Reload to sign in again.';
-    } else {
-      prompt.error = error.status === 403 ? 'This account cannot answer this approval.'
-        : 'Approval was not accepted. Try again.';
-    }
-  } finally {
-    prompt.sending = false;
-    display();
-  }
-}
-async function answerClarification(chat, prompt, input) {
-  if (!chat.run || prompt.sending) return;
-  const answer = (input?.value || prompt.answer || '').trim();
-  if (!answer) {
+async function respond(chat, prompt, body) {
+  const run = chat.run;
+  if (run?.pending.get(prompt.id) !== prompt || prompt.sending) return;
+  const answering = prompt.kind === 'clarification';
+  if (answering && !body.answer) {
     prompt.error = 'Enter an answer first.';
+    prompt.view.input.setAttribute('aria-invalid', 'true');
     display();
+    prompt.view.input.focus();
     return;
   }
   prompt.sending = true;
   prompt.error = '';
   display();
   try {
-    const path = '/' + encodeURIComponent(chat.id) + '/runs/' + encodeURIComponent(chat.run.id) +
-      '/clarifications/' + encodeURIComponent(promptId(prompt));
-    await control(path, {answer, execution_generation:prompt.execution_generation}, chat.profile);
-    chat.run?.pending.delete(prompt.id);
-    if (chat.run) chat.notice = pendingNotice(chat.run) || 'Working…';
+    const path = '/' + encodeURIComponent(chat.id) + '/runs/' + encodeURIComponent(run.id) +
+      (answering ? '/clarifications/' : '/approvals/') + encodeURIComponent(prompt.id);
+    await control(path, {...body, execution_generation:prompt.execution_generation}, chat.profile);
+    if (chat.run === run && run.pending.get(prompt.id) === prompt) {
+      run.pending.delete(prompt.id);
+      chat.notice = pendingNotice(run) || 'Working…';
+    }
   } catch (error) {
     if (error.status === 401) {
       reset();
       clearRoutine();
       el('notice').textContent = 'Access unavailable. Reload to sign in again.';
-    } else {
+    } else if (answering) {
       prompt.error = error.status === 403 ? 'This account cannot answer this question.'
         : 'Answer was not accepted. Try again.';
+    } else {
+      prompt.error = error.status === 403 ? 'This account cannot answer this approval.'
+        : 'Approval was not accepted. Try again.';
     }
   } finally {
     prompt.sending = false;
@@ -581,7 +623,7 @@ function watch(chat) {
     chat.preview = run.parts.map(part => (part.role === 'user' ? 'You · ' : '') + part.text).join('\n\n');
     if (selected?.state === chat) display();
   }
-  chat.notice = 'Waiting for Mercury…';
+  chat.notice = pendingNotice(run) || 'Waiting for Mercury…';
   preview();
   const url = base + 'api/sessions' + withProfile(run.path + '/events', routeProfile());
   const stream = run.stream = new EventSource(url + (run.cursor ? (url.includes('?') ? '&' : '?') + 'cursor=' + encodeURIComponent(run.cursor) : ''));
@@ -611,9 +653,10 @@ function watch(chat) {
             .map(m => ({role:m.role, id:m.tool_call_id, text:m.text ?? m.content}));
         }
         if (Array.isArray(data.pending_controls)) {
+          const previous = run.pending;
           run.pending = new Map();
           for (const prompt of data.pending_controls) {
-            rememberPrompt(run, prompt, prompt?.kind === 'clarification' ? 'clarification' : 'approval');
+            rememberPrompt(run, prompt, 'approval', previous);
           }
         }
         chat.notice = pendingNotice(run) || 'Working…';
@@ -639,6 +682,7 @@ function watch(chat) {
         break;
       default: return finish(chat, data.receipt, data.status);
     }
+    if (run.pending.size) chat.notice = pendingNotice(run);
     preview();
   };
   for (const type of ['message.delta','message.correction','tool.started','tool.completed','run.snapshot',

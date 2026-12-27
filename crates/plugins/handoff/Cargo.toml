@@ -1,0 +1,16 @@
+[package]
+name = "mercury-handoff-plugin"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+mercury-gateway-core = { path = "../../gateway/core" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde_json = "1"
+
+[dev-dependencies]
+mercury-engine = { path = "../../engine" }
+tempfile = "3"
+tokio.workspace = true
