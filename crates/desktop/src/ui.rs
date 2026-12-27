@@ -77,6 +77,17 @@ impl Palette {
         shell_art::small_text(if error { hex(0xcf222e) } else { self.muted }, self.background)
     }
 }
+#[cfg(test)]
+#[test]
+fn notices_use_the_error_or_muted_ink_adjusted_for_their_panel() {
+    for background in [Color::BLACK, Color::WHITE] {
+        let p = Palette { background, muted: hex(0x888888), ..palette(false) };
+        assert_eq!(p.notice_ink(true), shell_art::small_text(hex(0xcf222e), background));
+        assert_eq!(p.notice_ink(false), shell_art::small_text(p.muted, background));
+        assert_ne!(p.notice_ink(true), p.notice_ink(false));
+    }
+}
+
 const fn hex(value: u32) -> Color {
     Color::from_rgb(((value >> 16) & 255) as f32 / 255.0, ((value >> 8) & 255) as f32 / 255.0, (value & 255) as f32 / 255.0)
 }

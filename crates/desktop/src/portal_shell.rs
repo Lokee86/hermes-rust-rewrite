@@ -166,6 +166,31 @@ fn workspace_label(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+fn new_session_style(dark: bool, foreground: iced::Color, status: button::Status) -> button::Style {
+    let tint = if matches!(status, button::Status::Hovered) { 0.07 } else { 0.05 };
+    button::Style {
+        background: Some(roles::ink(dark, tint).into()),
+        text_color: foreground,
+        border: Border { radius: 3.0.into(), ..Default::default() },
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn new_session_keeps_the_label_visible_in_every_button_state() {
+    use button::Status;
+    for dark in [false, true] {
+        let ink = ui::palette(dark).foreground;
+        for state in [Status::Active, Status::Hovered, Status::Pressed, Status::Disabled] {
+            let style = new_session_style(dark, ink, state);
+            assert_eq!(style.text_color, ink);
+            assert!(style.background.is_some());
+            assert_eq!(style.border.radius, iced::border::Radius::from(3.0));
+        }
+    }
+}
+
 /// A folder row is quiet at rest and tints on hover, like the section heads around it.
 fn folder_style(dark: bool, status: button::Status) -> button::Style {
     button::Style {
@@ -778,9 +803,8 @@ impl Mercury {
                 .style(move |_| panel(fill, 3.0, None));
             label = label.push(tooltip(hint, text(binding).size(12), tooltip::Position::Bottom));
         }
-        let mut new_chat = button(container(label).center_y(Fill)).height(44).padding([0, 12]).width(Fill).style(move |_, status| button::Style {
-                background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.07 } else { 0.05 }).into()), text_color: p.foreground,
-                border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
+        let mut new_chat = button(container(label).center_y(Fill)).height(44).padding([0, 12]).width(Fill)
+            .style(move |_, status| new_session_style(dark, p.foreground, status));
         if !self.running { new_chat = new_chat.on_press(Message::NewChat); }
         new_chat.into()
     }
