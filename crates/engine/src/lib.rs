@@ -1,5 +1,5 @@
 mod attachment;
-pub use attachment::{Attachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES};
+pub use attachment::{Attachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES, transcode_bmp_to_png};
 /// The largest prompt the gateway admits; generated prompts are built to fit it.
 pub const MAX_PROMPT_BYTES: usize = 262_144;
 mod channel_attachments;

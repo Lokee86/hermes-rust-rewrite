@@ -69,6 +69,57 @@ fn media_type(data: &[u8]) -> Result<&'static str> {
     );
     Ok("text/plain")
 }
+/// Return the first scanline offset, bit depth and palette length for uncompressed BMPs.
+fn bmp_layout(data: &[u8]) -> Option<(usize, u16, u32)> {
+    if !(54..=MAX_ATTACHMENT_BYTES as usize).contains(&data.len()) {
+        return None;
+    }
+    // Check the declared pixel start before the decoder seeks to it. In particular,
+    // a truncated palette must not be interpreted as the first scanline.
+    let field = |at: usize| data[at..].first_chunk::<4>().copied().map(u32::from_le_bytes);
+    let offset = field(10)?;
+    let header = field(14)?;
+    let bits = u16::from_le_bytes([data[28], data[29]]);
+    if header < 40 || !matches!(bits, 8 | 24 | 32) || field(30)? != 0 {
+        return None;
+    }
+    let colors = match (bits, field(46)?) {
+        (8, 0) => 256,
+        (8, count) if count > 256 => return None,
+        (_, count) => count,
+    };
+    let start = 14u32.checked_add(header)?.checked_add(colors.checked_mul(4)?)?;
+    if offset < start || offset as usize >= data.len() {
+        return None;
+    }
+    Some((offset as usize, bits, colors))
+}
+
+/// Stage a bounded, uncompressed BMP as PNG, without advertising BMP to providers.
+pub fn transcode_bmp_to_png(data: &[u8]) -> Option<Vec<u8>> {
+    use image::ImageDecoder;
+    use std::io::Cursor;
+
+    let (offset, bits, colors) = bmp_layout(data)?;
+    let decoder = image::codecs::bmp::BmpDecoder::new(Cursor::new(data)).ok()?;
+    let (width, height) = decoder.dimensions();
+    // BMP scanlines include padding to a four-byte boundary. Bound the full raster
+    // before allocating it and reject indices outside a short color table.
+    let stride = (width as usize).checked_mul(usize::from(bits / 8))?.checked_next_multiple_of(4)?;
+    let size = stride.checked_mul(height as usize)?;
+    if size == 0 { return None; }
+    let raster = data.get(offset..)?.get(..size)?;
+    // A full palette covers every byte. Only a shorter table has a first invalid index.
+    if bits == 8 && let Ok(limit) = u8::try_from(colors)
+        && raster.chunks_exact(stride).any(|row| row[..width as usize].iter().any(|&index| index >= limit)) {
+        return None;
+    }
+    let picture = image::DynamicImage::from_decoder(decoder).ok()?;
+    let mut output = Vec::new();
+    picture.write_to(&mut Cursor::new(&mut output), image::ImageFormat::Png).ok()?;
+    Some(output)
+}
+
 pub(crate) fn tool_type(data: &[u8]) -> Result<&'static str> {
     if data.starts_with(b"%PDF-") { return Ok("application/pdf"); }
     if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE") { return Ok("audio/wav"); }
@@ -382,6 +433,111 @@ pub(crate) fn anthropic_user_content(content: &Value) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn bmp_2x1_24() -> Vec<u8> {
+        // 2x1, 24-bit: a red pixel, then a blue one.
+        let mut data = b"BM".to_vec();
+        data.extend_from_slice(&62u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&54u32.to_le_bytes());
+        data.extend_from_slice(&40u32.to_le_bytes());
+        data.extend_from_slice(&2i32.to_le_bytes());
+        data.extend_from_slice(&1i32.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&24u16.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&0i32.to_le_bytes());
+        data.extend_from_slice(&0i32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&[0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(data.len(), 62);
+        data
+    }
+    #[test]
+    fn bmp_rows_keep_padding_palette_order_and_top_down_pixels() {
+        let mut data = bmp_2x1_24();
+        data[2..6].copy_from_slice(&70u32.to_le_bytes());
+        data[10..14].copy_from_slice(&62u32.to_le_bytes());
+        data[22..26].copy_from_slice(&(-2i32).to_le_bytes());
+        data[28..30].copy_from_slice(&8u16.to_le_bytes());
+        data[46..50].copy_from_slice(&2u32.to_le_bytes());
+        data.truncate(54);
+        data.extend_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+        data.extend_from_slice(&[0, 1, 255, 255, 1, 0, 255, 255]);
+        let png = transcode_bmp_to_png(&data).unwrap();
+        let rgb = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!(rgb.dimensions(), (2, 2));
+        assert_eq!(rgb.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(rgb.get_pixel(0, 1).0, [0, 0, 255]);
+        data[62] = 2;
+        assert!(transcode_bmp_to_png(&data).is_none(), "missing palette entry");
+        data[62] = 0;
+        data[10..14].copy_from_slice(&58u32.to_le_bytes());
+        assert!(transcode_bmp_to_png(&data).is_none(), "palette overlaps the raster");
+
+        let mut rgba = bmp_2x1_24();
+        rgba[28..30].copy_from_slice(&32u16.to_le_bytes());
+        rgba[54..].copy_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+        let png = transcode_bmp_to_png(&rgba).unwrap();
+        let rgb = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!(rgb.get_pixel(1, 0).0, [0, 0, 255]);
+    }
+
+    #[test]
+    fn bitmap_palette_defaults_and_boundaries_are_checked_before_decode() {
+        let mut data = bmp_2x1_24();
+        assert_eq!(bmp_layout(&data), Some((54, 24, 0)));
+        // The decoder also rejects short headers. Check the earlier layout guard directly.
+        let mut short = data.clone();
+        short[14..18].copy_from_slice(&39u32.to_le_bytes());
+        assert!(bmp_layout(&short).is_none());
+        data[28..30].copy_from_slice(&8u16.to_le_bytes());
+        data[10..14].copy_from_slice(&1078u32.to_le_bytes());
+        data.resize(1082, 0);
+        data[1076] = 255; // Red component of the last palette entry.
+        data[1078] = 255;
+        assert_eq!(bmp_layout(&data), Some((1078, 8, 256)));
+        let png = transcode_bmp_to_png(&data).unwrap();
+        assert_eq!(image::load_from_memory(&png).unwrap().to_rgb8().get_pixel(0, 0).0, [255, 0, 0]);
+        data[46..50].copy_from_slice(&256u32.to_le_bytes());
+        assert_eq!(bmp_layout(&data), Some((1078, 8, 256)));
+        data[46..50].copy_from_slice(&257u32.to_le_bytes());
+        data[10..14].copy_from_slice(&1082u32.to_le_bytes());
+        data.resize(1086, 0);
+        assert!(bmp_layout(&data).is_none());
+        data[28..30].copy_from_slice(&24u16.to_le_bytes());
+        data[46..50].copy_from_slice(&0u32.to_le_bytes());
+        data.resize(MAX_ATTACHMENT_BYTES as usize, 0);
+        assert_eq!(bmp_layout(&data), Some((1082, 24, 0)));
+        data.push(0);
+        assert!(bmp_layout(&data).is_none());
+    }
+
+    #[test]
+    fn invalid_bmp_layouts_do_not_allocate_a_raster() {
+        for (at, field) in [(10, 0), (10, 62), (10, 63), (14, 39), (14, u32::MAX),
+            (18, 0), (18, i32::MAX as u32), (22, 0), (22, i32::MIN as u32),
+            (26, 2 | (24 << 16)), (28, 16), (30, 1), (46, u32::MAX)] {
+            let mut data = bmp_2x1_24();
+            data[at..at + 4].copy_from_slice(&field.to_le_bytes());
+            assert!(transcode_bmp_to_png(&data).is_none(), "field {at} = {field}");
+        }
+    }
+
+    #[test]
+    fn bmp_uploads_transcode_to_png_with_the_same_pixels() {
+        let png = transcode_bmp_to_png(&bmp_2x1_24()).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!((decoded.width(), decoded.height()), (2, 1));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 255]);
+        let mut broken = bmp_2x1_24();
+        broken.truncate(60);
+        assert!(transcode_bmp_to_png(&broken).is_none());
+        assert!(transcode_bmp_to_png(b"BMnot a bitmap").is_none());
+        assert!(transcode_bmp_to_png(b"PNG").is_none());
+    }
     #[test]
     fn snapshots_ignore_later_changes_and_reject_tampering() {
         let dir = tempfile::tempdir().unwrap();
