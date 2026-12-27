@@ -5,8 +5,8 @@ mod surface;
 mod text;
 
 #[cfg(test)]
-pub(super) use native::simulate_reader;
-pub(super) use paragraph::caption;
+pub(super) use native::{simulate_reader, update_for_reader};
+pub(super) use paragraph::{Reply, fields};
 pub(super) use surface::{
     ADDING, APPROVAL, ATTACHMENT, FRONT, HEADING, IMAGE, MAIN, OPENING, RECOVERY, STATUS,
 };
@@ -26,11 +26,11 @@ pub(super) fn foreground<'a, M: 'a>(view: Element<'a, M>) -> Element<'a, M> {
         .into()
 }
 
-// Check on dispatch. A queued read can be superseded while it waits for
-// the coalescing timer or for the window to answer an earlier query.
-fn while_current<T: Send + 'static>(revision: u64, task: Task<T>) -> Task<T> {
+// Check on dispatch. Disconnects cancel every remaining window query.
+// An incoming token must not cancel a read waiting on window geometry.
+fn while_connected<T: Send + 'static>(connection: u64, task: Task<T>) -> Task<T> {
     Task::done(task).then(move |task| {
-        if native::current(revision) {
+        if native::connected(connection) {
             task
         } else {
             Task::none()
@@ -38,22 +38,20 @@ fn while_current<T: Send + 'static>(revision: u64, task: Task<T>) -> Task<T> {
     })
 }
 
-pub(super) fn read<M: Send + 'static>(id: window::Id, scale: f32, values: Fields) -> Task<M> {
-    let revision = values.revision;
-    let fields = std::sync::Arc::new(values);
-    while_current(revision, window::scale_factor(id)).then(move |dpi| {
-        let fields = fields.clone();
+pub(super) fn read<M: Send + 'static>(id: window::Id) -> Task<M> {
+    let connection = native::connection();
+    while_connected(connection, window::scale_factor(id)).then(move |dpi| {
         #[cfg(target_os = "linux")]
-        let origin = while_current(revision, window::position(id)).map(move |p| {
+        let origin = while_connected(connection, window::position(id)).map(move |p| {
             let p = p.unwrap_or_default();
             iced::Point::new(p.x * dpi, p.y * dpi)
         });
         #[cfg(not(target_os = "linux"))]
         let origin = Task::done(iced::Point::ORIGIN);
         origin.then(move |origin| {
-            while_current(
-                revision,
-                widget::operate(surface::Read::new(id, dpi * scale, origin, fields.clone())),
+            while_connected(
+                connection,
+                widget::operate(surface::Read::new(id, dpi, origin, None)),
             )
             .discard()
         })

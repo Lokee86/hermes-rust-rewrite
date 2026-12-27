@@ -8,24 +8,69 @@ use iced::{
     },
 };
 
-pub(crate) fn caption<'a, M: 'a>(
-    content: Element<'a, M>,
-    kind: Option<&'static str>,
-    text: impl FnOnce() -> String,
-) -> Element<'a, M> {
-    if !super::native::reading() {
-        return content;
-    }
-    iced::widget::stack![
-        content,
-        Element::new(Caption(kind.map(iced::advanced::widget::Id::new), text()))
-    ]
-    .into()
+pub(crate) struct Reply {
+    key: u64,
+    next: std::cell::Cell<usize>,
 }
 
-struct Caption(Option<iced::advanced::widget::Id>, String);
+impl Reply {
+    pub(crate) fn new(chat: Option<&str>, turn: usize, entry: usize) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        (chat, turn, entry).hash(&mut hasher);
+        Self {
+            key: hasher.finish(),
+            next: std::cell::Cell::new(0),
+        }
+    }
 
-impl<M> Widget<M, Theme, Renderer> for Caption {
+    pub(crate) fn caption<'a, M: 'a>(
+        &self,
+        content: Element<'a, M>,
+        kind: Option<&'static str>,
+        text: impl FnOnce() -> String,
+    ) -> Element<'a, M> {
+        if !super::native::reading() {
+            return content;
+        }
+        let id = kind.map(iced::advanced::widget::Id::new);
+        let value = text();
+        let block = self.next.get();
+        self.next.set(block + 1);
+        let key = super::surface::Block(self.key, block);
+        iced::widget::stack![
+            content,
+            Element::new(Marker(move |op: &mut dyn Operation, bounds| {
+                let mut identity = key;
+                op.custom(None, bounds, &mut identity);
+                op.text(id.as_ref(), bounds, &value);
+            }))
+        ]
+        .into()
+    }
+}
+
+// The first layer of the main view answers a reader operation before it
+// reaches the inputs. No draft is copied into a delayed query or during a
+// normal draw, focus change or scroll operation.
+pub(crate) fn fields<'a, M: 'a>(values: impl Fn() -> (f32, super::Fields) + 'a) -> Element<'a, M> {
+    use super::surface::Capture;
+    Element::new(Marker(move |op: &mut dyn Operation, bounds| {
+        if !super::native::reading() {
+            return;
+        }
+        let mut request = Capture::Ask;
+        op.custom(None, bounds, &mut request);
+        if matches!(request, Capture::Requested) {
+            let (scale, fields) = values();
+            op.custom(None, bounds, &mut Capture::Ready(scale, fields));
+        }
+    }))
+}
+
+struct Marker<F>(F);
+
+impl<M, F: Fn(&mut dyn Operation, Rectangle)> Widget<M, Theme, Renderer> for Marker<F> {
     fn size(&self) -> Size<Length> {
         Size::new(Fill, Fill)
     }
@@ -47,6 +92,6 @@ impl<M> Widget<M, Theme, Renderer> for Caption {
     }
 
     fn operate(&mut self, _: &mut Tree, layout: Layout<'_>, _: &Renderer, op: &mut dyn Operation) {
-        op.text(self.0.as_ref(), layout.bounds(), &self.1);
+        (self.0)(op, layout.bounds());
     }
 }

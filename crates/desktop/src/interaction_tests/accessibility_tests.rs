@@ -245,6 +245,46 @@ fn unnamed_and_password_values_and_other_windows_are_never_copied() {
 }
 
 #[test]
+fn a_queued_read_follows_the_current_view_during_continuous_updates() {
+    isolated_ui_test(|| {
+        use crate::accessibility;
+        let mut app = chat();
+        let id = app.webview.window.unwrap();
+        let mut disconnected = Read::new(id, 1., Point::ORIGIN, None);
+        accessibility::close();
+        accessibility::simulate_reader();
+        let mut queued = Read::new(id, 1., Point::ORIGIN, None);
+        let before = accessibility::revision();
+        let _ = app.update_synced(Message::NewChat);
+        app.composer = text_editor::Content::with_text("current draft");
+        app.appearance.preferences.ui_scale = 150;
+        assert_ne!(before, accessibility::revision());
+        let mut renderer = block_on(iced::Renderer::new(
+            crate::appearance::UI_FONT,
+            14.into(),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let mut ui = UserInterface::build(
+            app.view_window(id),
+            Size::new(1200., 850.),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(&renderer, &mut focusable::focus(Id::new(COMPOSER_ID)));
+        ui.operate(&renderer, &mut disconnected);
+        assert!(disconnected.tree().is_none());
+        ui.operate(&renderer, &mut queued);
+        let snapshot = queued.tree().expect("an update starved the reader");
+        assert_eq!(focused(&snapshot).value(), Some("current draft"));
+        assert_eq!(snapshot.nodes[0].1.bounds().unwrap().width(), 1800.);
+        assert!(!format!("{snapshot:?}").contains("深蓝色 draft"));
+        accessibility::close();
+        assert!(queued.tree().is_none());
+    });
+}
+
+#[test]
 fn delayed_read_cannot_reuse_a_draft_after_the_chat_changes() {
     isolated_ui_test(|| {
         let mut app = chat();
@@ -267,10 +307,11 @@ fn delayed_read_cannot_reuse_a_draft_after_the_chat_changes() {
         ui.operate(&renderer, &mut focusable::focus(Id::new(COMPOSER_ID)));
         let mut current = Read::new(id, 1., Point::ORIGIN, app.reader_fields().into());
         ui.operate(&renderer, &mut current);
-        assert_eq!(
-            focused(&current.tree().unwrap()).value(),
-            Some("another chat")
-        );
+        let revision = crate::accessibility::revision();
+        let snapshot = current.tree().unwrap();
+        let delayed = crate::accessibility::update_for_reader(revision, snapshot.clone());
+        let ready = crate::accessibility::update_for_reader(revision, snapshot);
+        assert_eq!(focused(&ready()).value(), Some("another chat"));
         ui.operate(&renderer, &mut stale);
         assert!(stale.tree().is_none());
         crate::accessibility::close();
@@ -279,6 +320,12 @@ fn delayed_read_cannot_reuse_a_draft_after_the_chat_changes() {
             current.tree().is_none(),
             "the prior reader's draft survived reconnect"
         );
+        let initial = delayed();
+        assert_eq!(initial.nodes.len(), 1);
+        assert_eq!(initial.tree.as_ref().unwrap().root, initial.focus);
+        assert_eq!(focused(&initial).role(), Role::Window);
+        assert!(focused(&initial).children().is_empty());
+        assert!(!format!("{initial:?}").contains("another chat"));
     });
 }
 
@@ -541,6 +588,39 @@ fn image_alt_text_is_exposed_without_the_destination() {
 }
 
 #[test]
+fn a_reader_can_follow_streaming_blocks_without_confusing_turns_or_chats() {
+    isolated_ui_test(|| {
+        let mut app = chat();
+        let frame = |app: &mut Mercury, last: &str| {
+            app.history.turns.clear();
+            reply(app, "First block");
+            reply(app, &format!("First block\n\n{last}"));
+            let tree = window(app, COMPOSER_ID);
+            let parts: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter_map(|(id, node)| {
+                    let text = node.value()?;
+                    (text == "First block" || text == last).then_some(*id)
+                })
+                .collect();
+            assert_eq!(parts.len(), 3);
+            assert!(!announced(&tree, last));
+            parts
+        };
+        let start = frame(&mut app, "Stream");
+        let update = frame(&mut app, "Streaming text");
+        assert_eq!(
+            start, update,
+            "appending text removed the reader's paragraph"
+        );
+        app.current.as_mut().unwrap().id.push_str("-new-chat");
+        let elsewhere = frame(&mut app, "Streaming text");
+        assert!(elsewhere.iter().all(|id| !update.contains(id)));
+    });
+}
+
+#[test]
 fn repeated_markdown_roles_keep_distinct_names_bounds_and_ids() {
     isolated_ui_test(|| {
         let mut app = chat();
@@ -581,21 +661,21 @@ fn repeated_markdown_roles_keep_distinct_names_bounds_and_ids() {
         assert_eq!(first[0].1, Role::Heading);
         assert_eq!(first[1].1, Role::Image);
         assert!(first.windows(2).all(|b| b[0].3.y1 <= b[1].3.y0));
-        for i in [2, 3] {
-            assert_eq!(first[i].0, second[i].0);
+        for (before, after) in first.iter().zip(&second) {
+            assert_eq!(before.0, after.0);
         }
     });
 }
 
 #[test]
 fn adding_captions_does_not_move_scrollable_content_or_focus() {
-    use crate::accessibility::{HEADING, caption};
+    use crate::accessibility::{HEADING, Reply};
     isolated_ui_test(|| {
         let app = chat();
         let frame = |with_caption| {
             let line: Element<'_, Message> = text("wrapped content ".repeat(10)).into();
             let line = if with_caption {
-                caption(line, Some(HEADING), || "block".to_owned())
+                Reply::new(None, 0, 0).caption(line, Some(HEADING), || "block".to_owned())
             } else {
                 line
             };

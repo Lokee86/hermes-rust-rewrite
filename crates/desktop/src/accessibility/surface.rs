@@ -23,6 +23,17 @@ const ROOT: NodeId = NodeId(1);
 pub(crate) const HEADING: &str = "mercury-reader-heading";
 pub(crate) const IMAGE: &str = "mercury-reader-image";
 
+// A growing reply must update its existing node. Changing its identity
+// on every token invalidates readers midway through a text query.
+#[derive(Clone, Copy, Hash)]
+pub(super) struct Block(pub u64, pub usize);
+
+pub(super) enum Capture {
+    Ask,
+    Requested,
+    Ready(f32, Fields),
+}
+
 pub(crate) struct Fields {
     pub revision: u64,
     pub entries: Vec<Field>,
@@ -72,12 +83,14 @@ pub(crate) struct Read {
     window: window::Id,
     scale: f32,
     origin: Point,
-    fields: std::sync::Arc<Fields>,
+    connection: u64,
+    fields: Option<Fields>,
     root: Option<Rectangle>,
     view: View,
     next: Option<View>,
     announce: Option<&'static str>,
     next_live: Option<&'static str>,
+    block: Option<Block>,
     dialog: bool,
     anonymous: usize,
     preceding_label: Option<InputLabel>,
@@ -95,18 +108,20 @@ impl Read {
         window: window::Id,
         scale: f32,
         origin: Point,
-        fields: std::sync::Arc<Fields>,
+        fields: Option<Fields>,
     ) -> Self {
         Self {
             window,
             scale,
             origin,
+            connection: super::native::connection(),
             fields,
             root: None,
             view: View::default(),
             next: None,
             announce: None,
             next_live: None,
+            block: None,
             dialog: false,
             anonymous: 0,
             preceding_label: None,
@@ -127,8 +142,7 @@ impl Read {
     }
 
     pub(crate) fn tree(&self) -> Option<TreeUpdate> {
-        // Discard the entire delayed pass. The change has already queued a new one.
-        if self.fields.revision != revision() {
+        if self.fields.as_ref()?.revision != revision() {
             return None;
         }
         let mut root = Node::new(Role::Window);
@@ -205,6 +219,22 @@ impl Read {
 }
 
 impl Operation for Read {
+    fn custom(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn std::any::Any) {
+        if let Some(block) = state.downcast_ref::<Block>() {
+            self.block = Some(*block);
+            return;
+        }
+        if !self.view.main || self.fields.is_some() || !super::native::connected(self.connection) {
+            return;
+        }
+        if let Some(request) = state.downcast_mut::<Capture>()
+            && let Capture::Ready(scale, fields) = std::mem::replace(request, Capture::Requested)
+        {
+            self.scale *= scale;
+            self.fields = Some(fields);
+        }
+    }
+
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
         let previous = self.view;
         let previous_live = self.announce;
@@ -264,6 +294,7 @@ impl Operation for Read {
     }
 
     fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+        let block = self.block.take();
         let label = text.trim();
         if label.is_empty()
             || label
@@ -303,10 +334,12 @@ impl Operation for Read {
         if node.role() == Role::Label && live.is_none() {
             self.preceding_label = Some(InputLabel::Text(self.nodes.len()));
         }
-        if node.role() == Role::Label && id.is_some() {
+        if let Some(key) = block {
+            self.push(node, bounds, ("reply", key));
+        } else if node.role() == Role::Label && id.is_some() {
             self.push(node, bounds, ("widget", id));
         } else {
-            // Heading and image IDs are shared role markers.
+            // Anonymous labels follow their visible text when neighbouring controls move.
             self.push(node, bounds, ("text", live, id, text));
         }
     }
@@ -323,7 +356,8 @@ impl Operation for Read {
         }
         let focused = state.is_focused();
         let bounds = self.view.visible(bounds);
-        if let Some(index) = self.fields.entries.iter().position(|f| Some(&f.id) == id) {
+        let Some(fields) = &self.fields else { return };
+        if let Some(index) = fields.entries.iter().position(|f| Some(&f.id) == id) {
             if bounds.is_none() && !focused {
                 return;
             }
@@ -332,7 +366,7 @@ impl Operation for Read {
             if self.nodes.iter().any(|(key, _)| *key == field_id) {
                 return;
             }
-            let field = &self.fields.entries[index];
+            let field = &fields.entries[index];
             let mut node = Node::new(field.role);
             // AT-SPI must refuse SetTextContents. Keyboard edits still go through iced.
             node.set_read_only();
@@ -384,10 +418,11 @@ impl Operation for Read {
     }
 
     fn finish(&self) -> Outcome<()> {
-        if let Some(tree) = self.tree()
-            && super::native::current(self.fields.revision)
+        if let Some(fields) = &self.fields
+            && let Some(tree) = self.tree()
+            && super::native::current(fields.revision)
         {
-            present(self.window, tree, self.origin);
+            present(self.window, tree, self.origin, fields.revision);
         }
         Outcome::None
     }

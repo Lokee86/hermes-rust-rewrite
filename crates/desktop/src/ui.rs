@@ -5,6 +5,7 @@ use super::*;
 use crate::appearance::text;
 use mercury_engine::Status;
 use super::chat_scroll::Direction;
+use super::accessibility::Reply;
 use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
     widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
@@ -201,7 +202,7 @@ impl Mercury {
 
     pub(super) fn read_surface<M: Send + 'static>(&self, id: iced::window::Id) -> Task<M> {
         if self.webview.window != Some(id) || !accessibility::active(id) { return Task::none(); }
-        accessibility::read(id, self.appearance.preferences.ui_scale as f32 / 100.0, self.reader_fields())
+        accessibility::read(id)
     }
 
     pub(super) fn reader_fields(&self) -> accessibility::Fields {
@@ -367,7 +368,7 @@ impl Mercury {
         if !portal { parts = parts.push(self.statusbar()); }
         let base = container(parts).width(Fill).height(Fill)
             .style(move |_| container::Style { background: (!portal).then(|| p.background.into()), text_color: Some(p.foreground), ..Default::default() });
-        let mut layers = stack![];
+        let mut layers = stack![accessibility::fields(|| (self.appearance.preferences.ui_scale as f32 / 100.0, self.reader_fields()))];
         if portal && let Some(artwork) = self.artwork { layers = layers.push(shell_art::layer(shell_art::for_mode(artwork, dark), dark)); }
         let mut layers = layers.push(base);
         if overlay && !settings_page {
@@ -1223,7 +1224,8 @@ impl Mercury {
                         if body.is_empty() && calls.is_empty() {
                             assistant = assistant.push(text(if turn.status == Status::Running { tr("Thinking…") } else { tr("No text response.") }).size(12).color(p.muted));
                         } else if let Some(Some(content)) = self.rendered.get(turn_index - visible_turns.start).and_then(|r| r.get(entry_index)) {
-                            assistant = assistant.push(markdown::view_with(content.items(), settings, &Reply));
+                            let reply = Reply::new(self.current.as_ref().map(|chat| chat.id.as_str()), turn_index, entry_index);
+                            assistant = assistant.push(markdown::view_with(content.items(), settings, &reply));
                         }
                         // Completed calls are represented by the result group. Keep unanswered
                         // declarations visible while we wait for their own results.
@@ -1751,15 +1753,13 @@ fn user_bubble<'a>(content: Element<'a, Message>, portal: bool, p: Palette) -> E
 
 const CONVERSATION_BUBBLE: f32 = 560.0;
 
-/// Replies in the bundled faces. iced draws **strong** at `Weight::Bold`, which Mona Sans does not
-/// ship (Regular, Medium, SemiBold), and cosmic-text's fallback then takes another family's bold:
-/// a monospace face mid-sentence. Strong spans take SemiBold, the heaviest face Mercury bundles.
-struct Reply;
-
 fn rendered_text(text: &markdown::Text, settings: markdown::Settings) -> String {
     text.spans(settings.style).iter().map(|span| span.text.as_ref()).collect()
 }
 
+/// Replies in the bundled faces. iced draws **strong** at `Weight::Bold`, which Mona Sans does not
+/// ship (Regular, Medium, SemiBold), and cosmic-text's fallback then takes another family's bold:
+/// a monospace face mid-sentence. Strong spans take SemiBold, the heaviest face Mercury bundles.
 impl<'a> markdown::Viewer<'a, Message> for Reply {
     fn on_link_click(url: markdown::Uri) -> Message { Message::Link(url) }
 
@@ -1769,23 +1769,23 @@ impl<'a> markdown::Viewer<'a, Message> for Reply {
             span
         }).collect();
         let content = widget::rich_text(spans).size(settings.text_size).on_link_click(Message::Link);
-        accessibility::caption(content.into(), None, || rendered_text(text, settings))
+        self.caption(content.into(), None, || rendered_text(text, settings))
     }
 
     fn heading(&self, settings: markdown::Settings, level: &'a markdown::HeadingLevel, text: &'a markdown::Text, index: usize) -> Element<'a, Message> {
         let heading = markdown::heading(settings, level, text, index, Message::Link);
-        accessibility::caption(heading, Some(accessibility::HEADING), || rendered_text(text, settings))
+        self.caption(heading, Some(accessibility::HEADING), || rendered_text(text, settings))
     }
 
     fn code_block(&self, settings: markdown::Settings, _: Option<&'a str>, _: &'a str, lines: &'a [markdown::Text]) -> Element<'a, Message> {
         let block = markdown::code_block(settings, lines, Message::Link);
-        accessibility::caption(block, None, || lines.iter().map(|line| rendered_text(line, settings)).collect::<Vec<_>>().join("\n"))
+        self.caption(block, None, || lines.iter().map(|line| rendered_text(line, settings)).collect::<Vec<_>>().join("\n"))
     }
 
     fn image(&self, settings: markdown::Settings, _: &'a markdown::Uri, _: &'a str, alt: &markdown::Text) -> Element<'a, Message> {
         let image = container(widget::rich_text(alt.spans(settings.style)).on_link_click(Message::Link))
             .padding(settings.spacing.0).class(<Theme as markdown::Catalog>::code_block());
-        accessibility::caption(image.into(), Some(accessibility::IMAGE), || rendered_text(alt, settings))
+        self.caption(image.into(), Some(accessibility::IMAGE), || rendered_text(alt, settings))
     }
 }
 

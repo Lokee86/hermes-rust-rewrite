@@ -17,8 +17,9 @@ use nexaccess_unix::Adapter;
 // Windows and macOS keep an activated adapter for the window's lifetime.
 // Only AT-SPI notifies us of deactivation before that window closes.
 static READING: AtomicBool = AtomicBool::new(false);
-// Linux can detach on a different thread while the window is answering a
-// scale or position query. A reconnect must not revive that earlier read.
+// Window queries belong to a reader connection. Only a completed widget
+// pass belongs to a particular screen revision: streaming changes it often.
+static CONNECTION: AtomicU64 = AtomicU64::new(0);
 static REVISION: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn reading() -> bool {
@@ -155,7 +156,16 @@ pub(crate) fn close() {
 
 fn disconnect() {
     READING.store(false, Ordering::Release);
+    CONNECTION.fetch_add(1, Ordering::AcqRel);
     REVISION.fetch_add(1, Ordering::AcqRel);
+}
+
+pub(super) fn connection() -> u64 {
+    CONNECTION.load(Ordering::Acquire)
+}
+
+pub(super) fn connected(token: u64) -> bool {
+    reading() && connection() == token
 }
 
 pub(crate) fn revision() -> u64 {
@@ -201,7 +211,25 @@ pub(crate) fn focus(id: window::Id, focused: bool) {
     });
 }
 
-pub(super) fn present(id: window::Id, tree: TreeUpdate, origin: iced::Point) {
+// AT-SPI may reactivate between building a snapshot and acquiring the
+// adapter's lock. Its pending adapter still requires a complete initial tree.
+// The first node is always the Mercury window, with no field or chat data.
+pub(crate) fn update_for_reader(
+    revision: u64,
+    mut tree: TreeUpdate,
+) -> impl FnOnce() -> TreeUpdate {
+    move || {
+        if !current(revision) {
+            tree.nodes.truncate(1);
+            let (root, window) = &mut tree.nodes[0];
+            window.clear_children();
+            tree.focus = *root;
+        }
+        tree
+    }
+}
+
+pub(super) fn present(id: window::Id, tree: TreeUpdate, origin: iced::Point, revision: u64) {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let _ = origin;
@@ -209,7 +237,7 @@ pub(super) fn present(id: window::Id, tree: TreeUpdate, origin: iced::Point) {
             slot.as_mut()
                 .filter(|s| s.id == id)?
                 .adapter
-                .update_if_active(|| tree)
+                .update_if_active(update_for_reader(revision, tree))
         });
         // Raising events can re-enter the window procedure. Release both mutable borrows first.
         if let Some(events) = events {
@@ -223,7 +251,9 @@ pub(super) fn present(id: window::Id, tree: TreeUpdate, origin: iced::Point) {
                 let rect = rect + accesskit::Vec2::new(origin.x as f64, origin.y as f64);
                 session.adapter.set_root_window_bounds(rect, rect);
             }
-            session.adapter.update_if_active(|| tree);
+            session
+                .adapter
+                .update_if_active(update_for_reader(revision, tree));
         }
     });
 }
@@ -245,7 +275,7 @@ async fn initial_activation_bypasses_a_full_update_queue_and_its_debounce() {
     assert!(matches!(requests.next().now_or_never(), Some(Some(Action::Output(w))) if w == id));
     assert!(requests.next().now_or_never().is_none());
 
-    // A burst produces one direct read of the latest snapshot, no second
+    // A burst produces one direct read of the current view, no second
     // application message (which would schedule a redraw on every window).
     tokio::time::advance(std::time::Duration::from_millis(32)).await;
     let Some(Action::Window(GetScaleFactor(w, reply))) = requests.next().await else {
@@ -261,7 +291,17 @@ async fn initial_activation_bypasses_a_full_update_queue_and_its_debounce() {
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn closing_or_reconnecting_cancels_queued_and_in_flight_reader_queries() {
-    use iced::futures::{FutureExt, StreamExt};
+    use iced::futures::{FutureExt, Stream, StreamExt};
+    // Iced tasks may yield between actions even when the reply is ready.
+    // Drive the stream through a complete refresh interval with a paused clock.
+    async fn next(
+        requests: &mut (impl Stream<Item = Action<window::Id>> + Unpin),
+    ) -> Option<Action<window::Id>> {
+        tokio::time::timeout(std::time::Duration::from_millis(64), requests.next())
+            .await
+            .ok()
+            .map(|result| result.expect("reader stream ended"))
+    }
     use iced_runtime::{Action, task, window::Action::GetScaleFactor};
     if !crate::interaction_tests::in_isolated_profile() {
         return;
@@ -269,74 +309,63 @@ async fn closing_or_reconnecting_cancels_queued_and_in_flight_reader_queries() {
     let id = window::Id::unique();
     let (mut wake, observe) = Wake::subscribe(id, |window| window);
     let mut requests = task::into_stream(observe).unwrap();
-    let read = || {
-        super::read::<()>(
-            id,
-            1.,
-            super::Fields {
-                revision: revision(),
-                entries: vec![],
-            },
-        )
-    };
-    let wait = std::time::Duration::from_millis(32);
+    let read = || super::read::<()>(id);
     wake.request_initial_tree();
-    assert!(matches!(requests.next().await, Some(Action::Output(w)) if w == id));
+    assert!(matches!(next(&mut requests).await, Some(Action::Output(w)) if w == id));
     for reconnect in [false, true] {
         wake.changed(read());
         assert!(requests.next().now_or_never().is_none());
         close();
         if reconnect {
             wake.request_initial_tree();
-            assert!(matches!(requests.next().await, Some(Action::Output(w)) if w == id));
+            assert!(matches!(next(&mut requests).await, Some(Action::Output(w)) if w == id));
         }
-        tokio::time::advance(wait).await;
         assert!(
-            requests.next().now_or_never().is_none(),
+            next(&mut requests).await.is_none(),
             "cancelled refresh queried the scale"
         );
         if !reconnect {
             wake.request_initial_tree();
-            assert!(matches!(requests.next().await, Some(Action::Output(w)) if w == id));
+            assert!(matches!(next(&mut requests).await, Some(Action::Output(w)) if w == id));
         }
     }
 
     for cancel in [true, false] {
         wake.changed(read());
         assert!(requests.next().now_or_never().is_none());
-        tokio::time::advance(wait).await;
-        let Some(Some(Action::Window(GetScaleFactor(w, reply)))) = requests.next().now_or_never()
-        else {
+        let Some(Action::Window(GetScaleFactor(w, reply))) = next(&mut requests).await else {
             panic!("missing scale query after activation");
         };
         assert_eq!(w, id);
         if cancel {
             close();
             wake.request_initial_tree();
-            assert!(matches!(requests.next().await, Some(Action::Output(w)) if w == id));
+            assert!(matches!(next(&mut requests).await, Some(Action::Output(w)) if w == id));
+        } else {
+            // Another chunk arrived while the window was answering. It must
+            // not prevent reading a busy stream until the very last token.
+            changed(|_| Task::none());
         }
         reply.send(1.5).unwrap();
         if cancel {
             assert!(
-                requests.next().now_or_never().is_none(),
+                next(&mut requests).await.is_none(),
                 "an old read crossed a reconnect"
             );
             continue;
         }
         #[cfg(target_os = "linux")]
         {
-            let Some(Some(Action::Window(iced_runtime::window::Action::GetPosition(_, reply)))) =
-                requests.next().now_or_never()
+            let Some(Action::Window(iced_runtime::window::Action::GetPosition(_, reply))) =
+                next(&mut requests).await
             else {
                 panic!("missing screen position for AT-SPI");
             };
+            changed(|_| Task::none());
             reply.send(Some(iced::Point::ORIGIN)).unwrap();
         }
-        assert!(matches!(
-            requests.next().now_or_never(),
-            Some(Some(Action::Widget(_)))
-        ));
-        assert!(requests.next().now_or_never().is_none());
+        assert!(matches!(next(&mut requests).await, Some(Action::Widget(_))));
+        assert!(next(&mut requests).await.is_none());
     }
     close();
 }
