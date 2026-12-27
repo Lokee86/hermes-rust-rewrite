@@ -11,6 +11,7 @@ mod projects;
 pub mod webhooks;
 pub mod profiles;
 pub mod memory_plugin;
+pub mod managed;
 mod import;
 mod lifecycle;
 mod native_backup;

@@ -141,6 +141,46 @@ async fn outbound_policy_stages_only_approved_bytes_and_retries_the_same_snapsho
 }
 
 #[tokio::test]
+async fn generated_speech_from_the_originating_turn_is_delivered_only_when_allowed() {
+    const WAV: &[u8] = b"RIFF\x24\0\0\0WAVEfmt ";
+    for (tools, attachments, expected) in [(true, true, 1), (false, true, 0), (true, false, 0)] {
+        let root = TempDir::new().unwrap();
+        mercury_engine::settings::ProfileSettings::update(
+            root.path(),
+            json!({"approval_mode": "off", "speech_model": "tts-fixture"}).as_object().unwrap(),
+        )
+        .unwrap();
+        let model = Model::new().await;
+        let (gateway, push, ingress, _workspace) = fixture(root.path(), &model, tools, attachments).await;
+        assert_eq!(push.push(dm("speak", "files", "speak")).await.disposition, Disposition::Accepted);
+        let sent = push.sent().await;
+        assert_eq!(message(&sent).text, "spoken audio ready");
+        assert_eq!(message(&sent).attachments.len(), expected);
+        if expected == 1 {
+            let file = message(&sent).attachments[0].clone();
+            assert_eq!(file.name(), "tool-result.wav");
+            assert_eq!(ingress.reply_artifact(&sent.attempt, &file).await.unwrap(), WAV);
+            assert_eq!(stored(&ingress), [WAV.to_vec()]);
+            let outbox: String = ingress
+                .store
+                .read(|tx| {
+                    Ok(tx.query_row(
+                        "SELECT intent FROM messaging_deliveries WHERE id=?1",
+                        [&sent.attempt.delivery_id],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert!(outbox.contains("tool-result.wav"), "{outbox}");
+        } else {
+            assert!(stored(&ingress).is_empty());
+        }
+        sent.finish(confirmed("speech"));
+        gateway.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn outbound_file_limit_and_the_connection_capability_still_apply() {
     for (tools, attachments, expected) in [(false, true, 0), (true, false, 0), (true, true, 8)] {
         let root = TempDir::new().unwrap();

@@ -34,7 +34,26 @@ fn configure_optional_plugins(config: &mut GatewayConfig) {
             prepare_summary: mercury_optimization_plugin::prepare_summary,
         });
     }
-    #[cfg(not(any(feature = "optimization", feature = "a2a")))]
+    #[cfg(feature = "image-generation")]
+    {
+        fn read_image(
+            reply: &serde_json::Value,
+        ) -> Result<mercury_gateway_core::stock_plugins::ImagePluginOutput, String> {
+            mercury_image_plugin::image(reply).map(|image| match image {
+                mercury_image_plugin::Image::Inline(bytes) => {
+                    mercury_gateway_core::stock_plugins::ImagePluginOutput::Inline(bytes)
+                }
+                mercury_image_plugin::Image::Link(link) => {
+                    mercury_gateway_core::stock_plugins::ImagePluginOutput::Link(link)
+                }
+            })
+        }
+        config.image_plugin = Some(mercury_gateway_core::stock_plugins::ImageClient {
+            request: mercury_image_plugin::request,
+            read: read_image,
+        });
+    }
+    #[cfg(not(any(feature = "optimization", feature = "a2a", feature = "image-generation")))]
     let _ = config;
 }
 
@@ -120,6 +139,7 @@ fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     let mut config = GatewayConfig::new("fixture", Default::default());
     assert!(config.optimization_plugin.is_none());
     assert!(config.document_plugin.is_none());
+    assert!(config.image_plugin.is_none());
     assert!(config.prompt_history.is_none());
     assert!(config.peer_adapter.is_none());
     assert!(config.teams_plugin.is_none());
@@ -129,6 +149,7 @@ fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
         cfg!(feature = "optimization")
     );
     assert_eq!(config.document_plugin.is_some(), cfg!(feature = "document"));
+    assert_eq!(config.image_plugin.is_some(), cfg!(feature = "image-generation"));
     assert_eq!(config.prompt_history.is_some(), cfg!(feature = "prompt-history"));
     assert_eq!(config.peer_adapter.is_some(), cfg!(feature = "a2a"));
     assert!(config.teams_plugin.is_some());

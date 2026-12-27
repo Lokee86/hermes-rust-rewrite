@@ -932,6 +932,7 @@ impl Connection {
                         let stock = self.is_stock();
                         let mut runtime = if stock { snap["session_id"].as_str().unwrap_or(&sid).to_owned() } else { sid.clone() };
                         let mut watermark = snap["last_sequence"].as_u64().unwrap_or(0);
+                        let mut last_limit = watermark;
                         if out.send(prepare_snapshot(snap).await).await.is_err() {
                             return;
                         }
@@ -943,34 +944,11 @@ impl Connection {
                                     if event["session_id"].as_str() != Some(runtime.as_str()) {
                                         continue;
                                     }
-                                    let seq = event["seq"].as_u64();
-                                    if seq.is_some_and(|s| s <= watermark) {
-                                        continue;
-                                    }
-                                    let gap =
-                                        seq.is_some_and(|s| watermark != 0 && s > watermark + 1);
-                                    if let Some(seq) = seq {
-                                        watermark = seq;
-                                    }
                                     let kind = event["type"].as_str().unwrap_or_default();
-                                    if !gap
-                                        && matches!(
-                                            kind,
-                                            "message.start"
-                                                | "message.delta"
-                                                | "reasoning.delta"
-                                                | "reasoning.available"
-                                                | "thinking.delta"
-                                                | "message.correction"
-                                                | "message.complete"
-                                                | "error"
-                                                | "message.error"
-                                                | "message.warning"
-                                                | "subagent.progress"
-                                                | "memory.recall"
-                                                | "session.usage"
-                                                | "session.control.update"
-                                        )
+                                    let Some(gap) = event_gap(kind, event["seq"].as_u64(), &mut watermark, &mut last_limit) else {
+                                        continue;
+                                    };
+                                    if forward_event(kind, gap)
                                     {
                                         if out.send(Update::Event(event.clone())).await.is_err() {
                                             return;
@@ -1035,6 +1013,42 @@ impl Connection {
         });
         Task::run(super::stream_pacing::paced(stream, mode), move |update| Message::Gateway(epoch, update))
     }
+}
+
+fn forward_event(kind: &str, gap: bool) -> bool {
+    kind == "session.plan_limit" || !gap
+        && matches!(
+            kind,
+            "message.start"
+                | "message.delta"
+                | "reasoning.delta"
+                | "reasoning.available"
+                | "thinking.delta"
+                | "message.correction"
+                | "message.complete"
+                | "error"
+                | "message.error"
+                | "message.warning"
+                | "subagent.progress"
+                | "memory.recall"
+                | "session.usage"
+                | "session.control.update"
+        )
+}
+
+/// Skip duplicates and flag gaps for a snapshot refresh. A snapshot has no plan
+/// refusals, so it cannot acknowledge a live limit still queued behind it.
+fn event_gap(kind: &str, seq: Option<u64>, watermark: &mut u64, last_limit: &mut u64) -> Option<bool> {
+    let Some(seq) = seq else { return (kind != "session.plan_limit").then_some(false) };
+    if kind == "session.plan_limit" {
+        if seq <= *last_limit { return None; }
+        *last_limit = seq;
+    } else if seq <= *watermark {
+        return None;
+    }
+    let gap = *watermark != 0 && seq > watermark.saturating_add(1);
+    *watermark = (*watermark).max(seq);
+    Some(gap)
 }
 
 #[derive(Clone)]
