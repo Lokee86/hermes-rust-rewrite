@@ -546,9 +546,9 @@ impl State {
     }
     /// A saved `persistent` effort only survives on a direct Codex Astra route;
     /// any other model, provider kind, or endpoint resets it to the default.
-    fn drop_ineligible_persistent_effort(&mut self, config: &Config) {
+    fn drop_ineligible_persistent_effort(&mut self, config: &Config) -> bool {
         if self.options.reasoning_effort.as_deref() != Some("persistent") {
-            return;
+            return false;
         }
         let model = self
             .catalog
@@ -556,12 +556,14 @@ impl State {
             .find(|model| model.id == config.model)
             .cloned()
             .unwrap_or_else(|| Model { id: config.model.clone(), ..Default::default() });
-        if !mercury_engine::models::supports_persistent_reasoning(config, &model) {
-            self.options.reasoning_effort = None;
-            if self.reasoning == "persistent" {
-                self.reasoning.clear();
-            }
+        if mercury_engine::models::supports_persistent_reasoning(config, &model) {
+            return false;
         }
+        self.options.reasoning_effort = None;
+        if self.reasoning == "persistent" {
+            self.reasoning.clear();
+        }
+        true
     }
     /// Fills the option fields from the options in use.
     fn show_options(&mut self) {
@@ -1054,7 +1056,12 @@ impl Mercury {
     }
 
     fn recheck_catalog_effort(&mut self, owner: u64) {
-        self.models.drop_ineligible_persistent_effort(&self.config);
+        // Direct Codex has no cached catalog to reapply this withdrawal on restart.
+        if self.models.drop_ineligible_persistent_effort(&self.config)
+            && let Err(error) = self.models.save_options(&self.config)
+        {
+            self.models.error = Some(error);
+        }
         // A refresh can finish while the endpoint form holds the provider to restore on cancel.
         // Retire its unsupported effort too, without adopting any of the draft's fields.
         if let Some(active) = &mut self.models.held

@@ -79,6 +79,9 @@ fn a_loaded_catalog_can_withdraw_persistent_without_another_model_pick() {
         app.config.model = "gpt-6.3-astra".into();
         app.config.api_key.clear();
         app.models.options.reasoning_effort = Some("persistent".into());
+        let dir = tempfile::tempdir().unwrap();
+        app.models.dir = Some(dir.path().to_owned());
+        app.models.save_options(&app.config).unwrap();
         app.models.show_options();
         let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
         assert!(app.drafting_endpoint());
@@ -96,6 +99,12 @@ fn a_loaded_catalog_can_withdraw_persistent_without_another_model_pick() {
             assert_eq!(app.models.reasoning, if draft { "persistent" } else { "" });
             let active = app.models.held.as_ref().unwrap();
             assert_eq!(active.options.reasoning_effort.as_deref(), draft.then_some("persistent"));
+
+            let mut reopened = State::default();
+            let bytes = std::fs::read(dir.path().join("model-options.json")).unwrap();
+            reopened.saved = serde_json::from_slice(&bytes).unwrap();
+            reopened.load_options(&app.config);
+            assert_eq!(reopened.options.reasoning_effort.as_deref(), draft.then_some("persistent"));
         }
         let _ = app.update(Message::Navigate(Screen::Chat));
         assert_eq!(app.models.options.reasoning_effort, None);
