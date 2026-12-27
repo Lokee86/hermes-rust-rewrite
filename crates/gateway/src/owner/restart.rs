@@ -85,8 +85,13 @@ fn receipt(id: &str, session: &str, state: &str) -> Value {
 }
 
 fn connection(root: &Path) -> Result<Connection> {
+    // SQLite NOFOLLOW also rejects symlinked ancestors such as macOS /var.
+    // Resolve the profile directory, never the journal file itself.
+    let profile = root
+        .canonicalize()
+        .context("Could not resolve the gateway profile")?;
     let db = Connection::open_with_flags(
-        root.join(FILE),
+        profile.join(FILE),
         OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .context("Could not open the gateway restart journal")?;

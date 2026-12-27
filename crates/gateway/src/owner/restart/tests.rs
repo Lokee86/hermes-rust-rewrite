@@ -1,5 +1,32 @@
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn a_linked_profile_parent_is_allowed_but_a_linked_journal_is_not() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let data = root.join("data");
+    let profile = data.join("profile");
+    std::fs::create_dir_all(&profile)?;
+    let alias = root.join("alias");
+    symlink(&data, &alias)?;
+    let linked = alias.join("profile");
+
+    let supervisor = Supervisor::new(Some("launchd"), Duration::ZERO)?;
+    let request = supervisor.begin(&linked, "p", "s")?;
+    claim(&profile, "p", "launchd")?.unwrap().finish(true)?;
+    deliver(&linked, "p", "s", |value| {
+        assert_eq!(value.unwrap()["operation_id"], request["operation_id"]);
+        Ok(())
+    })?;
+
+    symlink(profile.join(FILE), root.join(FILE))?;
+    assert!(connection(&root).is_err());
+    Ok(())
+}
+
 #[test]
 fn a_replacement_must_be_ready_in_the_same_profile_and_under_the_same_manager() -> Result<()> {
     let root = tempfile::tempdir()?;
