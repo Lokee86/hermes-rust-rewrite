@@ -244,14 +244,15 @@ mod tests {
         let base = dir.path().join("new");
         let current = mock();
         let invalid = mock();
-        invalid.set_secret(&[1; 12])?;
+        let key = ring::rand::generate::<Key>(&SystemRandom::new()).unwrap().expose();
+        invalid.set_secret(&key[..12])?;
         assert!(load_or_create(&base, &current, || Ok(invalid)).is_err());
         assert!(matches!(current.get_secret(), Err(keyring::Error::NoEntry)));
         let previous = mock();
-        previous.set_secret(&[9; 32])?;
-        assert_eq!(load_or_create(&base, &current, || Ok(previous))?, [9; 32]);
-        assert_eq!(current.get_secret()?, [9; 32]);
-        assert_eq!(load_or_create(&base, &current, || panic!("unexpected fallback"))?, [9; 32]);
+        previous.set_secret(&key)?;
+        assert!(load_or_create(&base, &current, || Ok(previous))? == key);
+        assert!(current.get_secret()? == key);
+        assert!(load_or_create(&base, &current, || panic!("unexpected fallback"))? == key);
         assert!(!base.exists());
         Ok(())
     }
@@ -313,8 +314,10 @@ mod tests {
     #[ignore = "writes an entry to the system credential store"]
     fn the_system_store_keeps_a_secret() {
         let entry = entry("Mercury test", "storage-key-test").unwrap();
-        entry.set_secret(&[3; 32]).unwrap();
-        assert_eq!(entry.get_secret().unwrap(), [3; 32]);
+        let key = ring::rand::generate::<Key>(&SystemRandom::new()).unwrap().expose();
+        entry.set_secret(&key).unwrap();
+        let saved = entry.get_secret();
         entry.delete_credential().unwrap();
+        assert!(saved.unwrap() == key);
     }
 }
