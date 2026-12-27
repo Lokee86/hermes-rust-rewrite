@@ -173,6 +173,14 @@ fn later() -> DeliveryResult {
     }
 }
 
+// Both storage checks precede dispatch. A denied peer must not be retried.
+fn preflight_error(error: GatewayError) -> DeliveryResult {
+    match error {
+        GatewayError::Forbidden => DeliveryResult::Rejected,
+        _ => later(),
+    }
+}
+
 impl Signal {
     fn ready(&self) -> bool {
         matches!(&*self.status.borrow(), Some(Readiness::Ready { .. }))
@@ -203,21 +211,14 @@ impl Signal {
         stop: &CancellationToken,
     ) -> Result<i64, DeliveryResult> {
         self.check_ready(stop)?;
-        match begin(ingress.clone(), attempt, self.daemon.device.aci).await {
-            Ok(true) => {}
-            Ok(false) => return Err(DeliveryResult::Uncertain),
-            Err(GatewayError::Forbidden) => return Err(DeliveryResult::Rejected),
-            Err(_) => return Err(later()),
+        if !begin(ingress.clone(), attempt, self.daemon.device.aci).await.map_err(preflight_error)? {
+            return Err(DeliveryResult::Uncertain);
         }
         // The ACI is stable even if a relink changed the local phone number.
         self.daemon.number().await.map_err(|_| later())?;
         self.check_ready(stop)?;
         let state = self.status.subscribe();
-        let sent = match reserve(ingress.clone(), attempt).await {
-            Ok(Some(stamp)) => stamp,
-            Err(GatewayError::Forbidden) => return Err(DeliveryResult::Rejected),
-            _ => return Err(later()),
-        };
+        let sent = reserve(ingress.clone(), attempt).await.map_err(preflight_error)?.ok_or_else(later)?;
         if let Err(error) = ingress.recheck_send(attempt).await {
             return Err(self.recheck_failure(error, &state));
         }
@@ -323,6 +324,12 @@ mod tests {
         for number in ["+", "123", "+12x", "+1234567890123456"] {
             assert!(Daemon::phone(&json!({"number":number})).is_err(), "{number}");
         }
+    }
+
+    #[test]
+    fn preflight_rejects_revoked_peers_but_retries_storage_outages() {
+        assert_eq!(preflight_error(GatewayError::Forbidden), DeliveryResult::Rejected);
+        assert_eq!(preflight_error(GatewayError::TemporarilyUnavailable), later());
     }
 
     #[tokio::test]
