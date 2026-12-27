@@ -296,6 +296,23 @@ fn only_a_live_next_generation_preserves_the_indexed_prefix() {
 }
 
 #[test]
+fn an_unchanged_snapshot_only_skips_a_scan_for_the_same_chat_and_settled_length() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = crate::Mercury::new();
+        let session = app.library.as_ref().unwrap().create_session(None, Some("Report")).unwrap();
+        let id = session.id.clone();
+        app.current = Some(session);
+        app.screen = crate::Screen::Artifacts;
+        app.history = History::default();
+        for (chat, end, refresh) in [(id.as_str(), 0, false), ("other", 0, true), (id.as_str(), 1, true)] {
+            app.artifacts = Artifacts { requested: Some((chat.into(), end)), ..Default::default() };
+            let scan = on_snapshot(&mut app, &History::default(), false, None);
+            assert_eq!(iced_runtime::task::into_stream(scan).is_some(), refresh, "{chat} {end}");
+        }
+    });
+}
+
+#[test]
 fn repeated_library_failures_retry_once_per_unchanged_snapshot() {
     crate::interaction_tests::isolated_ui_test(|| check_scan_retry(false));
 }
