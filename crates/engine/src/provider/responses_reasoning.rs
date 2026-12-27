@@ -90,13 +90,15 @@ pub(super) fn parse_deadline(raw: &str) -> Option<i64> {
         .map(|deadline| deadline.and_utc().timestamp())
 }
 
-pub(super) fn latest_deadline(input: &[Value]) -> Option<i64> {
-    let item = input.iter().rev().find(|item| item["type"] == "reasoning_deadline")?;
-    parse_deadline(item["deadline"].as_str()?)
+// conversation_messages attaches timing only for the active turn. A steering
+// message in that turn also has role=user and must not start another budget.
+pub(super) fn turn_deadline(input: &[Value]) -> Option<i64> {
+    input.iter().filter(|item| item["type"] == "reasoning_deadline")
+        .filter_map(|item| parse_deadline(item["deadline"].as_str()?)).min()
 }
 
 pub(super) fn check_input_deadline(input: &Value, now: i64) -> Result<(), super::ProviderFailure> {
-    if input.as_array().and_then(|input| latest_deadline(input)).is_some_and(|deadline| now >= deadline) {
+    if input.as_array().and_then(|input| turn_deadline(input)).is_some_and(|deadline| now >= deadline) {
         return Err(super::ProviderFailure::new(super::FailureKind::Permanent, expired_message()));
     }
     Ok(())

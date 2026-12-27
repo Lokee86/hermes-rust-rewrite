@@ -270,6 +270,7 @@ pub struct GatewayConfig {
     pub worker_plugin: Option<stock_plugins::WorkerPlugin>,
     pub prompt_history: Option<stock_plugins::PromptHistoryPlugin>,
     pub document_plugin: Option<stock_plugins::DocumentPlugin>,
+    pub image_plugin: Option<mercury_engine::media_tools::ImagePlugin>,
     pub optimization_plugin: Option<OptimizationPlugin>,
     pub peer_adapter: Option<peer_adapter::Loader>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
@@ -304,6 +305,7 @@ impl GatewayConfig {
             worker_plugin: None,
             prompt_history: None,
             document_plugin: None,
+            image_plugin: None,
             optimization_plugin: None,
             peer_adapter: None,
             messaging_audio: None,
@@ -663,6 +665,7 @@ impl Gateway {
             forward: adapter.forward,
             prompt_history: config.prompt_history,
             document_plugin: config.document_plugin,
+            image_plugin: config.image_plugin,
             token: config.token,
             address,
             listen: bound,
@@ -856,6 +859,13 @@ fn usage_fields(model: &str, usage: &mercury_engine::usage::Usage) -> Value {
     }
     fields
 }
+fn latest_usage(record: mercury_engine::usage::Record) -> Value {
+    let mut usage = usage_fields(&record.model, &record.usage);
+    if let Some(tier) = record.cache_ttl {
+        usage["cache_ttl"] = json!(tier);
+    }
+    json!({"usage": usage, "latest": true})
+}
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -896,6 +906,7 @@ struct Shared {
     worker_plugin: Option<stock_plugins::WorkerPlugin>,
     prompt_history: Option<stock_plugins::PromptHistoryPlugin>,
     document_plugin: Option<stock_plugins::DocumentPlugin>,
+    image_plugin: Option<mercury_engine::media_tools::ImagePlugin>,
     authority_epoch: u64,
     hosted_rooms: bool,
     profile_id: String,
@@ -1475,6 +1486,13 @@ impl RpcError {
     fn unsupported(message: impl Into<String>) -> Self {
         Self::new(4001, "unsupported_control", message)
     }
+    fn branch(error: anyhow::Error) -> Self {
+        if error.is::<mercury_library::BranchBusy>() {
+            Self::new(4001, "session_busy", error.to_string())
+        } else {
+            Self::internal(error)
+        }
+    }
     fn internal(error: impl std::fmt::Display) -> Self {
         Self::new(-32603, "internal_error", error.to_string())
     }
@@ -1795,6 +1813,7 @@ impl Shared {
                 )
             })?;
         engine.set_optimization_plugin(self.optimization_plugin);
+        engine.set_image_plugin(self.image_plugin);
         // Opening the engine now holds the same conversation lock as workspace remapping.
         if matches!(&summary.source, mercury_library::SessionSource::Upstream { .. }) && settings.source != "scheduled" {
             settings.verify_import_workspace(&self.library, &summary, workspace.as_deref())?;
@@ -1997,7 +2016,7 @@ impl Shared {
             .and_then(|options| options.imported.as_ref())
             .and_then(|profile| profile.error.as_deref()) == Some(provider_catalog::PROVIDER_CHANGED);
         let mut info = json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
-            "model":config.model,"provider":provider,"provider_kind":config.kind,"profile_id":self.profile_id,"profile_name":self.profile_name,
+            "model":config.model,"provider":provider,"provider_kind":config.kind,"direct_codex":mercury_engine::models::direct_codex(config),"profile_id":self.profile_id,"profile_name":self.profile_name,
             "title":summary.title,"source":settings.source,"stored_session_id":summary.id,"hidden":summary.hidden,"archived":summary.archived,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
@@ -2336,7 +2355,7 @@ impl Shared {
             "session.transcript" => {
                 let session = self.resolve(params).await?;
                 let sid = lock(&session.summary).id.clone();
-                stored_transcript_page(&sid, params, &session)
+                stored_transcript_page(&self.library, &sid, params, &session)
             }
             "session.stats" => {
                 let session = self.resolve(params).await?;
@@ -3243,7 +3262,7 @@ impl Shared {
                 count.map(|count| count as usize),
                 key.as_deref(),
             )
-            .map_err(RpcError::internal)?;
+            .map_err(RpcError::branch)?;
         if !summary.directory.join("gateway.json").exists() {
             // The child inherits the parent's route and workspace; its
             // creation identity and memory binding stay its own.
@@ -4037,6 +4056,7 @@ impl Shared {
             members.insert(member.name.clone(), variant);
         }
         let target = members.get_mut(&member.name).expect("prepared group member");
+        target.set_image_plugin(self.image_plugin);
         target.set_plugin_runtime(self.plugin_runtime(&profile).await);
         Ok(())
     }
@@ -4141,6 +4161,7 @@ impl Shared {
             }) || admission.channel.as_ref().is_some_and(|channel| channel.model_route_pinned),
             delegate_wire: None,
             channel_policy: admission.channel.as_ref().map(|channel| channel.policy.clone()).unwrap_or_default(),
+            on_background_plan_limit: self.background_plan_limit(&session, hosted, restricted),
             on_approval_mode: Some(Box::new({
                 let shared = self.clone();
                 let session = session.clone();
@@ -4289,6 +4310,8 @@ impl Shared {
             )
         };
         feedback_stop.cancel();
+        // Cancelled children may still forward events. Reject new sends before the final drain.
+        rx.close();
         while let Ok(event) = rx.try_recv() {
             if !restricted {
                 self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
@@ -4606,13 +4629,8 @@ impl Shared {
             Event::Subagent(progress) => self.emit(session, "subagent.progress", serde_json::to_value(&progress).unwrap_or_default()),
             Event::MemoryRecall(status) => self.emit(session, "memory.recall", serde_json::to_value(status).unwrap_or_default()),
             // The stock gateway sends `session.usage` with a `usage` object; this one describes the latest request.
-            Event::Usage(record) => {
-                let mut usage = usage_fields(&record.model, &record.usage);
-                if let Some(tier) = record.cache_ttl {
-                    usage["cache_ttl"] = json!(tier);
-                }
-                self.emit(session, "session.usage", json!({"usage": usage, "latest": true}))
-            }
+            Event::Usage(record) => self.emit(session, "session.usage", latest_usage(record)),
+            Event::PlanLimit(limit) => self.emit(session, "session.plan_limit", json!(limit)),
             Event::Warning(message) => self.emit(session, "message.warning", json!({"message":message})),
             Event::Clarification { question, choices, answer } => {
                 if stream.unattended {
@@ -5039,11 +5057,12 @@ fn turn_transcript<'a>(
 }
 
 /// One page of the live transcript in the upstream `StoredTranscriptResult` shape.
-/// Mercury pages its in-memory transcript by decimal-offset cursor (upstream cursors are
-/// opaque lineage cursors); `reset` stays false because this live view has no rotated
+/// Latest reads anchor to a row so appends cannot shift a page. Oldest reads still use
+/// offsets. `reset` stays false because this live view has no rotated
 /// segment. A `subagent_id` names a child this verb does not read here, so it answers
 /// `available: false` with no rows, as upstream does for a foreign child.
 fn stored_transcript_page(
+    library: &mercury_library::Library,
     session_id: &str,
     params: &Value,
     session: &LiveSession,
@@ -5077,28 +5096,20 @@ fn stored_transcript_page(
         return Ok(json!({"session_id":session_id,"rows":[],"messages":[],"count":0,
             "next_cursor":null,"reset":false,"subagent_id":subagent_id,"available":false}));
     }
-    let offset = match optional_string(params, "cursor")? {
-        None => 0usize,
-        Some(cursor) => cursor
-            .parse::<usize>()
-            .map_err(|_| RpcError::invalid("cursor was not issued by this read"))?,
+    let scope = transcript_page::Scope {
+        profile: &transcript_page::profile_key(library),
+        session: session_id,
+        view: transcript_page::View::Display,
     };
+    let cursor = optional_string(params, "cursor")?;
     let view = lock(&session.view);
-    let total = message_count(&view.history);
-    if offset > total {
-        return Err(RpcError::invalid("cursor was not issued by this read"));
-    }
-    let end = offset.saturating_add(limit).min(total);
-    let range = if order == "latest" { total - end..total - offset } else { offset..end };
-    let mut rows = transcript_page::project(session_id, &view.history, Some(&view.authority), range);
+    let (mut rows, next_cursor) = transcript_page::stored(
+        &view.history, &view.authority, scope, order == "latest", limit, cursor,
+    ).map_err(RpcError::invalid)?;
     drop(view);
-    if order == "latest" {
-        rows.reverse();
-    }
     for row in &mut rows {
         row["row_kind"] = json!("message");
     }
-    let next_cursor = (end < total).then(|| end.to_string());
     let mut result = json!({"session_id":session_id,"count":rows.len(),
         "next_cursor":next_cursor,"reset":false});
     result["rows"] = Value::Array(rows);

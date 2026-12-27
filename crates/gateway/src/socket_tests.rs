@@ -26,6 +26,45 @@ pub(super) fn prompt_identity(shared: &super::Shared, session: &super::LiveSessi
 }
 
 #[tokio::test]
+async fn background_plan_allowance_notice_belongs_to_the_session_not_a_later_turn() {
+    use super::client::{ClientMessage, ClientOptions, GatewayClient};
+    use mercury_engine::accounts::plan_allowance::TurnLimit;
+
+    let profile = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(profile.path(), Config::default())).await.unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    let mut events = client.subscribe();
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+    let created = client.request("session.create", json!({"title":"Background quota"})).await.unwrap();
+    let sid = created["session_id"].as_str().unwrap();
+    client.request("session.resume", json!({"session_id":sid})).await.unwrap();
+    let session = gateway.shared.session(sid).await.unwrap();
+    assert!(gateway.shared.background_plan_limit(&session, true, false).is_none());
+    assert!(gateway.shared.background_plan_limit(&session, false, true).is_none());
+    let notify = gateway.shared.background_plan_limit(&session, false, false).unwrap();
+    let prior = super::lock(&session.view).current_admission.replace("later-turn".into());
+    notify(TurnLimit::new("background-sign-in"));
+    super::lock(&session.view).current_admission = prior;
+    let event = timeout(Duration::from_secs(5), async {
+        loop {
+            if let ClientMessage::Event(event) = events.recv().await.unwrap()
+                && event["type"] == "session.plan_limit"
+            {
+                return event;
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(event["session_id"], sid);
+    assert!(event.get("admission_id").is_none());
+    assert!(!event.to_string().contains("background-sign-in"));
+    let limit: TurnLimit = serde_json::from_value(event["payload"].clone()).unwrap();
+    assert!(limit.matches("background-sign-in") && !limit.matches("other-account"));
+    client.close();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_scoped_controller_cannot_settle_an_operators_tool_approval() {
     use super::client::{ClientOptions, GatewayClient};
     use super::permissions::{SessionGrant, SessionOperation};

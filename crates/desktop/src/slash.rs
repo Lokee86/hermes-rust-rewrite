@@ -441,6 +441,40 @@ fn native_commands_show_the_installed_version_and_save_a_mercury_transcript() {
     assert!(!owner_goal_command("/plan") && !owner_goal_command("/btw"));
 }
 
+#[test]
+fn slash_reasoning_persistent_needs_a_direct_codex_astra_route() {
+    use mercury_engine::{ProviderKind, models::Model};
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.config.kind = ProviderKind::Auto;
+        app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+        app.config.model = "gpt-6.3-astra".into();
+        let entry = |id: &str| Model {
+            id: id.into(),
+            supported_parameters: vec!["reasoning_effort".into()],
+            reasoning_efforts: vec!["low".into(), "persistent".into()],
+            ..Default::default()
+        };
+        app.models.catalog = vec![entry("gpt-6.3-astra")];
+        let _ = run(&mut app, "/reasoning persistent").unwrap();
+        assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("persistent"));
+        assert!(!app.banner.take().unwrap().error);
+        app.models.options.reasoning_effort = None;
+
+        app.config.base_url = "https://example.test/v1".into();
+        let _ = run(&mut app, "/reasoning persistent").unwrap();
+        assert_eq!(app.models.options.reasoning_effort, None, "a non-Codex endpoint refuses");
+        assert!(app.banner.take().unwrap().error);
+
+        app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+        app.config.model = "gpt-5.4".into();
+        app.models.catalog = vec![entry("gpt-5.4")];
+        let _ = run(&mut app, "/reasoning persistent").unwrap();
+        assert_eq!(app.models.options.reasoning_effort, None, "a non-Astra model refuses");
+        assert!(app.banner.take().unwrap().error);
+    });
+}
+
 pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool) -> Option<Task<Message>> {
     let line = line.trim();
     if !line.starts_with('/') || line.starts_with("//") { return None; }
@@ -487,15 +521,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
                 }
             }
         }
-        Some("/reasoning") => {
-            clear(app);
-            let level = arg.to_lowercase();
-            if level.is_empty() { app.note(crate::tr_format!("Reasoning effort: {}", "推理强度：{}", "推理強度：{}", reasoning::effective(app))); return Some(Task::none()); }
-            if !["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(&level.as_str()) { app.error(tr("Use /reasoning minimal|low|medium|high|xhigh|max|none.")); return Some(Task::none()); }
-            app.models.options.reasoning_effort = Some(level.clone());
-            match app.models.save_options(&app.config) { Ok(()) => app.note(crate::tr_format!("Reasoning effort set to {level}.", "已将推理强度设为 {level}。", "已將推理強度設為 {level}。")), Err(e) => app.error(e) }
-            Task::none()
-        }
+        Some("/reasoning") => { clear(app); slash_reasoning(app, arg) }
         Some("/approvals") | Some("/yolo") => {
             clear(app);
             let mode = if word == "/yolo" { if app.approval_mode() == "off" { "smart".to_owned() } else { "off".to_owned() } } else { arg.to_lowercase() };
@@ -623,6 +649,29 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
         }
     };
     Some(task)
+}
+
+fn slash_reasoning(app: &mut Mercury, arg: &str) -> Task<Message> {
+    let level = arg.to_lowercase();
+    if level.is_empty() { app.note(crate::tr_format!("Reasoning effort: {}", "推理强度：{}", "推理強度：{}", reasoning::effective(app))); return Task::none(); }
+    if !["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"].contains(&level.as_str()) { app.error(tr("Use /reasoning minimal|low|medium|high|xhigh|max|none.")); return Task::none(); }
+    if level == "persistent" && !app.composer_model().as_deref().is_some_and(|model| reasoning::persistent(app, model)) {
+        app.error(tr("Persistent reasoning is only available on a direct Codex Astra route.")); return Task::none();
+    }
+    if app.chat.is_remote() {
+        if !reasoning::remote_level(app, &level) {
+            app.error(tr("This model does not support that reasoning effort."));
+            return Task::none();
+        }
+        let object = app.composer_model().is_some_and(|model| model.supports("reasoning"));
+        return reasoning::apply_remote(app, serde_json::json!({
+            "reasoning_effort": level,
+            "reasoning_object": object,
+        }));
+    }
+    app.models.options.reasoning_effort = Some(level.clone());
+    match app.models.save_options(&app.config) { Ok(()) => app.note(crate::tr_format!("Reasoning effort set to {level}.", "已将推理强度设为 {level}。", "已將推理強度設為 {level}。")), Err(e) => app.error(e) }
+    Task::none()
 }
 
 /// `/usage`, `/subscription` and `/topup` open a page. The last two exist only for Portal billing.

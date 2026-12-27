@@ -17,6 +17,29 @@ pub struct BranchOrigin {
     pub turns: usize,
 }
 
+/// A requested branch still includes a turn in progress.
+#[derive(Debug)]
+pub struct BranchBusy;
+
+impl std::fmt::Display for BranchBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wait for the running turn to finish before branching from it")
+    }
+}
+
+impl std::error::Error for BranchBusy {}
+
+pub(super) fn ensure_settled(history: &mercury_engine::History) -> Result<()> {
+    ensure!(
+        history
+            .turns
+            .iter()
+            .all(|turn| turn.status != mercury_engine::Status::Running),
+        BranchBusy
+    );
+    Ok(())
+}
+
 impl Library {
     /// Start a branch of `id` that keeps its first `keep_turns` turns, in the same project.
     pub fn branch_session(
@@ -40,13 +63,7 @@ impl Library {
                 history.turns.len()
             );
             history.rewind(keep_turns);
-            ensure!(
-                history
-                    .turns
-                    .iter()
-                    .all(|turn| turn.status != mercury_engine::Status::Running),
-                "Wait for the running turn to finish before branching from it"
-            );
+            ensure_settled(&history)?;
             let title = title
                 .map(normalize_title)
                 .filter(|title| !title.is_empty())

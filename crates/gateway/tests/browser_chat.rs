@@ -99,13 +99,38 @@ const CHECKS: &str = r#"
   el('new').click();
   await wait('create', () => selected?.id === 'chat');
   type('try echo');
-  el('send').click();
-  await wait('retry', () => el('send').textContent === 'Retry' && !el('send').disabled);
+  const send = el('send');
+  // A fast loopback failure can re-enable Send before Chromium updates focus.
+  const originalFetch = window.fetch;
+  let resume;
+  const held = new Promise(resolve => { resume = resolve; });
+  window.fetch = async (...args) => {
+    const response = await originalFetch(...args);
+    if (response.status === 503) await held;
+    return response;
+  };
+  send.focus();
+  send.click();
+  send.click();
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  if (document.activeElement !== send) throw Error('send lost focus while pending');
+  if (send.getAttribute('aria-disabled') !== 'true') throw Error('pending send still available');
+  window.fetch = originalFetch;
+  resume();
+  await wait('retry', () => send.textContent === 'Retry' && !send.hasAttribute('aria-disabled'));
+  if (document.activeElement !== send || send.disabled) throw Error('retry lost focus');
+  const notice = new MutationObserver(() => {});
+  notice.observe(el('receipt'), {childList:true, characterData:true, subtree:true});
+  type('try echo');
+  if (notice.takeRecords().length) throw Error('unchanged status repeated');
+  notice.disconnect();
   known.get('other').click();
   known.get('chat').click();
   if (el('prompt').value !== 'try echo') throw Error('draft lost');
-  el('send').click();
+  send.focus();
+  send.click();
   await wait('delta and tool', () => live().includes('streaming') && live().includes('preview'));
+  if (document.activeElement !== el('prompt')) throw Error('confirmed retry did not return to draft');
   if (!live().includes('You · redirect') || !live().includes('continued')) throw Error('missing steer');
   known.get('other').click();
   known.get('chat').click();
@@ -120,8 +145,11 @@ const CHECKS: &str = r#"
   if (document.activeElement !== el('prompt')) throw Error('lost focus');
   el('earlier').click();
   await wait('paging', () => messages().includes('oldest') && messages().includes('stored answer'));
-  el('send').click();
+  send.focus();
+  send.click();
+  el('refresh').focus();
   await wait('admitted', () => el('prompt').value === '');
+  if (document.activeElement !== el('refresh')) throw Error('admission stole focus');
   type('keep me');
   await wait('retired', () => el('receipt').textContent.includes('Receipt unavailable') && !el('send').disabled);
   if (el('prompt').value !== 'keep me' || !live().includes('next draft')) throw Error('retired draft lost');
@@ -131,8 +159,11 @@ const CHECKS: &str = r#"
   if (!live().includes('keep me')) throw Error('unsaved turn lost');
   if (!messages().includes('saved partial result')) throw Error('partial history hidden');
   type('denied');
-  el('send').click();
+  send.focus();
+  send.click();
+  el('refresh').focus();
   await wait('denied', () => el('receipt').textContent.includes('Sending unavailable'));
+  if (document.activeElement !== el('refresh')) throw Error('error stole focus');
   if (el('prompt').value !== 'denied' || !messages().includes('stored answer')) throw Error('draft cleared');
   type('new work');
   el('send').click();
@@ -206,6 +237,57 @@ async fn exercise(prefix: &str) {
             .as_str()
             .is_some_and(|s| !s.is_empty())
     );
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn more_conversations_keeps_keyboard_focus_across_retries_and_overlapping_pages() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for prefix in ["", "/mercury"] {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let routes = Router::new().route("/api/sessions", get(move |OriginalUri(uri): OriginalUri| {
+            let attempt = seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let offset = uri.query().unwrap_or_default().split('&').find_map(|p| p.strip_prefix("offset="));
+                let ids: &[&str] = match (attempt, offset) {
+                    (0, Some("0")) => &["a", "b"],
+                    (1, Some("2")) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    (2, Some("2")) => &["b", "c", "d"],
+                    (3, Some("5")) => &["e"],
+                    (4, Some("6")) => &[],
+                    _ => return StatusCode::BAD_REQUEST.into_response(),
+                };
+                let sessions: Vec<_> = ids.iter().map(|id| json!({"id":id,"title":id})).collect();
+                Json(json!({"sessions":sessions,"total":7})).into_response()
+            }
+        }));
+        browser::run(prefix, routes, r#"
+          const more = el('more');
+          const ready = () => !more.hasAttribute('aria-disabled');
+          await wait('first page', () => known.has('b') && ready());
+          more.focus();
+          more.click();
+          more.click();
+          if (ready() || document.activeElement !== more) throw Error('focus during lookup');
+          await wait('retry available', () => ready() && el('notice').textContent.includes('Could not load'));
+          if (document.activeElement !== more) throw Error('lost retry focus');
+          more.click();
+          await wait('overlap', () => known.has('d') && ready());
+          if (document.activeElement !== known.get('c') || known.size !== 4) throw Error('first new chat');
+          more.focus();
+          more.click();
+          el('refresh').focus();
+          await wait('moved away', () => known.has('e') && ready());
+          if (document.activeElement !== el('refresh')) throw Error('stole focus');
+          more.focus();
+          more.click();
+          await wait('end', () => more.hidden && ready());
+          if (document.activeElement !== known.get('e') || selected) throw Error('empty final page');
+        "#).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 5);
+    }
 }
 
 #[tokio::test]

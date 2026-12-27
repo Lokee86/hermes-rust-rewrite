@@ -18,6 +18,7 @@ use std::{
     },
 };
 
+
 const ACI: &str = "01234567-89ab-4def-8123-0123456789ab";
 const NUMBER: &str = "+15550100";
 
@@ -38,6 +39,7 @@ const MANUAL: Timing = Timing {
 #[derive(Default)]
 struct Fixture {
     version: Mutex<String>,
+    version_error: Mutex<bool>,
     single: Mutex<bool>,
     /// Pad the version reply to exactly this many bytes.
     reply_len: Mutex<Option<usize>>,
@@ -50,6 +52,7 @@ struct Fixture {
     loaded: Mutex<bool>,
     streams: Mutex<Vec<mpsc::UnboundedSender<Bytes>>>,
     opened: AtomicUsize,
+    resumed: Mutex<Option<String>>,
     lists: AtomicUsize,
 }
 
@@ -61,6 +64,9 @@ async fn rpc(State(daemon): Shared, Json(request): Json<Value>) -> Reply {
         daemon.lists.fetch_add(1, Ordering::SeqCst);
     }
     match request["method"].as_str().unwrap() {
+        "version" if *daemon.version_error.lock().unwrap() => {
+            reply["error"] = json!({"code":-32603,"message":"temporarily unavailable"});
+        }
         "version" => reply["result"] = json!({"version":*daemon.version.lock().unwrap()}),
         "listAccounts" if *daemon.single.lock().unwrap() => {
             reply["error"] = json!({"code":-32601,"message":"Method not implemented"});
@@ -81,7 +87,8 @@ async fn rpc(State(daemon): Shared, Json(request): Json<Value>) -> Reply {
     Json(reply).into_response()
 }
 
-async fn events(State(daemon): Shared, Query(query): Query<BTreeMap<String, String>>) -> Reply {
+async fn events(State(daemon): Shared, Query(query): Query<BTreeMap<String, String>>, headers: axum::http::HeaderMap) -> Reply {
+    *daemon.resumed.lock().unwrap() = headers.get("last-event-id").map(|v| v.to_str().unwrap().to_owned());
     assert_eq!(query["account"], ACI);
     if !*daemon.linked.lock().unwrap() {
         return Status::BAD_REQUEST.into_response();
@@ -349,6 +356,42 @@ async fn closing_the_link_or_its_sink_stops_listening() {
 }
 
 #[tokio::test]
+async fn a_failed_rpc_check_recovers_without_replacing_the_receive_stream() {
+    let (daemon, endpoint, _server) = Fixture::start().await;
+    let mut operator = connect(&endpoint, MANUAL);
+    operator.ready().await;
+    assert_eq!(operator.next().await, Received::Opened);
+    assert_eq!(operator.next().await, Received::Bytes(b":\n".to_vec()));
+
+    *daemon.reply_len.lock().unwrap() = Some(MAX_REPLY + 1);
+    operator.link.repair();
+    operator.until(|state| *state == Readiness::DaemonUnavailable).await;
+    daemon.say(": still connected\n");
+    assert_eq!(operator.next().await, Received::Bytes(b": still connected\n".to_vec()));
+
+    *daemon.reply_len.lock().unwrap() = None;
+    *daemon.version.lock().unwrap() = "0.14.11".into();
+    operator.link.repair();
+    operator.ready().await;
+    assert_eq!(operator.link.state(), Readiness::Ready { version: "0.14.11".into() });
+    assert_eq!((daemon.opened.load(Ordering::SeqCst), daemon.listening()), (1, 1));
+
+    *daemon.version_error.lock().unwrap() = true;
+    operator.link.repair();
+    operator.until(|state| *state == Readiness::DaemonUnavailable).await;
+    daemon.say(": version check failed\n");
+    assert_eq!(operator.next().await, Received::Bytes(b": version check failed\n".to_vec()));
+    *daemon.version_error.lock().unwrap() = false;
+    operator.link.repair();
+    operator.ready().await;
+
+    *daemon.version.lock().unwrap() = "0.14.9".into();
+    operator.link.repair();
+    operator.until(|state| matches!(state, Readiness::UnsupportedVersion { .. })).await;
+    assert_eq!(daemon.opened.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn an_open_stream_is_rechecked_at_its_interval_and_once_per_repair() {
     let (daemon, endpoint, _server) = Fixture::start().await;
     let mut operator = connect(&endpoint, MANUAL);
@@ -534,4 +577,311 @@ fn retries_spread_between_half_and_the_whole_delay() {
     let waits: std::collections::BTreeSet<_> = (0..64).map(|_| jittered(delay)).collect();
     assert!(waits.iter().all(|wait| (delay / 2..=delay).contains(wait)));
     assert!(waits.len() > 1);
+}
+
+mod owner {
+    use crate::intake::{LinkedDevice, parse_envelope};
+    use uuid::Uuid;
+    use std::collections::HashSet;
+    use mercury_engine::CancellationToken;
+    use mercury_gateway_core::messaging::{
+        AccessPolicy, Adapter, AdapterConfig, AdapterFactory, AdapterFuture, Advance,
+        AttachmentManifest, CONTRACT_VERSION, Capabilities, ConnectionFailure, DeliveryIntent,
+        DeliveryPart, DeliveryResult, Descriptor, Disposition, GatewayError, Ingress, MediaPurpose,
+        PreparationFailure, RoomPolicy, SendAttempt, VerifiedAdapter, test_support,
+    };
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::mpsc;
+
+    #[derive(Clone)]
+    pub(super) struct Fixture(pub(super) mpsc::UnboundedSender<Ingress>);
+
+    impl AdapterFactory for Fixture {
+        fn descriptor(&self) -> Descriptor {
+            Descriptor {
+                platform: "signal-fixture".into(),
+                version: CONTRACT_VERSION,
+                capabilities: Capabilities { attachments: true, ..Capabilities::TEXT },
+            }
+        }
+
+        fn connect(&self, _: CancellationToken) -> AdapterFuture<'_, Result<VerifiedAdapter, ConnectionFailure>> {
+            Box::pin(async {
+                Ok(VerifiedAdapter { account: "linked".into(), adapter: Arc::new(self.clone()) })
+            })
+        }
+    }
+
+    impl Adapter for Fixture {
+        fn listen(&self, ingress: Ingress, stop: CancellationToken) -> AdapterFuture<'_, ConnectionFailure> {
+            Box::pin(async move {
+                self.0.send(ingress).unwrap();
+                stop.cancelled().await;
+                ConnectionFailure::Stopped
+            })
+        }
+
+        fn prepare(&self, _: &DeliveryIntent) -> Result<Vec<DeliveryPart>, PreparationFailure> {
+            Err(PreparationFailure::Unsupported)
+        }
+
+        fn send(&self, _: SendAttempt, _: Ingress, _: CancellationToken) -> AdapterFuture<'_, DeliveryResult> {
+            Box::pin(async { DeliveryResult::Rejected })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reopened_owner_deduplicates_both_sides_of_the_checkpoint() {
+        let profile = tempfile::tempdir().unwrap();
+        let model = test_support::Model::new().await;
+        let local = LinkedDevice { aci: Uuid::from_u128(1), number: None, device: 2 };
+        let peer = Uuid::from_u128(2);
+        let direct = |ts| parse_envelope(local, &HashSet::new(), &serde_json::json!({
+            "sourceUuid":peer.to_string(), "timestamp":ts, "dataMessage":{"message":"hello"}
+        })).unwrap();
+        let mut stored = None;
+        for (prior, next) in [(None, 100), (Some(100), 200), (Some(200), 300)] {
+            let (ready, mut connected) = mpsc::unbounded_channel();
+            let config = AdapterConfig {
+                name: "signal-fixture".into(),
+                factory: Arc::new(Fixture(ready)),
+                policy: AccessPolicy {
+                    users: [format!("aci:{peer}"), format!("aci:{}", local.aci)].into_iter().collect(),
+                    rooms: [("group1".into(), RoomPolicy::default())].into_iter().collect(),
+                    ..Default::default()
+                },
+            };
+            let gateway = model.gateway(profile.path(), vec![config]).await;
+            let ingress = tokio::time::timeout(Duration::from_secs(10), connected.recv()).await.unwrap().unwrap();
+            let note = parse_envelope(local, &HashSet::new(), &serde_json::json!({
+                "sourceUuid":local.aci.to_string(), "sourceDevice":2,
+                "syncMessage":{"sentMessage":{"timestamp":4,"destinationUuid":local.aci.to_string(),"message":"note"}}
+            })).unwrap();
+            let group = parse_envelope(local, &HashSet::new(), &serde_json::json!({
+                "sourceUuid":peer.to_string(), "timestamp":5, "dataMessage":{
+                    "message":"attached", "groupInfo":{"groupId":"group1"}, "attachments":[{"id":"one"}]
+                }
+            })).unwrap();
+            let file = match stored.take() {
+                Some(file) => file,
+                None => {
+                    let manifest = AttachmentManifest { name: "note.txt".into(), size: Some(5), sha256: None };
+                    let grant = ingress.authorize_media(group.media_source(), manifest,
+                        MediaPurpose::Attachment, Duration::from_secs(60)).await.unwrap();
+                    ingress.stage_attachment(grant, || async { Ok(&b"hello"[..]) }).await.unwrap()
+                }
+            };
+            stored = Some(file.clone());
+            assert!(matches!(group.clone().submit(&ingress, vec![("wrong".into(), file.clone())], None).await, Err(GatewayError::Invalid)));
+            for (event, files) in [(note, vec![]), (group, vec![("one".into(), file)])] {
+                let accepted = event.submit(&ingress, files, None).await.unwrap();
+                assert_eq!(accepted.receipts[0].disposition, Disposition::Accepted);
+                assert_eq!(accepted.receipts[0].repeated, prior.is_some());
+            }
+            let stream = "receive".to_owned();
+            let previous = ingress.checkpoint(stream.clone()).await.unwrap();
+            assert_eq!(previous, prior.map(|n: i32| n.to_string()));
+            if let Some(ts) = prior {
+                let replay = direct(ts).submit(&ingress, vec![], None).await.unwrap();
+                assert!(replay.receipts[0].repeated);
+            }
+            let advance = Advance { stream, previous, checkpoint: next.to_string() };
+            let accepted = direct(next).submit(&ingress, vec![], Some(advance)).await.unwrap();
+            assert_eq!(accepted.receipts[0].disposition, Disposition::Accepted);
+            assert!(!accepted.receipts[0].repeated);
+            let replay = direct(next).submit(&ingress, vec![], None).await.unwrap();
+            assert!(replay.receipts[0].repeated);
+            drop(ingress);
+            gateway.shutdown().await.unwrap();
+        }
+    }
+}
+
+mod intake {
+    use super::*;
+    use super::owner::Fixture as Owner;
+    use crate::intake::{LinkedDevice, parse_envelope};
+    use mercury_gateway_core::messaging::{
+        AccessPolicy, AdapterConfig, AttachmentManifest, Disposition, MediaPurpose, RoomPolicy,
+        test_support,
+    };
+    use std::collections::HashSet;
+
+    const PEER: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+    #[tokio::test]
+    async fn a_failed_group_admission_replays_from_the_last_committed_frame() {
+        timeout(Duration::from_secs(30), replay(false, 50))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_frame_can_be_resumed() {
+        timeout(Duration::from_secs(30), replay(true, 50))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restarted_daemon_reports_a_gap_while_replaying_the_first_frame() {
+        timeout(Duration::from_secs(30), replay(true, 51))
+            .await
+            .unwrap();
+    }
+
+    async fn replay(first: bool, retry_instance: u64) {
+        let (daemon, url, server) = Fixture::start().await;
+        let profile = tempfile::tempdir().unwrap();
+        let model = test_support::Model::new().await;
+        let local = LinkedDevice {
+            aci: Uuid::parse_str(ACI).unwrap(),
+            number: Some(NUMBER),
+            device: 2,
+        };
+        let device = Device::new(&url, ACI).unwrap();
+        let direct = json!({"sourceUuid":PEER, "timestamp":1, "dataMessage":{
+            "message":"hello", "quote":{"id":98765,"authorUuid":ACI,"text":"earlier reply"}
+        }});
+        let note = json!({"sourceUuid":ACI, "sourceDevice":2,
+            "syncMessage":{"sentMessage":{"timestamp":2,"destinationUuid":ACI,"message":"reminder"}}});
+        let group = json!({"sourceUuid":PEER, "timestamp":3, "dataMessage":{
+            "message":"attached", "groupInfo":{"groupId":"group1"}, "attachments":[{"id":"one"}]}});
+        for retry in [false, true] {
+            let (ready, mut connected) = mpsc::unbounded_channel();
+            let config = AdapterConfig {
+                name: "signal-fixture".into(),
+                factory: Arc::new(Owner(ready)),
+                policy: AccessPolicy {
+                    users: [format!("aci:{PEER}"), format!("aci:{ACI}")]
+                        .into_iter()
+                        .collect(),
+                    rooms: [("group1".into(), RoomPolicy::default())]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+            };
+            let gateway = model.gateway(profile.path(), vec![config]).await;
+            let ingress = connected.recv().await.unwrap();
+            let (mut link, incoming) = Link::intake(device.clone(), local, ingress.clone())
+                .await
+                .unwrap();
+            while !matches!(link.state(), Readiness::Ready { .. }) {
+                link.changed().await.unwrap();
+            }
+            assert_eq!(
+                daemon.resumed.lock().unwrap().as_deref(),
+                retry.then_some("50-2")
+            );
+            let instance = if retry { retry_instance } else { 50 };
+            let send = |id, envelope: &Value| {
+                let data = json!({"account":NUMBER,"envelope":envelope});
+                let bytes = format!("id: {instance}-{id}\r\nevent: receive\r\ndata: {data}\r\n\r\n");
+                let streams = daemon.streams.lock().unwrap();
+                for chunk in bytes.as_bytes().chunks(23) {
+                    streams
+                        .last()
+                        .unwrap()
+                        .send(Bytes::copy_from_slice(chunk))
+                        .unwrap();
+                }
+            };
+            daemon.say(": keepalive\n\n");
+            if !first {
+                send(1, &direct);
+                send(1, &note); // Same stream ID, distinct logical input.
+                daemon.say(
+                    "id: 50-2\nevent: receive\ndata: {\"account\":\"+15550100\",\"exception\":{}}\n\n",
+                );
+            }
+            send(3, &group);
+            // A malformed next event stops the second run after the group commit.
+            daemon.say("id: 50-4\nevent: receive\ndata: [\n\n");
+            let mut staged = None;
+            let error = incoming
+                .run(HashSet::new, async |event| {
+                    assert_eq!(event.attachments[0].id, "one");
+                    if !retry {
+                        return Ok(vec![]);
+                    }
+                    let manifest = AttachmentManifest {
+                        name: "note.txt".into(),
+                        size: Some(5),
+                        sha256: None,
+                    };
+                    let grant = ingress
+                        .authorize_media(
+                            event.media_source(),
+                            manifest,
+                            MediaPurpose::Attachment,
+                            Duration::from_secs(60),
+                        )
+                        .await?;
+                    let file = ingress
+                        .stage_attachment(grant, || async { Ok(&b"hello"[..]) })
+                        .await?;
+                    staged = Some(file.clone());
+                    Ok(vec![("one".into(), file)])
+                })
+                .await
+                .unwrap_err();
+            if retry {
+                assert!(error.to_string().contains("Malformed Signal event"));
+            } else {
+                assert_eq!(
+                    error.downcast_ref(),
+                    Some(&mercury_gateway_core::messaging::GatewayError::Invalid)
+                );
+            }
+            if first && retry {
+                let status = gateway.messaging_status().await.unwrap();
+                assert_eq!(status["connections"][0]["gap"], retry_instance != 50);
+            }
+            drop(link);
+            for (envelope, files) in [
+                (&direct, vec![]),
+                (&note, vec![]),
+                (
+                    &group,
+                    staged
+                        .into_iter()
+                        .map(|file| ("one".into(), file))
+                        .collect(),
+                ),
+            ] {
+                if (envelope == &group && !retry) || (first && envelope != &group) {
+                    continue;
+                }
+                let event = parse_envelope(local, &HashSet::new(), envelope).unwrap();
+                let result = event.submit(&ingress, files, None).await.unwrap();
+                assert_eq!(result.receipts[0].disposition, Disposition::Accepted);
+                assert!(result.receipts[0].repeated);
+            }
+            if !first && !retry {
+                loop {
+                    let requests = model.requests();
+                    if let Some(content) = requests.iter().filter_map(|request| {
+                        request["messages"].as_array()?.last()?["content"].as_str()
+                    }).find(|text| text.contains("hello")) {
+                        assert!(content.contains("Quoted message supplied as reference data."));
+                        assert!(content.contains(r#""message_id":"98765","text":"earlier reply""#));
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+                // Invalid quote text must not block the triggering message.
+                let mut invalid = direct.clone();
+                invalid["timestamp"] = json!(4);
+                invalid["dataMessage"]["quote"]["text"] = json!("bad\0quote");
+                let event = parse_envelope(local, &HashSet::new(), &invalid).unwrap();
+                let result = event.submit(&ingress, vec![], None).await.unwrap();
+                assert_eq!(result.receipts[0].disposition, Disposition::Accepted);
+                assert!(!result.receipts[0].repeated);
+            }
+            drop(ingress);
+            gateway.shutdown().await.unwrap();
+        }
+        server.stop().await;
+    }
 }

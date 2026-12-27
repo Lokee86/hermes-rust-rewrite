@@ -38,17 +38,21 @@ Keep rate-limit retry deadlines on a verified account and any narrower retry dom
 
 The optional `signal-delivery` gateway build feature exposes [group send result handling](../plugins/signal/src/lib.rs) through `mercury_gateway::signal_delivery`. It starts no process, registers no listener and has no account setup. Live transport remains unavailable.
 
-After the owner verifies an account, the caller must supply its original send attempt, numeric RPC ID, reserved timestamp and corresponding response. The mapper expects the exact base64 group ID and canonical `aci:<uuid>` recipients. It reads [signal-cli send results](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/util/SendMessageResultUtils.java) in the result or [error data](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/jsonrpc/SignalJsonRpcCommandHandler.java). A missing member stays uncertain. A partial refusal cannot cause an automatic resend. Only a complete set of explicit rate-limit refusals without challenges permits retry after the longest reported delay.
+After the owner verifies an account, the caller must supply its original send attempt, numeric RPC ID, reserved timestamp and corresponding response. The mapper expects the exact base64 group ID and canonical `aci:<uuid>` recipients. It reads [signal-cli send results](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/util/SendMessageResultUtils.java) in the result or [error data](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/jsonrpc/SignalJsonRpcCommandHandler.java). Only read nested results from a [JSON-RPC error](https://www.jsonrpc.org/specification#error_object) with an integer code and a string message. A malformed envelope leaves delivery uncertain. A missing member stays uncertain. A partial refusal cannot cause an automatic resend. Only a complete set of explicit rate-limit refusals without challenges permits retry after the longest reported delay.
 
 Run `cargo test --locked -p mercury-signal-plugin --lib` for offline fixtures. The owner still needs to lease sends, persist results, recover observations after restart and pass the transport cases below.
 
 ## Device readiness
 
-[`readiness::Link`](../plugins/signal/src/readiness.rs) checks one configured device and holds its only receive stream. It is available with the same `signal-delivery` feature. Nothing in the gateway opens a link yet, so ordinary chat needs no daemon and a build without the feature has no Signal code. The caller supplies the loopback address, the account's service ID and a sink for the raw stream.
+[`readiness::Link`](../plugins/signal/src/readiness.rs) checks one configured device and holds its only receive stream. It is available with the same `signal-delivery` feature. Nothing in the gateway opens a link yet, so ordinary chat needs no daemon and a build without the feature has no Signal code. For raw bytes use `Link::open` with the loopback address, account service ID and a sink.
+
+For native intake, call [`Link::intake`](../plugins/signal/src/readiness/receive.rs) with the same device, verified linked identity and existing gateway ingress. Keep that link for status and repair. Run its consumer with current outbound timestamps and a callback that stages attachments using gateway media grants. On admission failure, drop the link and reopen against the same profile. The consumer checkpoints the position before the first event, then commits each input with its cursor. Reconnect uses [signal-cli replay](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/http/SseEventBuffer.java). A cursor cannot prove delivery outside the daemon buffer.
+
+[Loopback tests](../plugins/signal/src/readiness/tests/intake.rs) exercise direct, Note to Self and group input, including a failed first admission and profile restart. Profile activation, live media retrieval and controlled-device qualification remain open.
 
 | State | What it means | What the operator does |
 | --- | --- | --- |
-| `daemon_unavailable` | No usable answer at the configured address | Start signal-cli with its HTTP daemon there |
+| `daemon_unavailable` | No usable answer at the configured address | Check the daemon address and RPC responses |
 | `unsupported_version` | Outside 0.14.10 and later 0.14 releases | Install a supported release and restart the daemon |
 | `single_account_daemon` | The daemon was started for one account and cannot confirm which | Restart it without an account option |
 | `account_missing` | The account is not linked, or was unlinked from the phone | Link the device again or select a linked account |
@@ -57,7 +61,7 @@ Run `cargo test --locked -p mercury-signal-plugin --lib` for offline fixtures. T
 
 The link checks the account before opening the stream, because a daemon hands each message out once. It checks again afterwards. A daemon loads an account linked since it started only when asked for it by ID, so an earlier listing can miss it. An unlinked account keeps its open stream, so the link repeats the check every minute. Keep the daemon's `--sse-keepalive-interval` below 50 seconds.
 
-`repair` checks at once. One task owns every connection, so repeating it never adds a listener, and it leaves a working stream open. Retries start after about a second and slow to a minute. A stream has to last that long before the wait starts over. The sink sees `Opened` before each new stream and must drop any partial event it holds. Resuming from the last persisted event ID, the account lease and the profile connection settings belong to the intake work below.
+`repair` checks the account and daemon version at once. A temporary RPC failure changes the status to `daemon_unavailable` while the receive stream keeps delivering. A successful check restores `ready` on that same stream. A missing account or incompatible daemon ends the stream. Retries start after about a second and slow to a minute. A stream has to last that long before the wait starts over. The sink sees `Opened` before each new stream and must drop any partial event it holds. The intake owner manages replay, the account lease and the profile connection settings.
 
 `cargo test --locked -p mercury-signal-plugin --lib` runs a disposable daemon through unlinking, a restart and repair. No live device was used.
 

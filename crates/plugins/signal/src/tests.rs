@@ -142,6 +142,14 @@ fn a_matching_reply_cannot_confirm_an_ineligible_group_send() {
 #[test]
 fn a_malformed_rpc_error_cannot_confirm_delivery() {
     let mut error = reply(json!([row(A, "SUCCESS"), row(B, "SUCCESS")]), true);
+    for invalid in [Value::Null, json!(1), json!(["failure"])] {
+        let mut changed = error.clone();
+        changed["error"]["message"] = invalid;
+        assert_eq!(
+            group_send_result(&attempt(), 7, TIME, &changed),
+            DeliveryResult::Uncertain
+        );
+    }
     error["error"]["code"] = json!("-1");
     assert_eq!(
         group_send_result(&attempt(), 7, TIME, &error),
@@ -197,6 +205,12 @@ fn account_backoff_requires_the_whole_group_and_an_explicit_delay_for_each_membe
             after: Duration::from_secs(9),
             scope: RetryScope::Account
         }
+    );
+    let mut malformed = response.clone();
+    malformed["error"].as_object_mut().unwrap().remove("message");
+    assert_eq!(
+        group_send_result(&attempt(), 7, TIME, &malformed),
+        DeliveryResult::Uncertain
     );
     let mut partial = attempt();
     partial.effect.recipients.remove(&format!("aci:{B}"));

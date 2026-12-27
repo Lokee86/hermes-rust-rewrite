@@ -264,6 +264,30 @@ fn private(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// The host a link names and the public addresses it resolves to. Refuses a non-http(s)
+/// scheme, embedded credentials or any private address, so a caller that pins the returned
+/// addresses cannot be steered onto the local network.
+pub(crate) async fn public_addresses(
+    url: &reqwest::Url,
+) -> Result<(String, Vec<std::net::SocketAddr>), String> {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("only plain http(s) links are fetched".into());
+    }
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_owned();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<_> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| "could not resolve host".to_owned())?
+        .collect();
+    if addrs.iter().any(|addr| private(addr.ip())) {
+        return Err("refused: that link points at a private network address".into());
+    }
+    Ok((host, addrs))
+}
+
 /// GET a public page. Every hop's host is resolved, refused if any of its addresses is private,
 /// and connected to at the addresses that were checked. Returns the text and whether it is HTML.
 async fn get_public(address: &str) -> Result<(String, bool), String> {
@@ -313,7 +337,7 @@ fn page(r: &Reference, raw: String, html: bool) -> Result<String, String> {
 }
 
 /// Readable text of an HTML page: scripts/styles dropped, block tags as line breaks.
-fn html_text(html: &str) -> String {
+pub(crate) fn html_text(html: &str) -> String {
     static DROP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)<(script|style|noscript|svg|head)\b.*?</(script|style|noscript|svg|head)>").unwrap());
     static BLOCK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)<(br|/p|/div|/h[1-6]|/li|/tr|/section|/article)\b[^>]*>").unwrap());
     static TAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"<[^>]*>").unwrap());
@@ -484,6 +508,14 @@ mod tests {
         assert_eq!(inert("plain text"), "plain text");
         assert_eq!(inert("@staged"), "@\u{2060}staged");
     }
+    #[tokio::test]
+    async fn public_links_refuse_each_credential_or_scheme_violation_before_lookup() {
+        for input in ["ftp://127.0.0.1/", "https://user@127.0.0.1/", "http://:pwd@127.0.0.1/"] {
+            let url = reqwest::Url::parse(input).unwrap();
+            assert_eq!(public_addresses(&url).await.unwrap_err(), "only plain http(s) links are fetched");
+        }
+    }
+
     #[test]
     fn addresses_off_the_public_internet_are_private() {
         for address in ["127.0.0.1", "10.1.2.3", "100.64.0.1", "169.254.169.254", "192.0.0.8", "198.18.0.1", "224.0.0.251", "240.0.0.1",

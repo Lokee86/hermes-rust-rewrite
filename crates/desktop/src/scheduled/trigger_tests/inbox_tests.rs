@@ -486,4 +486,37 @@ async fn inbox_loads_older_pages_and_keeps_a_result_beyond_the_first_page_across
         51,
         "a refresh keeps the loaded window"
     );
+
+    // Another window delivers a result while row 50 is open on the first page.
+    let mut first = inbox_scheduled(directory.path());
+    refresh(&mut first).await;
+    let _ = first.update(Action::InboxView(true), config());
+    let row = first.inbox.last().unwrap().clone();
+    let select = Action::InboxSelect(first.scope, row.id.clone());
+    apply(&mut first, select).await;
+    let at = now + chrono::Duration::seconds(51);
+    let claim = store.claim_gateway_now(&job.id, "digest-51", at).unwrap();
+    store.begin(&claim, at).unwrap();
+    store.finish_gateway_inbox(&claim, "new delivery".into(), at).unwrap();
+    refresh(&mut first).await;
+    assert_eq!(first.inbox[0].output, "new delivery");
+    assert_eq!((first.inbox_total, first.inbox_unread, first.inbox_next), (52, 1, Some(51)));
+    assert_eq!(first.inbox_selected.as_deref(), Some(row.id.as_str()));
+    assert!(texts(first.inbox_stage_body(true)).contains(&row.output));
+    // Only a deliberate "Load older" expands the window beyond this selection.
+    let mut pruned = store.inbox_snapshot().unwrap();
+    pruned.items.retain(|item| item.id != row.id);
+    pruned.total_count -= 1;
+    first.show_inbox(pruned);
+    assert!(first.inbox_selected.is_none());
+    assert_eq!(first.inbox_next, Some(50));
+    first.inbox_selected = Some(row.id.clone());
+    refresh(&mut first).await;
+    apply(&mut first, Action::InboxMore).await;
+    assert_eq!(first.inbox_wanted, 51 + cron::INBOX_LIST_LIMIT);
+    assert_eq!((first.inbox.len(), first.inbox_next), (52, None));
+    assert_eq!(first.inbox.last().unwrap().id, oldest.id);
+    let follow = Action::InboxRun(first.scope, row.id);
+    apply(&mut first, follow).await;
+    assert_eq!(first.shown_run.as_deref(), Some(row.run_id.as_str()));
 }

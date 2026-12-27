@@ -1357,6 +1357,15 @@ async fn account_usage_answers_contract_shape_and_rejects_unknown_sessions() {
     gateway.shutdown().await.unwrap();
 }
 
+#[test]
+fn session_branch_reports_a_busy_parent_separately_from_storage_errors() {
+    let busy = RpcError::branch(mercury_library::BranchBusy.into());
+    assert_eq!(busy.code, 4001);
+    assert_eq!(busy.data["reason"], "session_busy");
+    let storage = RpcError::branch(anyhow::anyhow!("write failed"));
+    assert_eq!(storage.code, -32603);
+}
+
 #[tokio::test]
 async fn session_branch_forks_a_live_session() {
     let dir = tempfile::tempdir().unwrap();

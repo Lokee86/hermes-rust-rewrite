@@ -552,7 +552,7 @@ fn api_keys(app: &Mercury) -> Element<'_, Message> {
     use super::models::{Action, Preset};
     let p=ui::palette(app.dark);
     let mut content=column![section_heading("key",tr("API keys"),app.dark)].spacing(12);
-    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::GoogleAiStudio,Preset::OpenCodeGo,Preset::CommandCode] {
+    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::GoogleAiStudio,Preset::MartLlm,Preset::OpenCodeGo,Preset::CommandCode] {
         content=content.push(button(row![text(tr(preset.name())).size(14).font(semibold()),Space::new().width(Fill),icon("chevron",16.0,p.muted)].spacing(10)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(preset)))).padding([10,12]).width(Fill).style(button::text));
     }
     if app.is_portal() {

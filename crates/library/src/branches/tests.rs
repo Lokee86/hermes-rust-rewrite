@@ -174,6 +174,12 @@ fn a_branch_is_refused_past_the_end_through_a_running_turn_or_from_a_missing_cha
             .to_string()
             .contains("running turn")
     );
+    for keep in [None, Some(0), Some(2)] {
+        let error = library
+            .branch_session_keyed(&parent.id, None, keep, Some("prefix"))
+            .unwrap_err();
+        assert!(error.is::<BranchBusy>());
+    }
     assert!(library.branch_session("chat-missing", 0, None).is_err());
     assert_eq!(
         count(&library),
@@ -186,6 +192,18 @@ fn a_branch_is_refused_past_the_end_through_a_running_turn_or_from_a_missing_cha
             .count(),
         sessions
     );
+
+    let child = library
+        .branch_session_keyed(&parent.id, None, Some(1), Some("prefix"))
+        .unwrap();
+    let reopened = Library::open(temporary.path()).unwrap();
+    let retry = reopened
+        .branch_session_keyed(&parent.id, None, Some(1), Some("prefix"))
+        .unwrap();
+    assert_eq!(retry.id, child.id);
+    assert_eq!(reopened.branch_origin(&child.id).unwrap().unwrap().turns, 1);
+    assert_eq!(mercury_engine::read_history(&child.directory).unwrap().turns[0].prompt, "done");
+    assert_eq!(mercury_engine::read_history(&parent.directory).unwrap().turns[1].status, Status::Running);
 
     let finished = library.branch_session(&parent.id, 1, None).unwrap();
     assert_eq!(

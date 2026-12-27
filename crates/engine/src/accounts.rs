@@ -490,6 +490,15 @@ fn identity(id: &str) -> Option<String> {
     Store::live().ok()?.identity(id)
 }
 
+/// Tie a live refusal to the credential used by this request, even if the sign-in changed.
+pub(crate) fn turn_limit(
+    saved: &Config,
+    credential: &crate::provider::RequestCredential,
+) -> Option<plan_allowance::TurnLimit> {
+    plan_allowance::applies(&saved.base_url, &saved.api_key)
+        .then(|| plan_allowance::TurnLimit::new(&credential.identity()))
+}
+
 pub(crate) async fn request_credential(id: &'static str) -> Result<crate::provider::RequestCredential> {
     use crate::provider::RequestCredential;
     if id == "qwen-oauth" { return Ok(RequestCredential::borrowed(qwen_token().await?)); }

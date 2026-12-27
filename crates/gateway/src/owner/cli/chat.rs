@@ -167,7 +167,11 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
     };
     let session = snapshot["session_id"].as_str().context("Missing owner session ID")?.to_owned();
     let mut stream = Stream::new(target, client, events, session, &snapshot)?;
-    stream.write_snapshot(&mut snapshot)?;
+    if matches!(chat.action, Action::Resume) {
+        stream.target.write_resume(&stream.session, &mut snapshot, |snapshot| stream.write_snapshot(snapshot))?;
+    } else {
+        stream.write_snapshot(&mut snapshot)?;
+    }
 
     let follow = match chat.action {
         Action::Submit { text, expected_route_generation, .. } => {

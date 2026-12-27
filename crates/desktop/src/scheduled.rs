@@ -94,10 +94,7 @@ pub struct Data {
     runs: BTreeMap<String, Vec<Run>>,
     live: Vec<Run>,
     selected: Option<String>,
-    inbox: Vec<InboxItem>,
-    inbox_unread: usize,
-    inbox_total: usize,
-    inbox_next: Option<usize>,
+    inbox: cron::InboxPage,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frequency {
@@ -378,7 +375,6 @@ impl Scheduled {
         self.request = self.request.wrapping_add(1);
         let request = self.request;
         let selected = self.selected.clone();
-        let wanted = self.inbox_wanted.max(cron::INBOX_LIST_LIMIT);
         self.loading = true;
         Task::perform(
             async move {
@@ -393,14 +389,8 @@ impl Scheduled {
                     for run in history {
                         runs.entry(run.job_id.clone()).or_default().push(run);
                     }
-                    let (mut inbox, mut inbox_unread, mut inbox_total, mut offset) = (Vec::new(), 0, 0, Some(0));
-                    while let Some(at) = offset {
-                        let page = store.inbox_page(cron::INBOX_LIST_LIMIT, at).map_err(|error| format!("{error:#}"))?;
-                        (inbox_unread, inbox_total) = (page.unread_count, page.total_count); inbox.extend(page.items);
-                        offset = page.next_offset.filter(|_| inbox.len() < wanted);
-                    }
-                    let inbox_next = (inbox.len() < inbox_total).then_some(inbox.len());
-                    Ok(Data { jobs, runs, live, selected, inbox, inbox_unread, inbox_total, inbox_next })
+                    let inbox = store.inbox_snapshot().map_err(|error| format!("{error:#}"))?;
+                    Ok(Data { jobs, runs, live, selected, inbox })
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()))
@@ -449,11 +439,7 @@ impl Scheduled {
                         self.runs = data.runs;
                         self.live = data.live;
                         self.selected = data.selected;
-                        self.inbox = data.inbox;
-                        self.inbox_unread = data.inbox_unread;
-                        self.inbox_total = data.inbox_total;
-                        self.inbox_next = data.inbox_next;
-                        self.retain_inbox_selection();
+                        self.show_inbox(data.inbox);
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -748,7 +734,7 @@ impl Scheduled {
                 Some(Task::none())
             }
             Action::InboxMore => {
-                self.inbox_wanted = self.inbox_wanted.saturating_add(cron::INBOX_LIST_LIMIT);
+                self.inbox_wanted = self.inbox_wanted.max(self.inbox.len()).saturating_add(cron::INBOX_LIST_LIMIT);
                 Some(self.reload())
             }
             Action::InboxSelect(scope, id) => {
@@ -786,9 +772,20 @@ impl Scheduled {
         }
     }
 
-    /// Drop a selected Inbox item that a reload no longer carries (read elsewhere or pruned).
-    fn retain_inbox_selection(&mut self) {
-        if let Some(id) = &self.inbox_selected && !self.inbox.iter().any(|item| item.id == *id) { self.inbox_selected = None; }
+    /// New deliveries can move the open result past the last visible row.
+    fn show_inbox(&mut self, mut page: cron::InboxPage) {
+        let mut visible = self.inbox_wanted;
+        if let Some(id) = &self.inbox_selected {
+            match page.items.iter().position(|item| item.id == *id) {
+                Some(index) => visible = visible.max(index + 1),
+                None => self.inbox_selected = None,
+            }
+        }
+        page.items.truncate(visible);
+        self.inbox = page.items;
+        self.inbox_unread = page.unread_count;
+        self.inbox_total = page.total_count;
+        self.inbox_next = (self.inbox.len() < self.inbox_total).then_some(self.inbox.len());
     }
 
     /// The Inbox tab's count: unread items only, so a read result does not keep a badge.

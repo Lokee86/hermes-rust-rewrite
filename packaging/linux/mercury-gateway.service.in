@@ -1,0 +1,16 @@
+[Unit]
+Description=Mercury gateway ({profile})
+
+[Service]
+Type=exec
+ExecStart="{exe}" gateway run --supervised systemd --port 0 --data-dir "{root}"
+ExecStartPost="{exe}" gateway service ready --data-dir "{root}" --pid $MAINPID
+TimeoutStartSec=45s
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=90s
+
+[Install]
+WantedBy=default.target

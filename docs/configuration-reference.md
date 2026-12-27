@@ -75,6 +75,8 @@ Build Desktop with `cargo build --locked -p mercury-desktop --features video-fra
 
 In a local chat, select a model whose current catalog entry confirms image input. Attach or drop an MP4 up to 4 MiB. The [optional video plugin](../crates/plugins/video/src/lib.rs) samples the first available frame in each two-second interval of the first twelve seconds, up to six frames. It builds one JPEG in chronological order from left to right, then top to bottom. Short clips can yield one frame. The preview omits audio, later footage and motion between samples. When you reopen the chat, the draft shows one sampling and audio notice above the thumbnails. Desktop records which files are previews in the local draft. This detail stays out of the provider request. Older drafts rely on the generated filename and frame layout. Some MP4 codecs and large frames are unsupported. Decoding has a ten-second timeout.
 
+Choose **Cancel video preview** while the clip is being prepared to stop the decoder and keep the rest of the draft.
+
 Review the image and selected model before sending. [Desktop](../crates/desktop/src/attachments/video.rs) adds the JPEG to the draft under the normal file and message limits. Preparation sends no request. The source video stays local. Sending uses the normal image route, including eligible Responses models and the configured provider policy. A model or draft change during sampling discards the result.
 
 ## Team gateways
@@ -189,7 +191,7 @@ For Telegram configured through the desktop's manual setup, add the allowed user
 | Adapter | Support |
 | --- | --- |
 | [Named mixtures](../crates/plugins/moa/src/lib.rs) | Optional Rust adapter and [one-shot runner](../crates/plugins/moa/examples/mixture.rs) for saved endpoints with structured output. No chat command or automatic startup. |
-| Codex app-server runtime | Unavailable in this adapter. |
+| [Codex app-server](#codex-app-server) | Optional, one-turn gateway CLI client. Mercury 0.5.0 with Codex CLI 0.169.0 on Windows. Conversation only, with an isolated runtime home and no action grants. |
 | Subscription proxy | Unavailable. This adapter starts no listener. |
 
 Create `moa.json` in the selected Mercury profile. Replace each example ID with a saved endpoint ID from that profile and each model with a model available there. Use reviewed presets, explicit `endpoint:<id>` targets with saved keys, and model IDs without `opencode/` or `opencode-go/` prefixes. Endpoint groups and keyless routes are excluded.
@@ -215,11 +217,37 @@ Run from the checkout. Each advisor receives the question, then the aggregator r
 echo "Compare these alternatives" | cargo run --locked -p mercury-moa-plugin --example mixture -- /path/to/profile review
 ```
 
-The runner accepts one to eight distinct advisor slots, a question up to 32 KiB and answers up to 16 KiB each. It offers no tools. It prints ordered advisor outcomes, aggregation status and the final answer as JSON. No usable advice skips aggregation. A missing final answer returns a nonzero exit code. Outcomes count logical slots.
+The runner accepts one to eight distinct advisor slots, a question up to 32 KiB and answers up to 16 KiB each. Each advisor and the aggregator must return a JSON object with only a nonblank `answer` string. An invalid reply fails that slot but retains any reported usage. It offers no tools. It prints ordered advisor outcomes, aggregation status and the final answer as JSON. No usable advice skips aggregation. A missing final answer returns a nonzero exit code. Outcomes count logical slots.
 
 `advisor_spend` lists every advisor in the same order with its endpoint, model and the tokens its provider reported. `aggregator_spend` holds the single aggregation request and is `null` when aggregation was skipped. `tokens` is `null` when a reply carried no usage or the request was cancelled before one arrived. That is different from a reported zero, and the provider may still charge for it. A rejected answer keeps its reported tokens. `cost_micros` is in millionths of a US dollar and appears only for an endpoint and model with an entry in the profile's [`prompt_cache_prices`](../crates/gateway/README.md#prompt-cache-maintenance). Requests the engine retried before a reply arrived are not listed.
 
 Rust callers can cancel in-flight work through `Presets::run`. Cancellation cannot undo a request already accepted by the provider.
+
+### Codex app-server
+
+Build the optional command with `cargo build --locked -p mercury-gateway --features codex-runtime`. The command is local to the operator. It starts no listener and leaves ordinary provider chat and the Desktop model picker alone.
+
+Choose a trusted project and a local profile. Set up Codex CLI 0.169.0 with `CODEX_HOME` pointing to a dedicated `codex-runtime` directory immediately inside that profile. Configure its provider there. The child gets no ambient provider keys or Mercury sign-in. Use an absolute path to the native Codex executable, including on Windows. A package manager's shell wrapper is insufficient.
+
+Save `codex-runtime.json` in the profile directory. Use the absolute directory of your project and the provider and model IDs configured in that Codex home.
+
+```json
+{
+  "enabled": true,
+  "project": "/work/example",
+  "model": "gpt-5.4",
+  "provider": "openai"
+}
+```
+
+```sh
+mercury-gateway codex-runtime list /path/to/profile
+printf '%s' 'Summarize these notes' | mercury-gateway codex-runtime run /path/to/profile /path/to/codex
+```
+
+Each run starts an ephemeral thread. The client requests a read-only sandbox with environment access disabled. It verifies the project and route before sending the prompt and never accepts runtime action requests. The newline-delimited JSON stream shows text deltas, declined requests and a final report with the client and runtime versions, approval mode, last action and completion reason. Ctrl+C interrupts the current turn. A missing or unsupported runtime reports `unavailable`. Only the tested version is enabled because the empty environment list is experimental.
+
+Set `enabled` to `false` or remove the selection file to hide this adapter. A nonlocal terminal backend also removes it from `list`. The [runtime tests](../crates/plugins/codex-runtime/src/tests.rs) include an installed-client check with a temporary project and a loopback Responses fixture. Set `MERCURY_TEST_CODEX` to the absolute executable path and run `cargo test --locked -p mercury-codex-runtime-plugin --lib -- --include-ignored`.
 
 ## Python plugins
 
@@ -283,6 +311,8 @@ A source revocation uses `{"kind":"source","repository":"https://github.com/exam
 In **Capabilities › Plugins**, open a plugin review and choose **Check compatibility**. Mercury inspects the pinned package in temporary storage. The review names unavailable desktop contributions and offers installation when the package has a supported part.
 
 The desktop checks the catalog at launch and the gateway checks daily. Automatic updates require matching provenance and a reviewed catalog pin for the same repository and subdirectory. A failed update keeps the installed copy. Disabled plugins stay disabled. A withdrawn package stays installed and stops receiving updates.
+
+A new profile can review messaging packages against the bundled catalog. If a saved catalog or withdrawal record is damaged, the Plugins page can still show bundled entries. Import review cannot confirm a package from that fallback. Refresh the catalog in this profile and repeat the review. A cache from an older release must include platform restrictions.
 
 In **Messaging**, Feishu / Lark, Weixin / WeChat and QQ Bot point to catalog packages. Review each package and authorize it again in the destination profile where supported. These entries provide no native connection. Mercury skips upstream Labs settings and credentials for DingTalk, WeCom and Yuanbao. See [migration limits](../docs/limits.md#boundaries-that-affect-operators).
 

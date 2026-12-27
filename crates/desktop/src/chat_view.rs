@@ -126,6 +126,7 @@ pub(super) struct View {
     /// The model the remote session runs, from its last snapshot; local settings do not apply to it.
     pub remote_model: Option<String>,
     pub remote_provider_kind: Option<mercury_engine::ProviderKind>,
+    pub remote_direct_codex: bool,
     pub remote_options: mercury_engine::models::GenerationOptions,
     /// The open messaging chat's own route model, when its channel overrides the profile.
     pub remote_channel: Option<ChannelModel>,
@@ -1425,6 +1426,7 @@ impl Mercury {
                     self.chat.remote_model = snapshot["info"]["model"].as_str()
                         .filter(|model| !model.is_empty()).map(str::to_owned);
                     self.chat.remote_provider_kind = serde_json::from_value(snapshot["info"]["provider_kind"].clone()).ok();
+                    self.chat.remote_direct_codex = snapshot["info"]["direct_codex"] == true;
                     self.chat.remote_options = serde_json::from_value(snapshot["info"]["generation_options"].clone()).unwrap_or_default();
                     self.chat.remote_channel = ChannelModel::parse(&snapshot["info"]["channel_model"]);
                 }
@@ -1629,7 +1631,6 @@ impl Mercury {
                             }
                         }
                     }
-                    // The owner pushed the goal and loop it now holds; no extra read is needed.
                     _ => self.accept_other_event(&frame),
                 }
             }
@@ -1906,8 +1907,10 @@ impl Mercury {
     /// Event kinds the transcript dispatch does not name itself. The owner's pushed control
     /// snapshot is applied here, so the dispatch's default arm stays one arm.
     pub(crate) fn accept_other_event(&mut self, frame: &Value) {
-        if frame["type"] == "session.control.update" {
-            self.accept_goal_event(&frame["payload"]);
+        match frame["type"].as_str() {
+            Some("session.control.update") => self.accept_goal_event(&frame["payload"]),
+            Some("session.plan_limit") => self.accept_plan_limit(frame),
+            _ => {}
         }
     }
 

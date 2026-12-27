@@ -73,6 +73,7 @@ pub(super) enum Preset {
     OpenAi,
     Anthropic,
     GoogleAiStudio,
+    MartLlm,
     OpenCodeGo,
     CommandCode,
     /// An endpoint the user describes from scratch: no name and no address to delete first.
@@ -91,6 +92,7 @@ impl Preset {
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
             Self::GoogleAiStudio => "Google AI Studio",
+            Self::MartLlm => "MartLLM",
             Self::OpenCodeGo => "OpenCode Go",
             Self::CommandCode => "Command Code",
             Self::Custom => "",
@@ -107,7 +109,7 @@ impl Preset {
         match self {
             Self::Nous => settings::View::Accounts,
             Self::Custom | Self::Ollama | Self::LmStudio | Self::LlamaCpp | Self::Vllm | Self::CliProxyApi => settings::View::CustomEndpoints,
-            Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::GoogleAiStudio | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
+            Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::GoogleAiStudio | Self::MartLlm | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
         }
     }
     fn base(self) -> &'static str {
@@ -117,6 +119,7 @@ impl Preset {
             Self::OpenAi => mercury_engine::OPENAI,
             Self::Anthropic => mercury_engine::ANTHROPIC,
             Self::GoogleAiStudio => mercury_engine::GOOGLE_AI_STUDIO,
+            Self::MartLlm => mercury_engine::MARTLLM,
             Self::OpenCodeGo => OPENCODE_GO,
             Self::CommandCode => mercury_engine::COMMANDCODE,
             Self::Custom => "",
@@ -539,7 +542,24 @@ impl State {
                 }
             }
         }
+        self.drop_ineligible_persistent_effort(config);
         self.show_options();
+    }
+    /// A saved `persistent` effort only survives on a direct Codex Astra route;
+    /// any other model, provider kind, or endpoint resets it to the default.
+    fn drop_ineligible_persistent_effort(&mut self, config: &Config) {
+        if self.options.reasoning_effort.as_deref() != Some("persistent") {
+            return;
+        }
+        let model = self
+            .catalog
+            .iter()
+            .find(|model| model.id == config.model)
+            .cloned()
+            .unwrap_or_else(|| Model { id: config.model.clone(), ..Default::default() });
+        if !mercury_engine::models::supports_persistent_reasoning(config, &model) {
+            self.options.reasoning_effort = None;
+        }
     }
     /// Fills the option fields from the options in use.
     fn show_options(&mut self) {
@@ -1412,6 +1432,11 @@ impl Mercury {
                         reasoning_effort: if (model.supports("reasoning")
                             || model.supports("reasoning_effort"))
                             && !self.models.reasoning.is_empty()
+                            && (self.models.reasoning != "persistent"
+                                || mercury_engine::models::supports_persistent_reasoning(
+                                    &self.config,
+                                    &model,
+                                ))
                         {
                             Some(self.models.reasoning.clone())
                         } else {
@@ -1810,7 +1835,7 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
                 ] {
                     let Some(window) = window else { continue };
                     let percent = window.percent.map_or_else(|| "—".to_owned(), |percent| format!("{percent:.0}%"));
-                    let status = if window.limited() { tr("limit reached").to_owned() } else { window.status.clone().unwrap_or_else(|| "ok".into()) };
+                    let status = if window.limited() { tr("limit reached").to_owned() } else { window.status.clone().unwrap_or_else(|| "—".into()) };
                     let reset = window.resets_at.as_deref().map(|reset| crate::tr_format!(" · resets {reset}", " · 重置时间 {reset}", " · 重設時間 {reset}")).unwrap_or_default();
                     content = content.push(text(format!("{label}: {percent} · {status}{reset}")).size(11).color(p.muted));
                 }
@@ -1859,6 +1884,8 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
                 levels.extend(super::reasoning::LEVELS.into_iter().filter(|(id, _)|
                     model.reasoning_efforts.iter().any(|level| level == id)));
             }
+            levels.extend(mercury_engine::models::supports_persistent_reasoning(&app.config, &model)
+                .then_some(("persistent", "Persistent")));
             for (id, label) in levels {
                 let active = app.models.reasoning == id;
                 choices = choices.push(
@@ -1922,6 +1949,7 @@ pub(super) fn builtin_api_key_provider(kind: ProviderKind, base_url: &str) -> Op
         "api.openai.com" => Some("OpenAI"),
         "api.anthropic.com" => Some("Anthropic"),
         "generativelanguage.googleapis.com" => Some("Google AI Studio"),
+        "api.martllm.com" => Some("MartLLM"),
         _ => None,
     }
 }
@@ -2228,6 +2256,7 @@ mod tests {
         assert_eq!((Preset::OpenAi.name(), Preset::OpenAi.base()), ("OpenAI", mercury_engine::OPENAI));
         assert_eq!((Preset::Anthropic.name(), Preset::Anthropic.base()), ("Anthropic", mercury_engine::ANTHROPIC));
         assert_eq!((Preset::GoogleAiStudio.name(), Preset::GoogleAiStudio.base()), ("Google AI Studio", mercury_engine::GOOGLE_AI_STUDIO));
+        assert_eq!((Preset::MartLlm.name(), Preset::MartLlm.base()), ("MartLLM", mercury_engine::MARTLLM));
         assert_eq!((Preset::OpenCodeGo.name(), Preset::OpenCodeGo.base()), ("OpenCode Go", OPENCODE_GO));
         assert_eq!((Preset::CommandCode.name(), Preset::CommandCode.base()), ("Command Code", mercury_engine::COMMANDCODE));
         assert_eq!((Preset::Custom.name(), Preset::Custom.base()), ("", ""), "a new endpoint starts empty");
@@ -2250,6 +2279,21 @@ mod tests {
             assert_eq!(app.config.base_url, mercury_engine::GOOGLE_AI_STUDIO);
             assert_eq!(app.models.endpoint_name, "Google AI Studio");
             assert_eq!(provider_label(&app), "Google AI Studio");
+        });
+    }
+
+    #[test]
+    fn martllm_preset_selects_api_keys_view_and_base_url() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.portal_connected = false;
+            app.models.endpoints.clear();
+            let _ = app.update(Message::Models(Action::Preset(Preset::MartLlm)));
+            assert_eq!(app.settings_view, settings::View::ApiKeys);
+            assert_eq!(app.config.kind, ProviderKind::Auto);
+            assert_eq!(app.config.base_url, mercury_engine::MARTLLM);
+            assert_eq!(app.models.endpoint_name, "MartLLM");
+            assert_eq!(provider_label(&app), "MartLLM");
         });
     }
 
@@ -2343,6 +2387,91 @@ mod tests {
         assert_eq!(state.options.api_protocol.as_deref(), Some("responses"));
         assert_eq!(state.options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
         assert_eq!(state.options.reasoning_field.as_deref(), Some("reasoning_content"));
+    }
+
+    #[test]
+    fn persistent_options_follow_the_selected_catalog_entry_on_save_and_reload() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            let directory = tempfile::tempdir().unwrap();
+            app.models.dir = Some(directory.path().to_owned());
+            app.models.options_readable = true;
+            app.config.kind = ProviderKind::Auto;
+            app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+            app.config.model = "gpt-6.3-astra".into();
+            let model = |id: &str, effort: &str| Model {
+                id: id.into(),
+                supported_parameters: vec!["reasoning_effort".into()],
+                reasoning_efforts: vec![effort.into()],
+                ..Default::default()
+            };
+            app.models.catalog = vec![
+                model("gpt-6.3-astra-900k", "low"),
+                model(&app.config.model, "persistent"),
+            ];
+            app.models.reasoning = "persistent".into();
+            let _ = app.update(Message::Models(Action::SaveOptions));
+            assert_eq!(app.models.error, None);
+            assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("persistent"));
+            app.models.load_options(&app.config);
+            assert_eq!(app.models.reasoning, "persistent");
+
+            app.models.catalog[1].reasoning_efforts = vec!["high".into()];
+            app.models.load_options(&app.config);
+            assert_eq!(app.models.options.reasoning_effort, None);
+            for (choice, expected) in [("persistent", None), ("high", Some("high")), ("", None)] {
+                app.models.reasoning = choice.into();
+                let _ = app.update(Message::Models(Action::SaveOptions));
+                assert_eq!(app.models.error, None);
+                assert_eq!(app.models.options.reasoning_effort.as_deref(), expected);
+            }
+        });
+    }
+
+    #[test]
+    fn loading_options_drops_a_saved_persistent_effort_off_the_astra_route() {
+        const CODEX: &str = "https://chatgpt.com/backend-api/codex";
+        let seeded = |base_url: &str, kind: ProviderKind, model: &str, effort: &str, endpoint: Option<String>| State {
+            saved: SavedOptions {
+                entries: vec![OptionEntry {
+                    scope: scope_for(base_url, kind).unwrap(),
+                    model: model.into(),
+                    kind,
+                    options: GenerationOptions { reasoning_effort: Some(effort.into()), ..Default::default() },
+                    endpoint,
+                }],
+            },
+            ..Default::default()
+        };
+        let config = |base_url: &str, kind: ProviderKind, model: &str| Config {
+            base_url: base_url.into(), kind, model: model.into(), ..Config::default()
+        };
+        // Direct Codex Astra routes keep the opt-in even before a catalog loads.
+        for model in ["gpt-6.3-astra", "gpt-6.3-astra-900k"] {
+            let mut state = seeded(CODEX, ProviderKind::Auto, model, "persistent", None);
+            state.load_options(&config(CODEX, ProviderKind::Auto, model));
+            assert_eq!(state.options.reasoning_effort.as_deref(), Some("persistent"), "{model}");
+        }
+        // Any other model, provider kind, or endpoint clears it.
+        for (base_url, kind, model, endpoint) in [
+            (CODEX, ProviderKind::Auto, "gpt-5.4", None),
+            (CODEX, ProviderKind::CliProxyApi, "gpt-6.3-astra", Some(String::new())),
+            ("https://example.test/v1", ProviderKind::Auto, "gpt-6.3-astra", None),
+        ] {
+            let mut state = seeded(base_url, kind, model, "persistent", endpoint);
+            state.load_options(&config(base_url, kind, model));
+            assert_eq!(state.options.reasoning_effort, None, "{kind:?} {model} at {base_url}");
+            assert!(state.reasoning.is_empty(), "{kind:?} {model} at {base_url}");
+        }
+        // Ordinary efforts survive the same switches.
+        for (base_url, kind, model) in [
+            (CODEX, ProviderKind::Auto, "gpt-5.4"),
+            ("https://example.test/v1", ProviderKind::Auto, "gpt-6.3-astra"),
+        ] {
+            let mut state = seeded(base_url, kind, model, "high", None);
+            state.load_options(&config(base_url, kind, model));
+            assert_eq!(state.options.reasoning_effort.as_deref(), Some("high"), "{kind:?} {model}");
+        }
     }
 
     #[test]
@@ -2610,6 +2739,7 @@ mod tests {
                 ("https://api.openai.com/v1", "OpenAI"),
                 ("https://api.anthropic.com/v1", "Anthropic"),
                 ("https://generativelanguage.googleapis.com/v1beta/openai", "Google AI Studio"),
+                ("https://api.martllm.com/v1", "MartLLM"),
                 ("https://example.test/v1", "Custom endpoint"),
             ] {
                 app.config.base_url = base.into();

@@ -42,6 +42,26 @@ pub struct Reading {
     pub allowance: Allowance,
 }
 
+/// A refusal during inference. A fresh nonce lets Desktop match the sign-in locally
+/// without putting its token, grant or a stable account identifier in a session event.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TurnLimit {
+    nonce: String,
+    tag: [u8; 32],
+}
+
+impl TurnLimit {
+    pub fn new(account: &str) -> Self {
+        let nonce = crate::provider::new_grant_identity();
+        let tag = crate::provider::digest(&[&nonce, account]);
+        Self { nonce, tag }
+    }
+
+    pub fn matches(&self, account: &str) -> bool {
+        self.tag == crate::provider::digest(&[&self.nonce, account])
+    }
+}
+
 /// Whether requests to `base_url` use the saved ChatGPT sign-in. A typed key or another endpoint has
 /// no plan.
 pub fn applies(base_url: &str, api_key: &str) -> bool {

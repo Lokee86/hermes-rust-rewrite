@@ -18,6 +18,7 @@ fn reported(model: &str) -> Option<Usage> {
         "zero" => (0, 0),
         "slow" => (30, 3),
         "invalid" => (50, 5),
+        "extra" => (40, 4),
         "summary" => (90, 9),
         _ => (10, 1),
     };
@@ -52,6 +53,7 @@ impl Fixture {
                     }
                     let response = match model.as_str() {
                         "invalid" => json!({"detail":"private diagnostics"}),
+                        "extra" => json!({"answer":"discard me","error":"partial"}),
                         "large" => json!({"answer":"x".repeat(16385)}),
                         _ => json!({"answer":format!("from {model}")}),
                     };
@@ -259,6 +261,27 @@ async fn cancellation_during_aggregation_preserves_the_advisor_outcome() {
     assert_eq!(result.aggregator, Outcome::Cancelled);
     assert!(result.answer.is_none());
     assert_eq!(f.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn out_of_schema_replies_fail_without_losing_metered_usage() {
+    let f = Fixture::new().await;
+    let result = f
+        .presets(&["extra", "one"], "extra")
+        .run(f.home.path(), None, "test", &f.cancel)
+        .await
+        .unwrap();
+    assert_eq!(result.advisors, [Outcome::Failed, Outcome::Completed]);
+    assert_eq!(result.advisor_spend[0].tokens, reported("extra"));
+    assert_eq!(result.aggregator, Outcome::Failed);
+    assert_eq!(result.aggregator_spend.unwrap().tokens, reported("extra"));
+    assert!(result.answer.is_none());
+    let calls = f.calls.lock().unwrap();
+    let input = calls.last().unwrap()["messages"][1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(!input.contains("discard me"));
+    assert!(input.contains("from one"));
 }
 
 #[tokio::test]

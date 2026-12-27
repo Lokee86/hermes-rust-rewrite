@@ -105,12 +105,21 @@ impl Shared {
     }
 
     pub(super) fn start_drain(self: &Arc<Self>, grace: Duration) -> Result<Duration> {
+        self.drain_with(grace, || Ok(())).map(|(remaining, _)| remaining)
+    }
+
+    // Persist a supervised handoff before fencing admission. Never upgrade
+    // an already accepted stop to a restart, or fence work on a failed write.
+    pub(super) fn drain_with<T>(
+        self: &Arc<Self>, grace: Duration, prepare: impl FnOnce() -> Result<T>,
+    ) -> Result<(Duration, Option<T>)> {
         validate_grace(grace)?;
         let _admissions = lock(&self.admissions);
         if let Some(deadline) = self.drain_deadline.get() {
-            return Ok(deadline.saturating_duration_since(Instant::now()));
+            return Ok((deadline.saturating_duration_since(Instant::now()), None));
         }
         ensure!(self.is_accepting_work(), "Gateway is already shutting down");
+        let prepared = prepare()?;
         let deadline = Instant::now() + grace;
         self.drain_deadline
             .set(deadline)
@@ -126,7 +135,7 @@ impl Shared {
             }
             shared.shutdown.cancel();
         });
-        Ok(grace)
+        Ok((grace, Some(prepared)))
     }
 
     async fn settle_admitted_work(&self) {

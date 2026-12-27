@@ -16,3 +16,7 @@ uuid = "1"
 [dev-dependencies]
 axum = "0.8"
 futures-util = "0.3"
+
+mercury-engine = { path = "../../engine" }
+mercury-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
+tempfile = "3"

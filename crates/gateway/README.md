@@ -54,6 +54,12 @@ The owner sends a version 1 beat immediately and then every 120 seconds with 10%
 
 The report includes a per-start ID and sequence number, native readiness and bounded stock messaging platform states. An explicit profile drain sends one final `draining` beat when the receiver permits it, with a three-second deadline. Ordinary process shutdown cancels reporting. The upstream `goodbye` event describes a gateway suspending its own machine, which Mercury currently does not do. Named profiles and shared local listeners do not run a sender. [Upstream receiver fixtures](https://github.com/NousResearch/hermes-agent/tree/e39c86af8e84f3935c5cc5bc8dab8944c25cc06a/tests/fixtures/status_report/v1)
 
+### Managed configuration
+
+A profile's effective settings resolve in a fixed order: a local administrator pin in `managed/config.json` wins over the remote layer an optional management plugin installs in `managed/remote.json`, which wins over `agent-settings.json` and the typed defaults. Pins name one dotted setting leaf; a damaged layer or a pin the typed settings refuse is reported by document and key name and never carries a value. Every write surface refuses a pinned setting and names the source that pins it, and an edit under a pin leaves the operator's own stored value in place.
+
+`mercury-gateway profile settings <name> [--key KEY] [--json]` reports every effective setting with the source that decides it. The opt-in `management` feature of this executable, enabled by building with `--features management`, adds `mercury-gateway management feed|refresh|disable|enable|install` for a fleet feed: `refresh` installs one profile's service pins, `disable` stops applying them without touching the operator's settings, and `install` hands a feed-named distribution to the registry. Without that feature the gateway works unchanged and installs nothing. [Managed configuration](../../docs/managed-configuration.md)
+
 ### Readiness and orderly restart
 
 ```sh
@@ -68,6 +74,50 @@ When a streamed reply fails to commit, the affected owner reports `degraded` eve
 The warning clears after the last affected chat for that cause is durably resolved or deleted. A replacement owner starts with fresh health observations and still reconciles interrupted work from the saved receipts. A delayed catalog update alone leaves the reply saved.
 
 Drain fences new work for the selected profile while existing turns, approvals and committed deliveries settle. The grace period defaults to 15 seconds and can be set from 0 to 60 seconds. Repeating the request keeps the first deadline. The command succeeds after that owner releases the profile lock. A supervisor can then start the replacement. Other profiles on a shared listener keep serving.
+
+### Run a supervised profile
+
+Use the installed `mercury` executable (or substitute `mercury-gateway` on a headless install). Set `home` to an absolute, private profile directory. Configure the provider in that profile or in the service's environment, not in a command line. Stop any existing owner first. The service starts the owner directly on a loopback port chosen by the OS. No desktop, public endpoint or optional plugin is required.
+
+**Linux, systemd user service:**
+
+```sh
+home="$HOME/.mercury"
+mkdir -p "$HOME/.config/systemd/user"
+mercury gateway service systemd --data-dir "$home" > "$HOME/.config/systemd/user/mercury-gateway.service"
+systemctl --user daemon-reload
+systemctl --user enable --now mercury-gateway.service
+```
+
+Startup waits for private readiness from the unit's main PID. To run without a login session, arrange user lingering with the system administrator. Use `systemctl --user stop mercury-gateway.service` before upgrading and `systemctl --user start mercury-gateway.service` afterwards.
+
+**macOS, launchd user agent:**
+
+```sh
+home="$HOME/.mercury"
+agent="$HOME/Library/LaunchAgents/mercury-gateway.plist"
+mkdir -p "$HOME/Library/LaunchAgents"
+mercury gateway service launchd --data-dir "$home" > "$agent"
+plutil -lint "$agent"
+launchctl bootstrap "gui/$(id -u)" "$agent"
+mercury gateway service ready --data-dir "$home"
+```
+
+A LaunchAgent runs in the user's login session. `bootstrap` alone does not prove readiness. Use `launchctl bootout "gui/$(id -u)" "$agent"` before upgrading, then bootstrap and check readiness again. Regenerate definitions if the executable or profile moves. Use separate filenames per profile.
+
+Both managers allow 90 seconds for SIGTERM drain and teardown. They relaunch after failure, not after a clean `gateway drain`. `gateway status` and `gateway service ready` use private discovery, independent of external status publication. Check the returned `pid` and `supervisor` when diagnosing an existing owner.
+
+To request a supervised restart from a saved local chat, use its `session_id` as `session`:
+
+```sh
+mercury gateway restart --data-dir "$home" --session "$session"
+mercury gateway service ready --data-dir "$home"
+mercury gateway chat --data-dir "$home" --session "$session" --resume
+```
+
+The restart journal stays on this installation. Named-profile backups omit it, and restoring an older archive discards its restart receipts.
+
+`restart` acknowledges the operation before the owner drains and exits nonzero to request relaunch. For long drains, retry the 30-second readiness check. The first local resume of that chat reports `payload.restart` with the same `operation_id` and a `completed` or `failed` state. A different manager, an unhealthy replacement or a replacement that died during startup cannot report success. If no owner returns, collect the failure after three minutes with `mercury gateway restart-result --data-dir "$home" --session "$session"`. This consumes the same result as resume. The profile's `gateway-restarts.sqlite3` stores at most 64 uncollected operations; subsequent requests prune entries 30 days past deadline. Output failures roll back collection. Consumers recovering from a crash between output and acknowledgement can deduplicate by operation ID.
 
 ### Chat and administration from a terminal
 
@@ -169,6 +219,8 @@ With `--json` a completed batch prints `imported`, `already_imported`, `failed`,
 ### Install and update a profile distribution
 
 `profile install` and `profile update` work on the profile store before any gateway starts, so they need no running owner. `profile show` prints the distribution a profile came from.
+
+Use a repository address without embedded credentials, a query or a fragment. Use a Git credential helper or SSH agent for private repositories. If an older profile records credentials in `source`, remove them from its `distribution.yaml` and rotate them before running `profile show` or `profile update`. Mercury leaves the original file untouched when it refuses the address.
 
 ```sh
 mercury-gateway profile install github.com/acme/research-bot --name research
@@ -388,6 +440,8 @@ At the published `/login`, choose **Open Mercury Desktop** and compare the code 
 
 The status bar, Portal composer and `/approvals` show the selected session's effective `approval_mode`. A running turn keeps its own policy. If the connection drops or the gateway cannot report a mode, the desktop displays **Unknown** and disables changes.
 
+The native `session.info` and resume snapshot include `direct_codex` for the session route. Desktop uses this flag and the selected model’s catalog entry to offer Persistent reasoning. A missing flag or a channel override leaves it unavailable. Remote `/reasoning` changes apply to that chat, after the current reply if one is running.
+
 A messaging-platform chat's `session.info` and resume snapshot carry `channel_model` when its route overrides the profile's model: the operator's pinned room model or the chat's own `/model` pick, with the provider its next turn resolves. A saved pick whose endpoint no longer loads reports `available: false` and a reason instead of naming the profile's provider. This is a read: it starts no turn, resolves no credentials and leaves the profile's model unchanged.
 
 The native resume snapshot and direct `session.info` reply include `approval_mode_editable` for the requesting connection. The private profile client can change an idle operator chat's default using `config.set` and then read the effective mode again. The server checks permissions on every write. A regular remote viewer, bot chat or older gateway remains read-only. Pending tool approvals still require a separate response.
@@ -465,7 +519,7 @@ Build `cargo build --locked -p mercury-gateway --features a2a`. Without that fea
 3. Put the bearer in an owner-only `worker.token` file in the sending profile. Set its `a2a.json` to `{"outbound":{"worker":{"url":"http://127.0.0.1:8765","token_file":"worker.token"}}}` using the actual receiving profile base URL, including any mount. Use HTTPS off loopback. For a reverse proxy, set the receiver's `public_url` to its full HTTPS profile base URL. Restart each changed profile.
 4. From the sending profile's private native connection, call `a2a.forward` with `{"peer":"worker","method":"Discover","params":{}}`. For a task use `{"peer":"worker","method":"SendMessage","params":{"message":{"messageId":"stable-request-1","role":"ROLE_USER","parts":[{"text":"Summarize the project"}]},"configuration":{"returnImmediately":true}}}`. Use `GetTask` or `CancelTask` with `params` set to `{"id":"TASK_ID"}` using the returned `task.id`.
 
-Independent clients can discover `/.well-known/agent-card.json` and POST JSON-RPC to `/a2a` with the route bearer. The `chat` skill accepts plain text only. Streaming, task continuation, history and push delivery are not advertised. A blocking call waits up to 12 seconds; for longer work request immediate return and poll.
+Independent clients can discover `/.well-known/agent-card.json` and POST JSON-RPC to `/a2a` with the route bearer. The `chat` skill accepts plain text only. Streaming, task continuation, history and push delivery are not advertised. A blocking call waits up to 12 seconds; for longer work request immediate return and poll. If `CancelTask` times out, poll `GetTask` with the task ID until its state settles. A timeout alone does not confirm cancellation.
 
 Send at least one part with nonblank `text`. You can set `mediaType` to `text/plain` or omit it. The receiver joins parts with a newline and preserves the text within each part. A blank part or any `url`, `raw` or `data` payload rejects the whole request before task creation, even alongside valid text. Correct the parts and retry with the same message ID.
 
@@ -559,7 +613,7 @@ claim.
 | `session.undo` | Drop the last user turn, including an attachment-only turn, from an attached idle session and return the transcript rows `removed`. Takes `session_id` and an optional `intent` (`retry` or `undo`); `undo_hint` is always `null`. The session must be attached on this socket. |
 | `session.prune` | Permanently delete stored sessions. Private local client only, and exactly one mode is required: `ids` (at most 500 nonempty session IDs, duplicates ignored; missing, live, running, or active IDs are reported in `skipped_ids`), `filters` with `older_than_days` (archived, unpinned sessions whose recency is older than the cutoff), `never_active_days` (never-active, unpinned sessions created before the cutoff), or `empty: true` (empty drafts). Day values must be numbers from 0 to 365000. The filters modes never delete pinned, live, running, or active sessions; busy matches are counted in `skipped`. `dry_run: true` (a Mercury extension) deletes nothing and reports the would-delete counts (`deleted`, plus `skipped` or `skipped_ids`, and `routing_deleted` for `never_active_days`). Deletion cannot be undone. Each chat is checked again inside the catalog write that archives or removes it. One that was selected, pinned, reopened or otherwise stopped matching since the request listed it survives with its flags and its active marker, and is reported in `skipped_ids` or counted in `skipped`. A prune stops at the first chat it cannot delete or cannot check: the error's `data.prune` lists what was already deleted (`deleted`, `deleted_ids`), the chats spared before the stop (`skipped_ids`), the chat that failed (`failed_id`) and how many were never tried (`not_attempted`). Only the catalog write that removes a chat counts it as deleted, including when a later step failed. A chat whose folder cannot be read stops the prune and stays stored. The failed chat keeps its earlier archive state unless `left_archived` is true, which is read from the stored flag after the restore was tried: a memory record that cannot be read blocks both the deletion and the restore. Repair it and repeat the request to finish. |
 | `rollback.session_diff` | Read-only diff between the earliest retained checkpoint for the attached session's workspace and the current file (changed lines only, no context). Takes `session_id`; a scoped Read grant is enough. Returns `{enabled, success, stat, diff, diff_lines, empty, error}`: `enabled:false` when checkpoints are off, and `empty:true` when there is no retained checkpoint or nothing changed. `diff_lines` counts the whole diff; the `diff` body is cut at whole lines to fit 4 MiB. The current file is read through the checkpoint store's confined bounded reader (at most 1 MiB of UTF-8, and no symbolic link in the file or any parent folder), so a linked-out file is a `checkpoint_unavailable` error, never its contents. The store and the working tree are never mutated. |
-| `session.branch`, `session.branch_whole` | Fork an attached live session into a stored child sharing the source transcript so far. Takes `session_id`, an optional `name` (at most 200 characters), and an optional `idempotency_key` (1 to 256 bytes; a retry returns the same child). `session.branch` copies the first `count` turns when `count` is given (missing, `null`, or 0 copies the whole history); `session.branch_whole` always copies the whole history. Returns the child snapshot plus `title` and `parent`. Bot and group chats cannot be branched. |
+| `session.branch`, `session.branch_whole` | Fork an attached live session into a stored child sharing the source transcript so far. Takes `session_id`, an optional `name` (at most 200 characters), and an optional `idempotency_key` (1 to 256 bytes; a retry returns the same child). `session.branch` copies the first `count` turns when `count` is given (missing, `null`, or 0 copies the whole history); `session.branch_whole` always copies the whole history. If the selection includes a running turn, wait for it to finish or select an earlier prefix. Returns the child snapshot plus `title` and `parent`. Bot and group chats cannot be branched. |
 | `session.cwd.set` | Set an attached idle session's working directory without changing project membership. Takes `session_id` and an absolute existing `cwd` (`~` and `~/...` expand on the host). A running turn returns `session_busy`. The saved settings commit before the engine and member tools switch. Returns and emits the refreshed session info. |
 | `projects.list` | Lists visible projects, the active project and `catalog_revision`. A private client or authorized member can supply `workspace_session_id` to check the chat's saved `cwd`, `missing` flag, `project_id` and current primary `root` under `workspace`, even if the chat cannot resume. Scheduled and bot chats have no recovery prompt. |
 | `session.workspace.move` | Move a chat by `session_key` or `session_id` to an absolute existing `cwd` on this gateway. The private client can create a project by choosing a new folder. Selecting an additional folder preserves that folder on reopen, including for imported chats. Members need both source and destination access. Pass `expected_catalog_revision` from `projects.list` to reject a stale choice. On a conflict reload the projects before trying again. The operation waits for the engine, saves the new settings and project, then switches all live roots and emits one info update. Returns `{cwd, branch, git_repo_root}`. |
@@ -591,6 +645,8 @@ claim.
 | `terminal.resize` | Record-only: records the client's column width (`cols`, clamped to 1–2000) on the named session's settings and answers the recorded width (80 when none was named). No host PTY is resized and no server renderer reads the record at this revision. Unchanged widths answer compare-first without rewriting stored settings or opening a stored session. A scoped member needs session view permission to read the width and session control permission to change it. |
 
 The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin and document plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
+
+The optional `relay` feature adds a [separately enrolled Relay connector](../plugins/relay/README.md) for Telegram direct text. The experimental v1 connector has local fixture coverage only. Leave the feature off to keep the default registrations.
 
 See the [messaging plan](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) for live acceptance and future adapters. [WhatsApp Business Cloud routing and delivery status](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/305) precede Signal. Microsoft Teams messaging is planned separately from [Teams access control](#teams-member-profiles).
 
@@ -683,6 +739,8 @@ Once reported usage reaches 80% of the chat's compression budget, a completed op
 
 The default gateway build links the optional Rust document plugin, which renders PDF pages through the host's `pdftoppm` renderer (from poppler-utils). Core owns attachment limits, staging, cleanup, credentials and provider selection; the plugin only checks renderer availability in `PATH` without starting a process and renders requested pages at 150 DPI. `pdf.attach` queues each rendered page as an image in the session's staged set, with a 4 MiB decoded limit for inline PDFs, a 50 MiB limit for local paths, 25 pages per call and a 120-second render timeout.
 
+The renderer may stop at the end of a shorter document. A missing first or intermediate page fails the entire batch before staging.
+
 Before advertising `pdf.attach` in `rpc.discover`, the gateway checks both that the document plugin is bundled and that its renderer is available. A gateway built without the `document` feature answers `-32601` for `pdf.attach` and omits it from discovery. A profile whose host lacks `pdftoppm` also omits it from discovery, and a direct call answers a static 5028 `render_failed` naming the missing renderer. Ordinary attachments (`file.attach`, `image.attach*`, `media.attach*`) and provider chat continue to work in both cases. Each profile served by `gateway host` inherits the host's configured document plugin.
 
 ## Provider routing and recovery
@@ -692,6 +750,8 @@ Before advertising `pdf.attach` in `rpc.discover`, the gateway checks both that 
 To pool API keys, save each account as a separate endpoint in this profile. Set `credential_pool` through the private profile settings with the canonical `base_url`, one exact `model` and `endpoints` containing two to eight saved endpoint IDs in preference order. For example, a local test provider can use `{"base_url":"http://127.0.0.1:8080/v1","model":"example","endpoints":["primary","reserve"]}`. Use the IDs returned when saving the endpoints. Keep secrets in the endpoint store. Set the option to `null` to disable pooling.
 
 The pool applies only to unpinned primary turns on the selected direct API-key route. Each turn starts at the front of the list, skips cooling accounts before catalog discovery, and checks the saved scope, model, capabilities and profile routing policy. The provider must list that model. When no member qualifies the turn fails. An authentication rejection takes that key out of the pool until replaced. A late rejection cannot disable a new key. Removing an endpoint also prevents its reuse on a later model request in the same turn.
+
+If the pool runs out of eligible keys, the error identifies skipped entries by their position in `endpoints`, starting at 1. Check the saved endpoint for a missing key, replace a rejected key, or wait for a rate limit to clear. If a provider refused a request, the review keeps its HTTP status when available. It omits the response body, endpoint names, addresses and key values. If another key qualifies, the turn continues without prompting for sign-in.
 
 A pooled usage row carries an opaque suffix derived from the endpoint ID, so a switch of account stays visible without recording display names or key material. Other routes retain their existing fallback policy. Managed sign-ins keep their grant-based cooldown across token renewal.
 
@@ -971,7 +1031,7 @@ Choose a provider in Desktop under **Settings → Memory & Context**, or set `me
 
 | Setting | Behavior |
 | --- | --- |
-| `auto` (default) | Use the Reliquary stock plugin when the profile is already enrolled. Otherwise, use the profile's existing Markdown notes. Automatic never enrolls a profile. |
+| `auto` (default) | Use the Reliquary stock plugin when the profile is already enrolled. Otherwise, use the profile's existing Markdown notes. Automatic never enrolls a profile. Desktop shows which provider the gateway last reported and keeps the selection on Automatic. |
 | `reliquary` | Enroll the profile and use its Reliquary owners for capture and agent-requested queries. Requires a build with the `reliquary` feature. |
 | `notes` | Use Mercury's existing `MEMORY.md`, `USER.md`, and `memory` tool. The agent and user note controls apply independently. |
 | `external` | Expose the designated external provider's MCP tools to the agent. Configure the HTTP MCP endpoint under **Capabilities → Connectors**, select **Use as external memory provider**, and enable memory and MCP tools. The provider defines its tools and storage behavior. |
@@ -1167,7 +1227,7 @@ Obsolete generic body-only signatures (`X-Webhook-Signature` or `X-Hermes-Signat
 
 ## Verification
 
-For long chats, `session.transcript` and `GET /api/sessions/{id}/messages` turn only the selected rows into message JSON. A REST request with `before_cursor` also projects the cursor row to verify its content. Hidden turns keep their original row numbers. Reads of a closed chat still load the saved history from disk. Native pages use decimal offsets and reverse the rows for `order=latest`. REST pages keep chronological order within each page.
+For long chats, `session.transcript` and `GET /api/sessions/{id}/messages` turn only the selected rows into message JSON. An anchored read also projects the cursor row to verify its content. Hidden turns keep their original row numbers. Reads of a closed chat still load the saved history from disk. Native oldest-first pages use decimal offsets. For `order=latest`, send `next_cursor` back as `cursor` with the same session and order. Rows arrive newest first and new appends do not shift the next page. Older numeric cursors are still accepted as offsets. REST pages keep chronological order within each page.
 
 `session.stats` counts stored prompts and entries, including compacted turns. It borrows the history without copying message text, attachments or tool results into JSON. Its timestamps follow the same rules as the transcript. Per-session token information remains unavailable.
 

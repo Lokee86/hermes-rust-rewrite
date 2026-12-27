@@ -185,6 +185,11 @@ fn collect_pages(
     if pages.is_empty() {
         return Err(no_pages());
     }
+    // The document may end before the requested upper bound. A missing
+    // first or interior page, however, would silently change the selection.
+    if pages.keys().copied().ne(requested.take(pages.len())) {
+        return Err(invalid());
+    }
     Ok(pages.into_values().collect())
 }
 
@@ -205,13 +210,17 @@ mod tests {
 
     impl TempDir {
         fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            // Parallel tests can observe the same wall-clock tick on macOS.
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
             let base = std::env::temp_dir().join(format!(
-                "mercury-pdf-plugin-{}-{}",
+                "mercury-pdf-plugin-{}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir(&base).unwrap();
             Self(base)
@@ -367,6 +376,19 @@ mod tests {
     }
 
     #[test]
+    fn shorter_documents_are_valid_but_missing_first_or_middle_pages_are_not() {
+        let dir = TempDir::new();
+        let write = |n| std::fs::write(dir.path().join(format!("page-{n}.png")), b"page").unwrap();
+        write(11);
+        assert!(collect_pages(dir.path(), 9..=12).is_err());
+        write(9);
+        assert!(collect_pages(dir.path(), 9..=12).is_err());
+        write(10);
+        let pages = collect_pages(dir.path(), 9..=12).unwrap();
+        assert_eq!(pages.iter().map(|p| p.page).collect::<Vec<_>>(), [9, 10, 11]);
+    }
+
+    #[test]
     fn only_distinct_regular_pages_in_the_requested_range_are_returned() {
         let dir = TempDir::new();
         let page = |name: &str| dir.path().join(format!("page-{name}.png"));
@@ -474,16 +496,16 @@ mod tests {
         let _path = path_lock();
         let dir = TempDir::new();
         let pdf = dir.path().join("input.pdf");
-        std::fs::write(&pdf, fixture_pdf(1)).unwrap();
+        std::fs::write(&pdf, fixture_pdf(10)).unwrap();
         let output = TempDir::new();
         let fake = script(
             dir.path(),
             "fake",
-            "for last; do :; done\nprefix=$last\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-10.png\"\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-2.png\"\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-+2.png\"\nprintf 'x' > \"${prefix}-extra.png\"\nprintf 'x' > \"${prefix%/*}/notes.txt\"",
+            "for last; do :; done\nprefix=$last\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-10.png\"\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-9.png\"\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-+9.png\"\nprintf 'x' > \"${prefix}-extra.png\"\nprintf 'x' > \"${prefix%/*}/notes.txt\"",
         );
-        let pages = render_with(&fake, &pdf, output.path(), 1, 25, Duration::from_secs(5)).unwrap();
+        let pages = render_with(&fake, &pdf, output.path(), 9, 10, Duration::from_secs(5)).unwrap();
         let page_numbers: Vec<u32> = pages.iter().map(|page| page.page).collect();
-        assert_eq!(page_numbers, [2, 10]);
+        assert_eq!(page_numbers, [9, 10]);
     }
 
     #[test]

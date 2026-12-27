@@ -41,6 +41,7 @@ struct Observer {
     queue: VecDeque<Event>,
     sequence: u64,
     sent: String,
+    chat_narrations: usize,
     completed: Vec<Value>,
     started: bool,
     done: bool,
@@ -56,6 +57,7 @@ impl Observer {
             queue: VecDeque::new(),
             sequence: 0,
             sent: String::new(),
+            chat_narrations: 0,
             completed: Vec::new(),
             started: false,
             done: false,
@@ -81,7 +83,10 @@ impl Observer {
         }
     }
 
-    fn data(&mut self, value: Value) {
+    fn data(&mut self, mut value: Value) {
+        if self.usage && value["object"] == "chat.completion.chunk" && value.get("usage").is_none() {
+            value["usage"] = Value::Null;
+        }
         self.queue
             .push_back(Event::default().data(value.to_string()));
     }
@@ -195,11 +200,18 @@ impl Observer {
 
     fn batch(&mut self, receipt: &Value, state: &Value, delta: &str, ends: &[usize]) {
         if self.protocol == Protocol::Chat {
+            let previous = self.sent.len();
             self.text(receipt, state, delta);
-            if let Some(&last) = ends.last() {
-                self.sent.clear();
-                self.sent.push_str(&delta[last..]);
+            // The receipt omits empty narration, including adjacent boundaries.
+            let mut start = 0;
+            for &end in ends {
+                let boundary = previous + end;
+                if boundary > start {
+                    self.chat_narrations += 1;
+                }
+                start = boundary;
             }
+            self.sent.drain(..start);
             return;
         }
         let mut start = 0;
@@ -262,18 +274,25 @@ impl Observer {
     fn finish(&mut self, receipt: &Value, state: &Value) {
         self.done = true;
         if self.protocol == Protocol::Chat && state["status"] == "completed" {
-            // A completed replay can have no deltas, or a ring-buffer gap.
-            // Send only the unseen suffix of the authoritative result.
             let text = state["text"].as_str().unwrap_or_default();
+            // A replay gap or a final poll can hide the tail of a tool update.
+            // Finish an open update before sending the answer in full.
+            let boundary = state["segment_ends"].as_array().is_some_and(|ends| !ends.is_empty());
+            let interrupted = state["narration"][self.chat_narrations]
+                .as_str()
+                .filter(|_| !self.sent.is_empty() && (self.gap || boundary));
             // SSE is append-only. If the owner rewrote this segment, replaying
             // the whole answer would silently corrupt the client's transcript.
-            let Some(delta) = text.strip_prefix(&self.sent) else {
+            let Some(delta) = interrupted.unwrap_or(text).strip_prefix(&self.sent) else {
                 self.error(
                     "The final reply changed during streaming. Retrieve the native run receipt",
                 );
                 return;
             };
             self.text(receipt, state, delta);
+            if interrupted.is_some() {
+                self.text(receipt, state, text);
+            }
         }
         match self.protocol {
             Protocol::Responses => self.finish_response(receipt, state),
@@ -298,8 +317,8 @@ impl Observer {
         self.gap |= state["gap"] == true;
         let terminal = state["settled"] == true;
         if !self.gap && (!terminal || self.protocol == Protocol::Chat) {
-            // At settlement the receipt is the only source of new text, but a
-            // boundary can still close a narration emitted on the previous poll.
+            // The final poll omits live text. Keep the prefix for its saved
+            // update, or honor the boundary normally if there is no such item.
             let delta = if terminal {
                 ""
             } else {
@@ -310,7 +329,9 @@ impl Observer {
                 self.error("Invalid assistant segment boundary");
                 return;
             };
-            self.batch(&receipt, &state, delta, &ends);
+            if !terminal || !state["narration"][self.chat_narrations].is_string() {
+                self.batch(&receipt, &state, delta, &ends);
+            }
         }
         if terminal {
             self.finish(&receipt, &state);
