@@ -269,6 +269,7 @@ pub struct GatewayConfig {
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
     pub inbound_adapter: Option<rest::inbound::Adapter>,
     pub worker_plugin: Option<stock_plugins::WorkerPlugin>,
+    pub messaging_plugin: Option<stock_plugins::MessagingPlugin>,
     pub prompt_history: Option<stock_plugins::PromptHistoryPlugin>,
     pub document_plugin: Option<stock_plugins::DocumentPlugin>,
     pub image_plugin: Option<mercury_engine::media_tools::ImagePlugin>,
@@ -306,6 +307,7 @@ impl GatewayConfig {
             inbound_adapter: None,
             worker_plugin: None,
             prompt_history: None,
+            messaging_plugin: None,
             document_plugin: None,
             image_plugin: None,
             optimization_plugin: None,
@@ -671,6 +673,7 @@ impl Gateway {
             worker_plugin: config.worker_plugin,
             forward: adapter.forward,
             prompt_history: config.prompt_history,
+            messaging_plugin: config.messaging_plugin,
             document_plugin: config.document_plugin,
             image_plugin: config.image_plugin,
             token: config.token,
@@ -912,6 +915,7 @@ struct Shared {
     plugin_tools: Vec<Arc<dyn mercury_engine::plugin_tools::Tool>>,
     worker_plugin: Option<stock_plugins::WorkerPlugin>,
     prompt_history: Option<stock_plugins::PromptHistoryPlugin>,
+    messaging_plugin: Option<stock_plugins::MessagingPlugin>,
     document_plugin: Option<stock_plugins::DocumentPlugin>,
     image_plugin: Option<mercury_engine::media_tools::ImagePlugin>,
     authority_epoch: u64,
@@ -2179,6 +2183,7 @@ impl Shared {
             .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
             .chain(self.worker_methods(peer).iter().copied().map(str::to_owned))
             .chain(self.history_methods(peer).iter().copied().map(str::to_owned))
+            .chain(self.messaging_plugin_methods(peer).iter().copied().map(str::to_owned))
             .filter(|method| peer.advertises(method)).filter(|method| self.allows_method(peer, method)).collect();
         let mut result = json!({"implementation":"mercury","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
             "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]});
@@ -2193,21 +2198,6 @@ impl Shared {
         (self.auth.teams.installed() || !teams::METHODS.contains(&method))
             && (method != "pdf.attach"
                 || self.document_plugin.is_some_and(|plugin| (plugin.available)()))
-    }
-
-    async fn worker_or_profile_method(
-        self: &Arc<Self>,
-        method: &str,
-        params: &Value,
-        peer: &Peer,
-    ) -> RpcResult {
-        if matches!(method, "prompt.history.list" | "prompt.history.add") {
-            return self.history_method(method, params, peer).await;
-        }
-        match self.worker_plugin.filter(|p| p.methods.contains(&method)) {
-            Some(plugin) => self.worker_plugin_method(plugin, method, params, peer).await,
-            None => self.profile_method(method, params, peer).await,
-        }
     }
 
     async fn submit(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
