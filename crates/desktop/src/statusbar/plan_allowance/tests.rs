@@ -113,6 +113,31 @@ fn signing_out_or_switching_drops_the_reading_error_and_running_check() {
 }
 
 #[test]
+fn one_elapsed_window_does_not_mean_all_limits_have_reset() {
+    let mut state = State::default();
+    let old = state.begin(Some("a")).unwrap();
+    let current = state.begin(Some("b")).unwrap();
+    let mut limited = reading("b", 100.0, true);
+    limited.allowance.windows.push(Window { minutes: Some(10_080), used: 100.0, resets_at: None });
+    state.settle(current, Ok(limited.clone()), Some("b"));
+    state.settle(old, Ok(reading("a", 2.0, false)), Some("b"));
+
+    let shown = lines(&state, true, at(RESET + 1));
+    assert_eq!(shown, [
+        format!("5-hour limit: 100% used, resets {}", moment(RESET).unwrap()),
+        "Weekly limit: 100% used".into(),
+        "Limit reached. Reset time unavailable. Refresh to check again.".into(),
+    ]);
+
+    limited.allowance.windows[1].resets_at = Some(RESET + 500);
+    let check = state.begin(Some("b")).unwrap();
+    state.settle(check, Ok(limited), Some("b"));
+    assert!(lines(&state, true, at(RESET + 1)).last().unwrap().contains("until it resets"));
+    assert!(lines(&state, true, at(RESET + 500)).last().unwrap().contains("Refresh to confirm"));
+    assert!(state.limited());
+}
+
+#[test]
 fn each_line_says_what_is_known() {
     let mut state = State::default();
     let line = |minutes, resets_at| window_line(&Window { minutes, used: 41.6, resets_at });
@@ -128,7 +153,7 @@ fn each_line_says_what_is_known() {
     // A passed reset time is only a reason to check again.
     assert!(limit_line(Some(RESET), at(RESET - 1)).contains("until it resets"));
     assert!(limit_line(Some(RESET), at(RESET)).contains("Refresh to confirm"));
-    assert!(limit_line(None, at(RESET)).contains("until it resets"));
+    assert!(limit_line(None, at(RESET)).contains("Reset time unavailable"));
 
     state.reading = Some(reading("a", 100.0, true));
     assert_eq!(lines(&state, false, at(0)), ["Unavailable here. This chat uses the sign-in on its own gateway."]);

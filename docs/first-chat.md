@@ -49,6 +49,8 @@ Open **Context usage** in the status bar to see the estimated size of the conver
 
 A chat that runs on your saved ChatGPT sign-in also shows a **Plan allowance** there. It is the plan's own limit and is separate from the size of the conversation. Mercury checks it when you open the panel. If ChatGPT limits a turn or a background task in this chat, the panel warns you even if a fallback answered. Use **Refresh** to check the allowance. A rate limit alone cannot tell you how much of the plan remains. If a check fails, the allowance is shown as unavailable, because it is unknown and not used up. A limit stays on screen until a later check of the same account confirms it has lifted. **Review fallback models** opens the model settings and changes nothing by itself. A chat on another gateway uses that gateway's sign-in, so its allowance is not shown.
 
+If ChatGPT reports a limit and both the five-hour and weekly windows are full, check each reset time. When either is missing, the panel shows **Reset time unavailable** and still shows any known times. Select **Refresh** to check again.
+
 In the Chats sidebar, expand **Cron jobs** and choose a routine to see its five most recent runs. Each routine shows its own history.
 
 From the floating HUD, opening **Keyboard Shortcuts** or another settings page brings the main window forward. The chat model picker opens inside the HUD.
