@@ -15,11 +15,15 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
 /// The feed format this plugin reads.
 pub const FEED_VERSION: u32 = 1;
+
+/// Maximum size of a decoded fleet document, matching the plugin catalog.
+const MAX_FEED_BYTES: usize = 16 * 1024 * 1024;
 
 /// A fleet feed: the distributions it offers and the pins its services apply.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -97,8 +101,23 @@ impl Fetch for Https {
             .map_err(reqwest::Error::without_url)
             .with_context(|| format!("Could not read the management feed at {origin}"))?;
         ensure!(response.status().is_success(), "The management feed at {origin} answered {}", response.status().as_u16());
-        response.text().map_err(reqwest::Error::without_url).context("Could not read the management feed body")
+        feed_text(response)
     }
+}
+
+fn check_feed_size(bytes: usize) -> Result<()> {
+    ensure!(bytes <= MAX_FEED_BYTES, "The management feed is too large (maximum 16 MiB)");
+    Ok(())
+}
+
+/// Apply the same byte limit to files and responses, including streams that
+/// omit a content length. A failed read must not disclose the request URL.
+fn feed_text(reader: impl Read) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_FEED_BYTES as u64 + 1).read_to_end(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("Could not read the management feed body"))?;
+    check_feed_size(bytes.len())?;
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("The management feed must be UTF-8"))
 }
 
 /// Resolve a feed argument: an https URL, a loopback plaintext URL, or a local path.
@@ -126,10 +145,17 @@ fn loopback_authority(raw: &str) -> bool {
 
 fn read_feed(source: &FeedSource, fetch: &dyn Fetch) -> Result<Feed> {
     let text = match source {
-        FeedSource::Path(path) => fs::read_to_string(path).with_context(|| format!("Could not read the management feed at {}", path.display()))?,
+        FeedSource::Path(path) => {
+            let file = fs::File::open(path).with_context(|| format!("Could not read the management feed at {}", path.display()))?;
+            feed_text(file)?
+        }
         FeedSource::Url(url) => fetch.get(url)?,
     };
-    let feed: Feed = serde_json::from_str(&text).context("The management feed is not a valid JSON document")?;
+    // A custom fetcher may supply the complete body directly.
+    check_feed_size(text.len())?;
+    let feed: Feed = serde_json::from_str(&text).map_err(|error| {
+        anyhow::anyhow!("The management feed is not a valid JSON document at line {}, column {}", error.line(), error.column())
+    })?;
     ensure!(feed.version == FEED_VERSION, "Unsupported management feed version {}", feed.version);
     Ok(feed)
 }
