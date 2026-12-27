@@ -10,6 +10,7 @@ pub fn builtin_tool_specs() -> Vec<Value> {
     specs.push(crate::memory::MemoryStore::builtin_tool_spec());
     specs.push(crate::subagents::spec());
     specs.push(crate::channel_attachments::spec());
+    specs.extend(crate::media_tools::TOOLS.iter().filter_map(|name| crate::media_tools::spec(name)));
     specs
 }
 

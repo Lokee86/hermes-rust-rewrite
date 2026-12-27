@@ -1,0 +1,9 @@
+[package]
+name = "mercury-image-plugin"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.22"
+serde_json = "1"

@@ -75,6 +75,50 @@ The warning clears after the last affected chat for that cause is durably resolv
 
 Drain fences new work for the selected profile while existing turns, approvals and committed deliveries settle. The grace period defaults to 15 seconds and can be set from 0 to 60 seconds. Repeating the request keeps the first deadline. The command succeeds after that owner releases the profile lock. A supervisor can then start the replacement. Other profiles on a shared listener keep serving.
 
+### Run a supervised profile
+
+Use the installed `mercury` executable (or substitute `mercury-gateway` on a headless install). Set `home` to an absolute, private profile directory. Configure the provider in that profile or in the service's environment, not in a command line. Stop any existing owner first. The service starts the owner directly on a loopback port chosen by the OS. No desktop, public endpoint or optional plugin is required.
+
+**Linux, systemd user service:**
+
+```sh
+home="$HOME/.mercury"
+mkdir -p "$HOME/.config/systemd/user"
+mercury gateway service systemd --data-dir "$home" > "$HOME/.config/systemd/user/mercury-gateway.service"
+systemctl --user daemon-reload
+systemctl --user enable --now mercury-gateway.service
+```
+
+Startup waits for private readiness from the unit's main PID. To run without a login session, arrange user lingering with the system administrator. Use `systemctl --user stop mercury-gateway.service` before upgrading and `systemctl --user start mercury-gateway.service` afterwards.
+
+**macOS, launchd user agent:**
+
+```sh
+home="$HOME/.mercury"
+agent="$HOME/Library/LaunchAgents/mercury-gateway.plist"
+mkdir -p "$HOME/Library/LaunchAgents"
+mercury gateway service launchd --data-dir "$home" > "$agent"
+plutil -lint "$agent"
+launchctl bootstrap "gui/$(id -u)" "$agent"
+mercury gateway service ready --data-dir "$home"
+```
+
+A LaunchAgent runs in the user's login session. `bootstrap` alone does not prove readiness. Use `launchctl bootout "gui/$(id -u)" "$agent"` before upgrading, then bootstrap and check readiness again. Regenerate definitions if the executable or profile moves. Use separate filenames per profile.
+
+Both managers allow 90 seconds for SIGTERM drain and teardown. They relaunch after failure, not after a clean `gateway drain`. `gateway status` and `gateway service ready` use private discovery, independent of external status publication. Check the returned `pid` and `supervisor` when diagnosing an existing owner.
+
+To request a supervised restart from a saved local chat, use its `session_id` as `session`:
+
+```sh
+mercury gateway restart --data-dir "$home" --session "$session"
+mercury gateway service ready --data-dir "$home"
+mercury gateway chat --data-dir "$home" --session "$session" --resume
+```
+
+The restart journal stays on this installation. Named-profile backups omit it, and restoring an older archive discards its restart receipts.
+
+`restart` acknowledges the operation before the owner drains and exits nonzero to request relaunch. For long drains, retry the 30-second readiness check. The first local resume of that chat reports `payload.restart` with the same `operation_id` and a `completed` or `failed` state. A different manager, an unhealthy replacement or a replacement that died during startup cannot report success. If no owner returns, collect the failure after three minutes with `mercury gateway restart-result --data-dir "$home" --session "$session"`. This consumes the same result as resume. The profile's `gateway-restarts.sqlite3` stores at most 64 uncollected operations; subsequent requests prune entries 30 days past deadline. Output failures roll back collection. Consumers recovering from a crash between output and acknowledgement can deduplicate by operation ID.
+
 ### Chat and administration from a terminal
 
 Gateway help follows the system language. To request Simplified or Traditional Chinese for one invocation, run `MERCURY_LANGUAGE=zh-Hans mercury gateway chat --help` or `MERCURY_LANGUAGE=zh-Hant mercury gateway chat --help` in a POSIX shell. Use `en` for English. The desktop language picker applies only to the desktop. Flags, protocol identifiers and machine-readable output retain the same spelling.

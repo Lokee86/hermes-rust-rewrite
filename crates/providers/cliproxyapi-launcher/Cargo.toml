@@ -10,6 +10,7 @@ gateway = ["dep:mercury-gateway"]
 video-frames = ["desktop", "mercury-desktop/video-frames"]
 desktop = ["dep:mercury-desktop"]
 pdf-pages = ["desktop", "mercury-desktop/pdf-pages"]
+image-generation = ["desktop", "mercury-desktop/image-generation"]
 embedded-herdr = ["desktop", "mercury-desktop/embedded-herdr"]
 
 [[bin]]

@@ -1,6 +1,8 @@
 //! Local owner discovery uses the stock one-request-per-connection protocol.
 mod cli;
 mod migration;
+mod restart;
+use restart::Supervisor;
 pub use migration::default_dir;
 mod holder;
 #[cfg(unix)]
@@ -34,7 +36,6 @@ pub fn uses_local_terminal(profile: &Path) -> bool {
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
-const SUPERVISOR: &str = "none";
 
 pub(super) struct ProfileLock(File);
 
@@ -651,15 +652,26 @@ pub(super) fn hosted_control(
 }
 
 async fn serve_control(
+    listener: transport::Listener,
+    home: &Path,
+    shared: Arc<Shared>,
+    stop: CancellationToken,
+) -> Result<()> {
+    serve_managed(listener, home, shared, stop, Arc::default()).await
+}
+
+async fn serve_managed(
     mut listener: transport::Listener,
     home: &Path,
     shared: Arc<Shared>,
     stop: CancellationToken,
+    supervisor: Arc<Supervisor>,
 ) -> Result<()> {
     let profile = Arc::new(profile_id(home)?);
     loop {
         let stream = listener.accept().await?;
         let profile = profile.clone();
+        let supervisor = supervisor.clone();
         let shared = shared.clone();
         let stop = stop.clone();
         tokio::spawn(async move {
@@ -668,8 +680,8 @@ async fn serve_control(
                 let req = read_line(&mut stream, 64 * 1024).await?;
                 // An idle drain can finish immediately. Let its control reply leave
                 // the socket before the owner releases the profile.
-                let _ack = (req["verb"] == "rust.drain").then(|| shared.admitted_operations.token());
-                let (reply, stopping) = control_reply(&req, &profile, &shared).await;
+                let _ack = matches!(req["verb"].as_str(), Some("rust.drain" | "rust.restart")).then(|| shared.admitted_operations.token());
+                let (reply, stopping) = control_reply(&req, &profile, &shared, &supervisor).await;
                 // A lost reply must still complete an immediate stop.
                 let _stop_when_done = stopping.then(|| stop.clone().drop_guard());
                 send_line(&mut stream, &reply).await?;
@@ -703,9 +715,29 @@ fn profile_ticket(shared: &Shared, params: &Value) -> Result<String> {
     .context("too_many_tickets")
 }
 
-async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value, bool) {
+fn restart_owner(params: &Value, home: &str, shared: &Arc<Shared>, supervisor: &Supervisor) -> Result<Value> {
+    ensure!(params.as_object().is_some_and(|fields| fields.len() == 3), "invalid restart parameters");
+    let session = params["session_id"].as_str().context("Missing restart session")?;
+    shared.library.session(session).context("Restart session is unavailable in this profile")?;
+    let (_, receipt) = shared.drain_with(supervisor.grace, || {
+        supervisor.begin(shared.library.root(), home, session)
+    })?;
+    receipt.context("Gateway is already draining")
+}
+
+fn drain_owner(params: &Value, shared: &Arc<Shared>) -> Result<Value> {
+    ensure!(params.as_object().is_some_and(|params| params.keys().all(|key| {
+        matches!(key.as_str(), "profile_id" | "instance_id" | "grace_ms")
+    })), "invalid drain parameters");
+    let grace_ms = params["grace_ms"].as_u64().context("Provide a grace period in milliseconds")?;
+    let remaining = shared.start_drain(Duration::from_millis(grace_ms))?;
+    Ok(json!({"state":"draining","remaining_ms":u64::try_from(remaining.as_millis())?}))
+}
+
+async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>, supervisor: &Supervisor) -> (Value, bool) {
     let id = &req["id"];
     let instance = &shared.instance_id;
+    let manager = supervisor.name;
     let params = &req["params"];
     let mut stop = false;
     let result = async {
@@ -729,7 +761,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
             Some("identify") => Ok(
                 json!({"runtime_protocol":1,"state":state,"accepting_work":accepting_work,"instance_id":instance,"authority_epoch":shared.authority_epoch,"api_origin":origin,
                 "pid":std::process::id(),"hermes_home":home,"multiplex":!profile_mount.is_empty(),"served_profiles":[{"home":home,"profile_id":home}],
-                "supervisor":SUPERVISOR,"capabilities":crate::RUNTIME_CAPABILITIES}),
+                "supervisor":manager,"capabilities":crate::RUNTIME_CAPABILITIES}),
             ),
             Some("resolve-profile") => {
                 ensure!(params.is_object(), "invalid_profile");
@@ -749,10 +781,10 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                     json!({"resolve_protocol":1,"state":state,"accepting_work":accepting_work,"attachable":true,"update_fenced":false,"control":"self","message":message,
                     "endpoint":{"profile_id":home,"instance_id":instance,"authority_epoch":shared.authority_epoch,"runtime_protocol":1,"api_origin":origin,
                     "api_mount":profile_mount,"multiplex":!profile_mount.is_empty(),"listen_addr":shared.listen.to_string(),"ws_url":format!("{}://{}{profile_mount}/api/ws",if shared.tls { "wss" } else { "ws" },shared.address),"ws_protocol":crate::PROTOCOL,"ticket_protocol_prefix":crate::TICKET_PREFIX,
-                    "capabilities":crate::RUNTIME_CAPABILITIES,"implementation":"mercury","supervisor":SUPERVISOR,"control_home":null}}),
+                    "capabilities":crate::RUNTIME_CAPABILITIES,"implementation":"mercury","supervisor":manager,"control_home":null}}),
                 )
             }
-            Some(verb @ ("session-ticket" | "rust.scoped-session-ticket" | "rust.peer-session-ticket" | "rust.hosted-room-ticket" | "rust.local-token" | "rust.stop" | "rust.drain" | "rust.readiness")) => {
+            Some(verb @ ("session-ticket" | "rust.scoped-session-ticket" | "rust.peer-session-ticket" | "rust.hosted-room-ticket" | "rust.local-token" | "rust.stop" | "rust.drain" | "rust.restart" | "rust.readiness")) => {
                 ensure!(
                     params["profile_id"] == home && params["instance_id"] == instance.as_str(),
                     "owner_identity_mismatch"
@@ -809,15 +841,10 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                     }
                     "rust.local-token" => Ok(json!({"token":shared.token})),
                     "rust.readiness" => Ok(json!({"state":state,"accepting_work":accepting_work,"reasons":readiness.reasons,
+                        "supervisor":manager,"pid":std::process::id(),"instance_id":instance,
                         "password_environment_override":crate::auth::password_overridden()})),
-                    "rust.drain" => {
-                        ensure!(params.as_object().is_some_and(|params| params.keys().all(|key| {
-                            matches!(key.as_str(), "profile_id" | "instance_id" | "grace_ms")
-                        })), "invalid drain parameters");
-                        let grace_ms = params["grace_ms"].as_u64().context("Provide a grace period in milliseconds")?;
-                        let remaining = shared.start_drain(Duration::from_millis(grace_ms))?;
-                        Ok(json!({"state":"draining","remaining_ms":u64::try_from(remaining.as_millis())?}))
-                    }
+                    "rust.restart" => restart_owner(params, home, shared, supervisor),
+                    "rust.drain" => drain_owner(params, shared),
                     _ => {
                         shared.fence_admission();
                         stop = true;
@@ -988,13 +1015,13 @@ mod tests {
             "profile_id":home,"instance_id":gateway.shared.instance_id,
             "configuration":provider_identity(provider, &gateway.shared.instance_id)}});
         let mut model_only = config.clone(); model_only.model = "second".into();
-        let (same, stopping) = control_reply(&request(&model_only), &home, &gateway.shared).await;
+        let (same, stopping) = control_reply(&request(&model_only), &home, &gateway.shared, &Supervisor::default()).await;
         assert_eq!(same["result"]["configured"], true); assert!(!stopping);
         let mut changed = config.clone(); changed.base_url = "http://127.0.0.1:2/v1".into();
-        let (busy, stopping) = control_reply(&request(&changed), &home, &gateway.shared).await;
+        let (busy, stopping) = control_reply(&request(&changed), &home, &gateway.shared, &Supervisor::default()).await;
         assert_eq!(busy["ok"], false); assert!(!stopping); assert!(!gateway.shared.shutdown.is_cancelled());
         super::super::lock(&session.view).running = false;
-        let (ready, stopping) = control_reply(&request(&changed), &home, &gateway.shared).await;
+        let (ready, stopping) = control_reply(&request(&changed), &home, &gateway.shared, &Supervisor::default()).await;
         assert_eq!(ready["result"]["stopping"], true); assert!(stopping);
         let peer = crate::Peer { id: "late-client".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None, principal: None, allow_unattached: false };
         peer.subscribe(&session, &summary.id);

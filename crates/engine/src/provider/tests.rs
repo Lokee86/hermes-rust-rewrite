@@ -1358,6 +1358,42 @@ fn a_responses_refusal_is_shown_as_the_answer() {
 }
 
 #[tokio::test]
+async fn plan_allowance_notifies_only_for_a_saved_codex_refusal() {
+    let (tx, rx) = async_channel::unbounded();
+    let mut notices = Vec::new();
+    for status in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::TOO_MANY_REQUESTS, StatusCode::PAYMENT_REQUIRED] {
+        let (base, server) = serve(Router::new().route("/v1/chat/completions", post(move || async move {
+            (status, [("retry-after", "60")])
+        }))).await;
+        let credential = || RequestCredential::managed("rotated".into(), "saved-grant".into(), |_| unreachable!());
+        let mut provider = Provider::new(Config {
+            model: format!("plan-limit-{}", status.as_u16()), api_key: "initial".into(), ..config(format!("{base}/v1"))
+        }).unwrap();
+        assert!(provider.plan_limit(FailureKind::Quota, &credential()).is_none(), "typed key");
+        // Keep inference on loopback while simulating the sign-in selected by renewing().
+        provider.unresolved = Some(config("https://chatgpt.com/backend-api/codex"));
+        provider.renew = Some(Arc::new(move || Box::pin(async move { Ok(credential()) })));
+        let error = provider.stream(user_messages(), |_| Ok(())).await.unwrap_err();
+        server.abort();
+        report_plan_limit(Some(&error), &tx);
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert!(rx.is_empty(), "an outage is not a plan limit");
+        } else {
+            let crate::Event::PlanLimit(limit) = rx.try_recv().unwrap() else { panic!("expected a limit") };
+            assert!(limit.matches(&credential().identity()) && !limit.matches("another-account"));
+            let wire = serde_json::to_string(&limit).unwrap();
+            assert!(!wire.contains("rotated") && !wire.contains("saved-grant"));
+            notices.push(wire);
+        }
+        let cooldown = provider.stream(user_messages(), |_| Ok(())).await.unwrap_err();
+        assert_eq!(cooldown.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::RateLimit);
+        report_plan_limit(Some(&cooldown), &tx);
+        assert!(rx.is_empty(), "a local cooldown must not signal a new plan limit");
+    }
+    assert_ne!(notices[0], notices[1], "a session event must not contain a stable identifier");
+}
+
+#[tokio::test]
 async fn a_managed_sign_in_is_renewed_before_every_model_request() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = seen.clone();
@@ -2866,6 +2902,7 @@ mod commandcode_tests {
                 status,
                 retry_until: None,
                 cooldown_route: None,
+                plan_limit: None,
                 committed: false,
                 usage: None,
             }.into()

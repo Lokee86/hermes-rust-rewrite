@@ -12,6 +12,8 @@
 
 - [Use local voice](native-voice.md) with local Rust transcription and a custom wake phrase.
 
+- [Use web and media tools](web-and-media-tools.md) to search the web, read public pages, ask about images or PDFs, generate images and speak text.
+
 - [Use Warlock](warlock.md) to index a project, trace a refactor, and review architecture policy.
 
 - [Read the bundled plugin catalog](plugin-catalog.md) to see which plugins an offline profile offers and how the snapshot is reconciled.
