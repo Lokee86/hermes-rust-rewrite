@@ -354,6 +354,20 @@ mod tests {
         }
         assert!(loaded, "selecting an entry must not drop the Telegram settings load");
         assert!(matches!(messaging.platforms.review, Some(Review::Finished(Some(MessagingPackageStatus::Missing)))));
+
+        let (reload, _) = messaging.update(Message::Reload, Some(library.clone()), None);
+        assert_eq!(reload.units(), 2, "reload must refresh Telegram and the selected package");
+        assert!(matches!(messaging.platforms.review, Some(Review::Checking(_))));
+        let _ = messaging.update(Message::SelectTelegram, Some(library.clone()), None);
+        assert!(messaging.platforms.selected.is_none());
+        assert!(messaging.platforms.review.is_none());
+        let mut stream = iced_runtime::task::into_stream(reload).unwrap();
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(message) = action {
+                let _ = messaging.update(message, Some(library.clone()), None);
+            }
+        }
+        assert!(messaging.platforms.review.is_none(), "a late result must not reopen the row");
     }
 
     #[tokio::test]

@@ -180,6 +180,16 @@ impl Default for Messaging {
         }
     }
 }
+#[tokio::test]
+async fn startup_search_keeps_the_query_and_loads_settings() {
+    let home = tempfile::tempdir().unwrap();
+    let library = Library::open(home.path()).unwrap();
+    let mut messaging = Messaging::default();
+    let (task, _) = messaging.update(Message::Search("qqbot".into()), Some(library), None);
+    assert_eq!(messaging.query, "qqbot");
+    assert_eq!(task.units(), 1);
+}
+
 impl Drop for Messaging {
     fn drop(&mut self) {
         if let Some(cancel) = self.cancel.take() {
