@@ -742,11 +742,13 @@ fn tab_between_adjacent_anonymous_fields_changes_focus_without_exposing_values()
         let form = column![
             text("Role"),
             text_input("", "first-private").on_input(Message::BaseUrl),
+            iced::widget::button(text("\u{ea76}")),
             text_input("", "second-private").on_input(Message::BaseUrl)
         ];
         let view: Element<'_, Message> = container(form).id(MAIN).into();
         let mut ui = UserInterface::build(view, Size::new(400., 200.), Cache::new(), &mut renderer);
         let mut previous = None;
+        let mut label = None;
         for _ in 0..2 {
             let mut tab = focusable::focus_next();
             ui.operate(&renderer, &mut tab);
@@ -763,6 +765,14 @@ fn tab_between_adjacent_anonymous_fields_changes_focus_without_exposing_values()
             ui.operate(&renderer, &mut pass);
             let tree = pass.tree().unwrap();
             assert_eq!(focused(&tree).role(), Role::TextInput);
+            let group = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.value() == Some("Role"))
+                .unwrap()
+                .0;
+            assert_eq!(*label.get_or_insert(group), group);
+            assert_eq!(focused(&tree).labelled_by(), &[group]);
             assert_ne!(previous, Some(tree.focus));
             previous = Some(tree.focus);
             assert!(!format!("{tree:?}").contains("-private"));

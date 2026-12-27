@@ -63,6 +63,11 @@ impl View {
     }
 }
 
+enum InputLabel {
+    Text(usize),
+    Shared(NodeId),
+}
+
 pub(crate) struct Read {
     window: window::Id,
     scale: f32,
@@ -75,7 +80,7 @@ pub(crate) struct Read {
     next_live: Option<&'static str>,
     dialog: bool,
     anonymous: usize,
-    preceding_label: Option<usize>,
+    preceding_label: Option<InputLabel>,
     used: std::collections::HashSet<NodeId>,
     nodes: Vec<(NodeId, Node)>,
     focus: NodeId,
@@ -176,11 +181,26 @@ impl Read {
 
     // Key an input's label by the field, even when another label has the
     // same text. Changing or removing the neighbour must not break the link.
-    fn input_label(&mut self, index: usize, key: impl std::hash::Hash) -> NodeId {
-        self.used.remove(&self.nodes[index].0);
-        let label = self.unique_id(Role::Label, ("field-label", key));
-        self.nodes[index].0 = label;
-        label
+    fn input_label(
+        &mut self,
+        source: InputLabel,
+        key: (Option<&Id>, Option<usize>),
+    ) -> Option<NodeId> {
+        let label = match source {
+            InputLabel::Text(index) => {
+                self.used.remove(&self.nodes[index].0);
+                let label = self.unique_id(Role::Label, ("field-label", key));
+                self.nodes[index].0 = label;
+                label
+            }
+            InputLabel::Shared(label) if key.0.is_none() => label,
+            InputLabel::Shared(_) => return None,
+        };
+        if key.0.is_none() {
+            // One label can introduce a group of anonymous ID boxes.
+            self.preceding_label = Some(InputLabel::Shared(label));
+        }
+        Some(label)
     }
 }
 
@@ -244,7 +264,6 @@ impl Operation for Read {
     }
 
     fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
-        self.preceding_label = None;
         let label = text.trim();
         if label.is_empty()
             || label
@@ -253,6 +272,7 @@ impl Operation for Read {
         {
             return;
         }
+        self.preceding_label = None;
         // A clipped headline consumes the live flag too. Never promote the next
         // text (e.g. command arguments) to a live announcement.
         let live = self.announce.take();
@@ -281,7 +301,7 @@ impl Operation for Read {
             }
         }
         if node.role() == Role::Label && live.is_none() {
-            self.preceding_label = Some(self.nodes.len());
+            self.preceding_label = Some(InputLabel::Text(self.nodes.len()));
         }
         if node.role() == Role::Label && id.is_some() {
             self.push(node, bounds, ("widget", id));
@@ -344,7 +364,7 @@ impl Operation for Read {
             let key = (id, id.is_none().then_some(self.anonymous));
             let label = preceding
                 .filter(|_| bounds.is_some())
-                .map(|i| self.input_label(i, key));
+                .and_then(|source| self.input_label(source, key));
             if focused {
                 // Unknown inputs never expose their value.
                 let mut node = Node::new(Role::TextInput);
