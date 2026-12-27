@@ -1273,6 +1273,9 @@ impl Mercury {
             self.attach_menu = false;
             return Some(widget::operation::focus(COMPOSER_ID));
         }
+        if self.screen == Screen::Cron {
+            return self.escape_scheduled(*modifiers, window);
+        }
         if status != iced::event::Status::Ignored { return None; }
         if self.artwork.is_some() && self.screen == Screen::Artifacts
             && let Some(message) = self.artifacts.portal_key(event) { return Some(self.update(Message::Artifacts(message))); }
@@ -1283,8 +1286,21 @@ impl Mercury {
         self.attach_menu = false;
         Some(Task::none())
     }
-    /// A settings page with nothing layered over it.
-    fn settings_uncovered(&self) -> bool {
+    /// Handle plain Escape on the uncovered Routines screen (even when a form or search input
+    /// captured the key): step back through dialogs, gallery, editor, or search before returning
+    /// to Chat and focusing the composer.
+    fn escape_scheduled(&mut self, modifiers: keyboard::Modifiers, window: iced::window::Id) -> Option<Task<Message>> {
+        if self.webview.window != Some(window) || !modifiers.is_empty() || !self.main_window_uncovered() { return None; }
+        if let Some(action) = self.scheduled.escape_action() {
+            return Some(self.update(Message::Scheduled(action)));
+        }
+        self.screen = Screen::Chat;
+        self.layout_menu = false;
+        self.attach_menu = false;
+        Some(widget::operation::focus(COMPOSER_ID))
+    }
+    /// Whether the main window has no modal, overlay, or floating input surface layered over it.
+    fn main_window_uncovered(&self) -> bool {
         let covered = [
             self.commands.is_open(),
             self.models.picker,
@@ -1298,7 +1314,11 @@ impl Mercury {
             self.quick_entry.window.is_some(),
             self.hud.on,
         ];
-        matches!(self.screen, Screen::Provider | Screen::Import) && !covered.contains(&true)
+        !covered.contains(&true)
+    }
+    /// A settings page with nothing layered over it.
+    fn settings_uncovered(&self) -> bool {
+        matches!(self.screen, Screen::Provider | Screen::Import) && self.main_window_uncovered()
     }
     /// ⌘W/Ctrl+W typed in `window`: the HUD leaves HUD mode, a repeat or a chord
     /// landing as focus arrives is swallowed, Quick Entry dismisses itself,
