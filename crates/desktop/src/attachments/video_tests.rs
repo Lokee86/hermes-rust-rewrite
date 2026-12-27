@@ -406,6 +406,8 @@ fn only_the_saved_video_retains_the_sampling_notice() {
         };
         assert_eq!(notices(&saved), 1);
         let video = saved.files[0].clone();
+        assert!(saved.preview_for(&video).is_some());
+        assert!(saved.preview_for(&photo).is_none());
         let raw = std::fs::read(dir.path().join("draft-attachments.json")).unwrap();
         assert_eq!(
             serde_json::from_slice::<Vec<Attachment>>(&raw).unwrap(),
@@ -429,6 +431,8 @@ fn only_the_saved_video_retains_the_sampling_notice() {
         let restored = DraftFiles::load(dir.path()).unwrap();
         assert_eq!(restored.files.len(), 2);
         assert_eq!(notices(&restored), 1);
+        assert!(restored.preview_for(&restored.files[0]).is_none());
+        assert!(restored.preview_for(&restored.files[1]).is_some());
     });
 }
 

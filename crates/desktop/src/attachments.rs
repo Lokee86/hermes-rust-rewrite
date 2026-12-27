@@ -159,6 +159,13 @@ impl DraftFiles {
         Ok(())
     }
 
+    #[cfg(feature = "video-frames")]
+    fn preview_for(&self, file: &Attachment) -> Option<&iced::widget::image::Handle> {
+        self.previews
+            .iter()
+            .find_map(|(saved, handle)| (saved == file).then_some(handle))
+    }
+
     pub(super) fn view(&self) -> Element<'_, Action> {
         let mut list = column![].spacing(2);
         #[cfg(feature = "video-frames")]
@@ -167,7 +174,7 @@ impl DraftFiles {
         }
         for (index, file) in self.files.iter().enumerate() {
             #[cfg(feature = "video-frames")]
-            if let Some((_, handle)) = self.previews.iter().find(|(saved, _)| saved == file) {
+            if let Some(handle) = self.preview_for(file) {
                 use iced::widget::{image, tooltip};
                 list = list.push(tooltip(
                     image(handle.clone()).height(66),
