@@ -54,13 +54,14 @@ const THROTTLES: &[&str] = &[
 /// the message ("request size parameter page_size exceeds the maximum of 100") is not the
 /// body. A response-scoped subject never matches: a smaller request cannot fix it.
 static BYTE_SIZE_SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+    let count = r"(?:\d+|[1-9][0-9]{0,2}(?:,[0-9]{3})+)";
+    Regex::new(&format!(concat!(
         r"(?<!response )\b(?:(?:request ?size|(?:request )?(?:body|payload) size)(?: is)? (?:exceed|too large|too big)",
         r"|request body(?: is)? too large|(?:request )?payload(?: is)? too large",
-        r"|\b(?:decoded|request) body exceeds \d+ bytes",
-        r"|\bthe message size (?:\(\d+ bytes?\) )?(?:is )?exceeds? \d+(?:\.\d+)?\s*(?:bytes?|[kmg]i?b)\b",
+        r"|\b(?:decoded|request) body exceeds {count} bytes",
+        r"|\bthe message size (?:\({count} bytes?\) )?(?:is )?exceeds? {count}(?:\.\d+)?\s*(?:bytes?|[kmg]i?b)\b",
         r"|make sure your payload is below)",
-    ))
+    ), count = count))
     .expect("byte-size subject")
 });
 
@@ -211,6 +212,8 @@ mod tests {
         for message in [
             OPENCODE_GO,
             HOSTED,
+            "Decoded body exceeds 50,331,648 bytes",
+            "The message size (34,021,227 bytes) exceeds 31,457,280 bytes",
             "Request body too large, must be less than 20MB",
             "Request size exceeds the limit of 33554432",
             "Please make sure your payload is below 26214400 bytes in size",

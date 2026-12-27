@@ -39,6 +39,7 @@ const MANUAL: Timing = Timing {
 #[derive(Default)]
 struct Fixture {
     version: Mutex<String>,
+    version_error: Mutex<bool>,
     single: Mutex<bool>,
     /// Pad the version reply to exactly this many bytes.
     reply_len: Mutex<Option<usize>>,
@@ -63,6 +64,9 @@ async fn rpc(State(daemon): Shared, Json(request): Json<Value>) -> Reply {
         daemon.lists.fetch_add(1, Ordering::SeqCst);
     }
     match request["method"].as_str().unwrap() {
+        "version" if *daemon.version_error.lock().unwrap() => {
+            reply["error"] = json!({"code":-32603,"message":"temporarily unavailable"});
+        }
         "version" => reply["result"] = json!({"version":*daemon.version.lock().unwrap()}),
         "listAccounts" if *daemon.single.lock().unwrap() => {
             reply["error"] = json!({"code":-32601,"message":"Method not implemented"});
@@ -349,6 +353,42 @@ async fn closing_the_link_or_its_sink_stops_listening() {
         .await
         .expect("the stream closes");
     }
+}
+
+#[tokio::test]
+async fn a_failed_rpc_check_recovers_without_replacing_the_receive_stream() {
+    let (daemon, endpoint, _server) = Fixture::start().await;
+    let mut operator = connect(&endpoint, MANUAL);
+    operator.ready().await;
+    assert_eq!(operator.next().await, Received::Opened);
+    assert_eq!(operator.next().await, Received::Bytes(b":\n".to_vec()));
+
+    *daemon.reply_len.lock().unwrap() = Some(MAX_REPLY + 1);
+    operator.link.repair();
+    operator.until(|state| *state == Readiness::DaemonUnavailable).await;
+    daemon.say(": still connected\n");
+    assert_eq!(operator.next().await, Received::Bytes(b": still connected\n".to_vec()));
+
+    *daemon.reply_len.lock().unwrap() = None;
+    *daemon.version.lock().unwrap() = "0.14.11".into();
+    operator.link.repair();
+    operator.ready().await;
+    assert_eq!(operator.link.state(), Readiness::Ready { version: "0.14.11".into() });
+    assert_eq!((daemon.opened.load(Ordering::SeqCst), daemon.listening()), (1, 1));
+
+    *daemon.version_error.lock().unwrap() = true;
+    operator.link.repair();
+    operator.until(|state| *state == Readiness::DaemonUnavailable).await;
+    daemon.say(": version check failed\n");
+    assert_eq!(operator.next().await, Received::Bytes(b": version check failed\n".to_vec()));
+    *daemon.version_error.lock().unwrap() = false;
+    operator.link.repair();
+    operator.ready().await;
+
+    *daemon.version.lock().unwrap() = "0.14.9".into();
+    operator.link.repair();
+    operator.until(|state| matches!(state, Readiness::UnsupportedVersion { .. })).await;
+    assert_eq!(daemon.opened.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

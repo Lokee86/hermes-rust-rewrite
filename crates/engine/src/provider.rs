@@ -18,6 +18,7 @@ pub const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 pub const OPENAI: &str = "https://api.openai.com/v1";
 pub const ANTHROPIC: &str = "https://api.anthropic.com/v1";
 pub const GOOGLE_AI_STUDIO: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+pub const MARTLLM: &str = "https://api.martllm.com/v1";
 pub const CLIPROXYAPI: &str = "http://127.0.0.1:8317/v1";
 pub const OPENCODE_GO: &str = "https://opencode.ai/inference/go";
 pub const COMMANDCODE: &str = "https://api.commandcode.ai/provider/v1";
@@ -200,6 +201,7 @@ impl Config {
                     | "api.openai.com"
                     | "api.anthropic.com"
                     | "generativelanguage.googleapis.com"
+                    | "api.martllm.com"
             )
         ) {
             ensure!(
@@ -496,6 +498,7 @@ fn official_key_env(base_url: &str) -> Option<&'static str> {
             "generativelanguage.googleapis.com",
             "/v1beta/openai" | "/v1beta/openai/chat/completions",
         ) => Some("GEMINI_API_KEY"),
+        ("api.martllm.com", "/v1" | "/v1/chat/completions") => Some("MARTLLM_API_KEY"),
         ("opencode.ai", "/inference/go" | "/zen/go" | "/zen/go/v1") => Some("OPENCODE_GO_API_KEY"),
         ("api.commandcode.ai", "/provider/v1" | "/provider") => Some("COMMAND_CODE_API_KEY"),
         _ => None,
@@ -569,8 +572,9 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                     let mut message = json!({"role":"tool","tool_call_id":id,"content":result});
                     if let Some(content) = content {
                         message["tool_media"] = content.parts(directory)?;
-                    } else if name.contains("__") && let Some(parts) = crate::tool_media::legacy_parts(result,directory) {
-                        message["content"] = json!("See the attached tool result.");
+                    } else if let Some(legacy) = crate::tool_media::legacy_parts(name, result, directory) {
+                        let (summary, parts) = legacy?;
+                        message["content"] = Value::String(summary);
                         message["tool_media"] = parts;
                     }
                     match slot {
@@ -2496,9 +2500,7 @@ impl Provider {
         ensure!(bytes.len() <= 65_536, "OpenCode Go usage response exceeded the maximum size");
         let value: Value = serde_json::from_slice(&bytes)
             .context("OpenCode Go returned an invalid usage response")?;
-        let usage = value.get("usage").unwrap_or(&value);
-        serde_json::from_value(usage.clone())
-            .context("OpenCode Go returned an invalid usage response")
+        crate::models::GoUsage::from_response(&value)
     }
 
     /// Send one authenticated read. A managed sign-in is renewed once if its token is rejected.

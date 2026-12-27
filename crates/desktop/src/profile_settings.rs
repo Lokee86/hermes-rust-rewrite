@@ -158,6 +158,18 @@ impl State {
         }
     }
 
+    fn automatic_memory_description(&self, stock: bool) -> &'static str {
+        let effective = self.memory_inventory.as_ref()
+            .filter(|reply| reply["selected"] == "auto")
+            .and_then(|reply| reply["effective"].as_str());
+        match effective {
+            Some("reliquary") => tr("Automatic last selected Reliquary for this profile."),
+            Some("notes") => tr("Automatic last selected this profile’s Markdown notes."),
+            _ if stock => tr("Use Reliquary if this profile is already enrolled. Otherwise use its Markdown notes."),
+            _ => tr("Use this profile’s Markdown notes."),
+        }
+    }
+
     fn memory_selector(&self, choices: Vec<MemoryChoice>, selected: Option<MemoryChoice>) -> Element<'static, Message> {
         if self.memory_save.is_some() {
             return text(tr("Saving…")).size(13).width(165).into();
@@ -752,8 +764,7 @@ pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
             .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(id.as_ref())));
         let unavailable = entry.is_some_and(|row| row["status"] == "unavailable");
         let description = match &saved.memory_provider {
-            Auto if stock => tr("Use Reliquary if this profile is already enrolled. Otherwise use its Markdown notes."),
-            Auto => tr("Use this profile’s Markdown notes."),
+            Auto => state.automatic_memory_description(stock),
             Reliquary if stock => tr("Enroll this profile with the Reliquary stock plugin. New chats can capture turns and query their assigned memory."),
             Reliquary => tr("This build does not include the Reliquary stock plugin."),
             Notes => tr("Store agent and user notes in this profile’s Markdown files."),
@@ -1147,6 +1158,38 @@ mod memory_picker_tests {
             complete(&mut app, &root, Ok(inventory("available")));
             assert_eq!(app.profile_settings.feedback, Some(Ok(tr("Memory provider saved.").into())));
             assert_eq!(app.profile_settings.memory_choices(false).0.len(), 2);
+        });
+    }
+
+    #[test]
+    fn automatic_shows_the_reported_provider_without_changing_the_selection() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            for (effective, expected) in [
+                ("reliquary", "Automatic last selected Reliquary for this profile."),
+                ("notes", "Automatic last selected this profile’s Markdown notes."),
+            ] {
+                let request = uuid::Uuid::new_v4();
+                app.profile_settings.inventory_request = Some(request);
+                let reply = json!({"selected":"auto","effective":effective,"providers":[{"id":"auto"}]});
+                let _ = update(&mut app, Action::MemoryProvidersLoaded(root.clone(), request, Ok(reply)));
+                let labels = element_texts(view(&app, View::Memory));
+                assert!(labels.iter().any(|s| s == expected), "{labels:?}");
+                assert_eq!(app.profile_settings.saved.memory_provider, MemoryProvider::Auto);
+            }
+        });
+    }
+
+    #[test]
+    fn an_older_automatic_reply_uses_the_build_fallback() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let state = &mut app.profile_settings;
+            state.memory_inventory = Some(json!({"selected":"auto"}));
+            assert_eq!(state.automatic_memory_description(false), "Use this profile’s Markdown notes.");
+            assert_eq!(state.automatic_memory_description(true),
+                "Use Reliquary if this profile is already enrolled. Otherwise use its Markdown notes.");
         });
     }
 

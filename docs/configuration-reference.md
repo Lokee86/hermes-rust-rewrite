@@ -75,6 +75,8 @@ Build Desktop with `cargo build --locked -p mercury-desktop --features video-fra
 
 In a local chat, select a model whose current catalog entry confirms image input. Attach or drop an MP4 up to 4 MiB. The [optional video plugin](../crates/plugins/video/src/lib.rs) samples the first available frame in each two-second interval of the first twelve seconds, up to six frames. It builds one JPEG in chronological order from left to right, then top to bottom. Short clips can yield one frame. The preview omits audio, later footage and motion between samples. Some MP4 codecs and large frames are unsupported. Decoding has a ten-second timeout.
 
+Choose **Cancel video preview** while the clip is being prepared to stop the decoder and keep the rest of the draft.
+
 Review the image and selected model before sending. [Desktop](../crates/desktop/src/attachments/video.rs) adds the JPEG to the draft under the normal file and message limits. Preparation sends no request. The source video stays local. Sending uses the normal image route, including eligible Responses models and the configured provider policy. A model or draft change during sampling discards the result.
 
 ## Team gateways

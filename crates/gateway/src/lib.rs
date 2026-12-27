@@ -2343,7 +2343,7 @@ impl Shared {
             "session.transcript" => {
                 let session = self.resolve(params).await?;
                 let sid = lock(&session.summary).id.clone();
-                stored_transcript_page(&sid, params, &session)
+                stored_transcript_page(&self.library, &sid, params, &session)
             }
             "session.stats" => {
                 let session = self.resolve(params).await?;
@@ -5046,11 +5046,12 @@ fn turn_transcript<'a>(
 }
 
 /// One page of the live transcript in the upstream `StoredTranscriptResult` shape.
-/// Mercury pages its in-memory transcript by decimal-offset cursor (upstream cursors are
-/// opaque lineage cursors); `reset` stays false because this live view has no rotated
+/// Latest reads anchor to a row so appends cannot shift a page. Oldest reads still use
+/// offsets. `reset` stays false because this live view has no rotated
 /// segment. A `subagent_id` names a child this verb does not read here, so it answers
 /// `available: false` with no rows, as upstream does for a foreign child.
 fn stored_transcript_page(
+    library: &mercury_library::Library,
     session_id: &str,
     params: &Value,
     session: &LiveSession,
@@ -5084,28 +5085,20 @@ fn stored_transcript_page(
         return Ok(json!({"session_id":session_id,"rows":[],"messages":[],"count":0,
             "next_cursor":null,"reset":false,"subagent_id":subagent_id,"available":false}));
     }
-    let offset = match optional_string(params, "cursor")? {
-        None => 0usize,
-        Some(cursor) => cursor
-            .parse::<usize>()
-            .map_err(|_| RpcError::invalid("cursor was not issued by this read"))?,
+    let scope = transcript_page::Scope {
+        profile: &transcript_page::profile_key(library),
+        session: session_id,
+        view: transcript_page::View::Display,
     };
+    let cursor = optional_string(params, "cursor")?;
     let view = lock(&session.view);
-    let total = message_count(&view.history);
-    if offset > total {
-        return Err(RpcError::invalid("cursor was not issued by this read"));
-    }
-    let end = offset.saturating_add(limit).min(total);
-    let range = if order == "latest" { total - end..total - offset } else { offset..end };
-    let mut rows = transcript_page::project(session_id, &view.history, Some(&view.authority), range);
+    let (mut rows, next_cursor) = transcript_page::stored(
+        &view.history, &view.authority, scope, order == "latest", limit, cursor,
+    ).map_err(RpcError::invalid)?;
     drop(view);
-    if order == "latest" {
-        rows.reverse();
-    }
     for row in &mut rows {
         row["row_kind"] = json!("message");
     }
-    let next_cursor = (end < total).then(|| end.to_string());
     let mut result = json!({"session_id":session_id,"count":rows.len(),
         "next_cursor":next_cursor,"reset":false});
     result["rows"] = Value::Array(rows);

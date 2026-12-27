@@ -196,6 +196,23 @@ pub struct GoUsageWindow {
     pub resets_at: Option<String>,
 }
 
+impl GoUsage {
+    pub(crate) fn from_response(value: &Value) -> Result<Self> {
+        let mut usage: Self = serde_json::from_value(value.get("usage").unwrap_or(value).clone())
+            .context("OpenCode Go returned an invalid usage response")?;
+        for slot in [&mut usage.rolling, &mut usage.weekly, &mut usage.monthly] {
+            let Some(window) = slot else { continue };
+            window.percent = window.percent.filter(|p| (0.0..=100.0).contains(p));
+            window.status = window.status.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            if window.percent.is_none() && window.status.is_none() {
+                *slot = None;
+            }
+        }
+        ensure!(usage != Self::default(), "OpenCode Go returned no usage readings");
+        Ok(usage)
+    }
+}
+
 impl GoUsageWindow {
     pub fn limited(&self) -> bool {
         self.status.as_deref().is_some_and(|status| status.eq_ignore_ascii_case("rate-limited"))
@@ -1558,6 +1575,30 @@ mod opencode_go_catalog_tests {
 #[cfg(test)]
 mod opencode_go_usage_tests {
     use super::*;
+
+    #[test]
+    fn go_usage_distinguishes_missing_readings_from_zero_and_exhaustion() {
+        for value in [
+            json!({}),
+            json!({"usage":{"weekly":{}}}),
+            json!({"rolling":{"status":" ", "percent":-1}}),
+            json!({"monthly":{"resetsAt":"2026-12-01T00:00:00Z"}}),
+        ] {
+            assert!(GoUsage::from_response(&value).is_err());
+        }
+        let usage = GoUsage::from_response(&json!({"usage":{
+            "rolling":{"percent":0},
+            "weekly":{"status":" rate-limited ","percent":101},
+            "monthly":{}
+        }})).unwrap();
+        let rolling = usage.rolling.unwrap();
+        assert_eq!(rolling.percent, Some(0.0));
+        assert!(rolling.status.is_none());
+        let weekly = usage.weekly.unwrap();
+        assert!(weekly.limited());
+        assert_eq!(weekly.percent, None);
+        assert!(usage.monthly.is_none());
+    }
 
     #[tokio::test]
     async fn go_usage_reads_the_three_meters_with_bearer_auth() {

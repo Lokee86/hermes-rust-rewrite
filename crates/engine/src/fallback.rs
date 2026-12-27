@@ -499,7 +499,7 @@ pub(crate) struct Chain {
     primary: Config,
     options: GenerationOptions,
     remaining: std::vec::IntoIter<FallbackProvider>,
-    pooled: bool,
+    pool_size: Option<usize>,
     routing: ProviderRoutingPolicy,
     required: RequiredCapabilities,
     skipped: Vec<String>,
@@ -515,7 +515,7 @@ impl Chain {
             primary,
             options,
             remaining: routes.into_iter(),
-            pooled: false,
+            pool_size: None,
             routing: ProviderRoutingPolicy::default(),
             required: RequiredCapabilities::default(),
             skipped: Vec::new(),
@@ -553,13 +553,24 @@ impl Chain {
     }
 
     pub(crate) fn exhaustion_error(&self, primary: anyhow::Error) -> anyhow::Error {
-        if self.skipped.is_empty() {
+        let skipped = self.skipped.join("; ");
+        if self.pool_size.is_some() {
+            // The turn history stores this error. A refusal can echo private
+            // request details even when every member was tried.
+            let status = crate::provider::error_status(&primary)
+                .map(|code| format!(" after HTTP {code}"))
+                .unwrap_or_default();
+            let summary = format!("No eligible saved credential for this model and profile{status}");
+            return if skipped.is_empty() {
+                anyhow::Error::msg(summary)
+            } else {
+                anyhow::anyhow!("{summary} ({skipped})")
+            };
+        }
+        if skipped.is_empty() {
             return primary;
         }
-        anyhow::anyhow!(
-            "{primary:#}. No eligible fallback route remained ({})",
-            self.skipped.join("; ")
-        )
+        anyhow::anyhow!("{primary:#}. No eligible fallback route remained ({skipped})")
     }
 
     /// Start the resolved primary route, walking this chain when its client cannot be
@@ -601,8 +612,8 @@ impl Chain {
         profile: &Path,
         seen: &mut HashSet<[u8; 32]>,
     ) -> Option<Provider> {
-        if self.pooled {
-            return self.next_member(profile, seen).await;
+        if let Some(size) = self.pool_size {
+            return self.next_member(profile, seen, size).await;
         }
         for route in self.remaining.by_ref() {
             let label = format!("{} ({})", route.model, route.provider);
