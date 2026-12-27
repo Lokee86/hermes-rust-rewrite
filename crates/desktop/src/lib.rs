@@ -1254,6 +1254,37 @@ impl Mercury {
         if self.shortcuts.bindings().action_for_event(event, false).is_some() { return None; }
         Some(focus_order::step(!modifiers.shift()))
     }
+    /// Handle Escape after top-level captures: close tray or usage stats, close an uncovered
+    /// Settings page even when a settings text field captured the key (cancelling an inline gateway
+    /// rename first), or fall back to portal/stop/chat navigation on an unhandled Escape.
+    fn dispatch_escape(&mut self, event: &keyboard::Event, status: iced::event::Status, window: iced::window::Id) -> Option<Task<Message>> {
+        let keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), modifiers, .. } = event else { return None };
+        if self.tray.open { return Some(self.update(Message::Tray(tray::Action::Close))); }
+        if self.usage_stats.dialog { return Some(self.update(Message::UsageStats(usage_stats::Action::Close))); }
+        if matches!(self.screen, Screen::Provider | Screen::Import) {
+            // Keep ignored events out of the global stop/chat fallback as well.
+            if self.webview.window != Some(window) || !modifiers.is_empty() || !self.settings_uncovered() {
+                return None;
+            }
+            if self.screen == Screen::Provider && self.settings_view == settings::View::Gateways && self.connections.is_renaming() {
+                return Some(self.update(Message::Connection(connections::Action::RenameCancel)));
+            }
+            self.settings_navigation_open = false;
+            self.screen = Screen::Chat;
+            self.layout_menu = false;
+            self.attach_menu = false;
+            return Some(widget::operation::focus(COMPOSER_ID));
+        }
+        if status != iced::event::Status::Ignored { return None; }
+        if self.artwork.is_some() && self.screen == Screen::Artifacts
+            && let Some(message) = self.artifacts.portal_key(event) { return Some(self.update(Message::Artifacts(message))); }
+        if self.can_stop() { return Some(self.update(Message::Stop)); }
+        self.settings_navigation_open = false;
+        self.screen = Screen::Chat;
+        self.layout_menu = false;
+        self.attach_menu = false;
+        Some(Task::none())
+    }
     /// A settings page with nothing layered over it.
     fn settings_uncovered(&self) -> bool {
         let covered = [
@@ -1355,18 +1386,14 @@ impl Mercury {
                 }
             };
         }
-        if self.tray.open && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.update(Message::Tray(tray::Action::Close)); }
-        if self.usage_stats.dialog && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.update(Message::UsageStats(usage_stats::Action::Close)); }
-        // The portal Library's open image: Escape steps back, the arrows walk the images.
+        if let Some(task) = self.dispatch_escape(&event, status, window) { return task; }
+        // The portal Library's open image: the arrows walk the images.
         if status == iced::event::Status::Ignored && self.artwork.is_some() && self.screen == Screen::Artifacts
             && let Some(message) = self.artifacts.portal_key(&event) { return self.update(Message::Artifacts(message)); }
-        if status == iced::event::Status::Ignored && let keyboard::Event::KeyPressed { key, modifiers, .. } = event {
-            if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
-                if self.can_stop() { return self.update(Message::Stop); }
-                self.settings_navigation_open = false;
-                self.screen = Screen::Chat; self.layout_menu = false; self.attach_menu = false;
-            }
-            if modifiers.command() && modifiers.shift() && matches!(key.as_ref(), keyboard::Key::Character("k" | "K")) { return self.update(Message::QueueResume); }
+        if status == iced::event::Status::Ignored && let keyboard::Event::KeyPressed { key, modifiers, .. } = event
+            && modifiers.command() && modifiers.shift() && matches!(key.as_ref(), keyboard::Key::Character("k" | "K"))
+        {
+            return self.update(Message::QueueResume);
         }
         Task::none()
     }
