@@ -209,6 +209,20 @@ fn vision_route_states_follow_switch_provider_capability_and_credential() {
 }
 
 #[test]
+fn native_media_permissions_are_independent_of_mcp() {
+    for enabled in [true, false] {
+        let settings = ProfileSettings { media_tools: enabled, web_tools: !enabled, mcp_tools: !enabled, ..Default::default() };
+        for name in ["vision_analyze", "text_to_speech"] {
+            assert_eq!(settings.tool_enabled(name), enabled, "{name}");
+        }
+        let settings = ProfileSettings { mcp_tools: enabled, ..settings };
+        for name in ["web_search", "web_extract"] {
+            assert_eq!(settings.tool_enabled(name), !enabled, "{name}");
+        }
+    }
+}
+
+#[test]
 fn image_route_states_follow_plugin_switch_wire_capability_and_model() {
     let mut settings = ProfileSettings::default();
     let route = fixture_route("m", Protocol::OpenAi, None, None, true, "http://fixture/v1/chat/completions", &[]);
@@ -327,6 +341,13 @@ fn route_capture_records_endpoint_protocol_and_credentials() {
     assert_eq!(invalid.host, "127.0.0.1");
     let portal = Route::from_config(&Config { base_url: "https://inference-api.nousresearch.com/v1".into(), model: "nous/fixture".into(), ..Default::default() });
     assert!(!portal.credentialed || crate::portal::is_available());
+    let codex = Route::from_config(&Config {
+        base_url: "https://chatgpt.com/backend-api/codex".into(),
+        model: "gpt-5.5".into(),
+        api_key: String::new(),
+        ..Default::default()
+    });
+    assert!(codex.credentialed, "a managed account does not require a separate Portal login");
 }
 
 #[test]
@@ -480,11 +501,16 @@ fn extract_reads_plain_text_truncates_and_refuses_non_text() {
             invoke("web_extract", &args, &request(&settings, &route, &context, None), transport),
         )
     };
-    let long = "a".repeat(super::MAX_EXTRACT_CHARS + 10);
+    let exact = "a".repeat(60_000);
+    let transport = Recording::new(vec![Recording::reply(200, "text/plain", exact.clone())]);
+    let page = run(&transport, json!({"url": "https://example.fixture/exact"})).unwrap();
+    assert_eq!(page["content"], exact);
+    let prefix = "a".repeat(59_999);
+    let long = format!("{prefix}界 more");
     let transport = Recording::new(vec![Recording::reply(200, "text/plain", long)]);
     let value = run(&transport, json!({"url": "https://example.fixture/plain"})).unwrap();
     assert_eq!(value["title"], "https://example.fixture/plain");
-    assert!(value["content"].as_str().unwrap().ends_with("\n… (truncated)"));
+    assert_eq!(value["content"], format!("{prefix}\n… (truncated)"));
     let binary = run(&Recording::new(vec![Recording::reply(200, "image/png", PNG.to_vec())]), json!({"url": "https://example.fixture/image.png"})).unwrap_err();
     assert!(format!("{binary:#}").contains("HTML and text"));
     let http = run(&Recording::new(vec![Recording::reply(404, "text/html", "missing")]), json!({"url": "https://example.fixture/missing"})).unwrap_err();

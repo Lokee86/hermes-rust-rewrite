@@ -50,7 +50,7 @@ impl Route {
             .unwrap_or("the configured provider")
             .to_owned();
         let credentialed = credentialed(config, classification.auth_family.clone());
-        let catalog_image_output = catalog_image_output(config);
+        let catalog_image_output = catalog_image_output(crate::models::cached_catalog(config));
         let model = config.model.trim().to_owned();
         let endpoint = client.endpoint().to_string();
         let protocol = client.protocol();
@@ -93,7 +93,7 @@ impl Route {
             protocol: client.protocol(),
             images: classification.images,
             pdf: classification.pdf,
-            catalog_image_output: catalog_image_output(config),
+            catalog_image_output: catalog_image_output(crate::models::cached_catalog(config)),
             credentialed,
             host,
             client: None,
@@ -114,7 +114,7 @@ impl Route {
             protocol: Protocol::OpenAi,
             images: None,
             pdf: None,
-            catalog_image_output: catalog_image_output(config),
+            catalog_image_output: catalog_image_output(crate::models::cached_catalog(config)),
             credentialed: false,
             host,
             client: None,
@@ -177,15 +177,18 @@ pub(crate) fn fixture_route(
     }
 }
 
-fn catalog_image_output(config: &Config) -> BTreeMap<String, Option<bool>> {
-    crate::models::cached_catalog(config)
-        .map(|models| {
-            models
-                .into_iter()
-                .map(|model| (model.id, model.supports_image_output))
-                .collect()
-        })
-        .unwrap_or_default()
+fn catalog_image_output(models: Option<Vec<crate::models::Model>>) -> BTreeMap<String, Option<bool>> {
+    models.into_iter().flatten().map(|model| (model.id, model.supports_image_output)).collect()
+}
+
+#[test]
+fn catalog_image_output_preserves_known_and_unknown_models() {
+    assert!(catalog_image_output(None).is_empty());
+    let entries = [("chat", Some(false)), ("art", Some(true)), ("unknown", None)];
+    let models = entries.map(|(id, supports_image_output)| crate::models::Model {
+        id: id.into(), supports_image_output, ..Default::default()
+    });
+    assert_eq!(catalog_image_output(Some(models.into())), BTreeMap::from(entries.map(|(id, flag)| (id.to_owned(), flag))));
 }
 
 fn credentialed(config: &Config, auth: crate::fallback::AuthFamily) -> bool {

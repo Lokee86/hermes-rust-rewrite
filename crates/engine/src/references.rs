@@ -508,6 +508,14 @@ mod tests {
         assert_eq!(inert("plain text"), "plain text");
         assert_eq!(inert("@staged"), "@\u{2060}staged");
     }
+    #[tokio::test]
+    async fn public_links_refuse_each_credential_or_scheme_violation_before_lookup() {
+        for input in ["ftp://127.0.0.1/", "https://user@127.0.0.1/", "http://:pwd@127.0.0.1/"] {
+            let url = reqwest::Url::parse(input).unwrap();
+            assert_eq!(public_addresses(&url).await.unwrap_err(), "only plain http(s) links are fetched");
+        }
+    }
+
     #[test]
     fn addresses_off_the_public_internet_are_private() {
         for address in ["127.0.0.1", "10.1.2.3", "100.64.0.1", "169.254.169.254", "192.0.0.8", "198.18.0.1", "224.0.0.251", "240.0.0.1",

@@ -145,11 +145,7 @@ async fn extract(args: &Value, transport: &dyn Transport) -> Result<Value> {
         raw
     };
     if content.len() > MAX_EXTRACT_CHARS {
-        let mut cut = MAX_EXTRACT_CHARS;
-        while !content.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        content.truncate(cut);
+        content.truncate(content.floor_char_boundary(MAX_EXTRACT_CHARS));
         content.push_str("\n… (truncated)");
     }
     ensure!(!content.trim().is_empty(), "The page had no readable text");

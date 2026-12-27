@@ -778,7 +778,7 @@ fn check_regular_file(context: &Context, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_text(context: &Context, path: &Path) -> Result<String> {
+fn read_regular_bytes(context: &Context, path: &Path) -> Result<Vec<u8>> {
     check_regular_file(context, path)?;
     let file = context
         .dir
@@ -788,6 +788,11 @@ fn read_text(context: &Context, path: &Path) -> Result<String> {
         file.metadata()?.is_file(),
         "Path changed; expected a regular file"
     );
+    read_bounded(file)
+}
+
+// A regular file can grow between the metadata check and the read.
+fn read_bounded(file: impl std::io::Read) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take((MAX_READ_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -795,6 +800,11 @@ fn read_text(context: &Context, path: &Path) -> Result<String> {
         bytes.len() <= MAX_READ_BYTES,
         "File exceeds the 1 MiB read limit"
     );
+    Ok(bytes)
+}
+
+fn read_text(context: &Context, path: &Path) -> Result<String> {
+    let bytes = read_regular_bytes(context, path)?;
     ensure!(
         !bytes.contains(&0),
         "Binary files are not supported; file contains a NUL byte"
@@ -807,18 +817,7 @@ fn read_text(context: &Context, path: &Path) -> Result<String> {
 /// same confinement and read bound as [`read_text`].
 pub(crate) fn read_attachment(context: &Context, raw: &str) -> Result<Vec<u8>> {
     let path = relative_path(context, raw)?;
-    check_regular_file(context, &path)?;
-    let file = context
-        .dir
-        .open(&path)
-        .with_context(|| format!("Could not read {}", display(&path)))?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "Path changed; expected a regular file"
-    );
-    let mut bytes = Vec::new();
-    file.take((MAX_READ_BYTES + 1) as u64).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX_READ_BYTES, "File exceeds the 1 MiB read limit");
+    let bytes = read_regular_bytes(context, &path)?;
     ensure!(!bytes.is_empty(), "File is empty");
     Ok(bytes)
 }

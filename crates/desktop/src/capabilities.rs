@@ -1106,15 +1106,20 @@ const TOOLSETS: [(&str, &str, &str); 7] = [
     ("mcp_tools", "MCP", "Tools from the connected MCP server."),
 ];
 
-fn toolsets(app: &Mercury) -> Element<'_, Message> {
-    let p = ui::palette(app.dark); let saved = &app.profile_settings.saved;
+fn toolset_specs(image_generation: bool) -> Vec<serde_json::Value> {
     let mut specs = tools::tool_specs();
     specs.extend(
         mercury_engine::media_tools::TOOLS
             .iter()
-            .filter(|name| **name != "image_generate" || cfg!(feature = "image-generation"))
+            .filter(|name| **name != "image_generate" || image_generation)
             .filter_map(|name| mercury_engine::media_tools::spec(name)),
     );
+    specs
+}
+
+fn toolsets(app: &Mercury) -> Element<'_, Message> {
+    let p = ui::palette(app.dark); let saved = &app.profile_settings.saved;
+    let specs = toolset_specs(cfg!(feature = "image-generation"));
     let mut col = column![text(tr("Switch a toolset off to stop Mercury from requesting its tools. Changes apply to the next message.")).size(12).color(p.muted)].spacing(12);
     for (key, title, blurb) in TOOLSETS {
         let on = serde_json::to_value(saved).ok().and_then(|v| v[key].as_bool()).unwrap_or(false);
@@ -1164,6 +1169,18 @@ fn toolsets(app: &Mercury) -> Element<'_, Message> {
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+
+    #[test]
+    fn toolsets_include_native_media_and_only_bundled_image_generation() {
+        for image_generation in [false, true] {
+            let specs = toolset_specs(image_generation);
+            let offered = |name: &str| specs.iter().any(|spec| spec["function"]["name"] == name);
+            for name in ["web_search", "web_extract", "vision_analyze", "text_to_speech"] {
+                assert!(offered(name), "{name}");
+            }
+            assert_eq!(offered("image_generate"), image_generation);
+        }
+    }
 
     #[test]
     fn plugin_install_notice_lists_only_nonempty_counts() {

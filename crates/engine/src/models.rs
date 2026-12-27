@@ -1057,6 +1057,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn catalog_image_output_distinguishes_unknown_from_text_only() {
+        let rows = [
+            serde_json::json!({"id":"unknown"}),
+            serde_json::json!({"id":"text","modalities":{"output":["text"]}}),
+            serde_json::json!({"id":"art","modalities":{"output":["image"]}}),
+            serde_json::json!({"id":"both","modalities":{"output":[" "]}, "architecture":{"output_modalities":["text","image/png"]}}),
+        ];
+        let models = catalog_entries(&rows, &|_, _| None, true).unwrap();
+        let capability = |id: &str| models.iter().find(|m| m.id == id).unwrap().supports_image_output;
+        assert_eq!(capability("unknown"), None);
+        assert_eq!(capability("text"), Some(false));
+        assert_eq!(capability("art"), Some(true));
+        assert_eq!(capability("both"), Some(true));
+    }
+
+    #[test]
     fn explicit_audio_capabilities_override_a_catalog_default_and_survive_a_missing_value() {
         let mut model = Model { supports_audio: Some(true), ..Default::default() };
         let mut metadata = ModelMetadata::from(&model);

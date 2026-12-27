@@ -1,3 +1,10 @@
+#[test]
+fn a_growing_attachment_is_refused_instead_of_silently_truncated() {
+    let bytes = vec![0; super::MAX_READ_BYTES + 1];
+    assert_eq!(super::read_bounded(&bytes[1..]).unwrap().len(), super::MAX_READ_BYTES);
+    assert!(super::read_bounded(bytes.as_slice()).unwrap_err().to_string().contains("1 MiB"));
+}
+
 #[cfg(windows)]
 #[test]
 fn idle_context_allows_deletion_and_refuses_replaced_workspace() {

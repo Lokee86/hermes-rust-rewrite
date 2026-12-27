@@ -540,7 +540,8 @@ fn http_transport_bounds_reads_and_refuses_private_public_links() {
             "/ok",
             get(|| async { ([(axum::http::header::CONTENT_TYPE, "text/plain")], "hello") }),
         )
-        .route("/huge", get(|| async { Body::from(vec![b'x'; super::MAX_REPLY_BYTES + 1]) }))
+        .route("/limit", get(|| async { Body::from(vec![b'x'; 4_194_304]) }))
+        .route("/huge", get(|| async { Body::from(vec![b'x'; 4_194_305]) }))
         .route("/redirect", get(|| async { (StatusCode::FOUND, [("location", "https://example.fixture/")]) })))
         .await;
         let reply = Http.get(format!("{origin}/ok"), Scope::Configured, vec![]).await.unwrap();
@@ -550,6 +551,8 @@ fn http_transport_bounds_reads_and_refuses_private_public_links() {
         assert_eq!(reply.json().unwrap_err().to_string(), "The provider did not answer JSON");
         let redirect = Http.get(format!("{origin}/redirect"), Scope::Configured, vec![]).await.unwrap();
         assert_eq!(redirect.status, 302, "redirects are reported, not followed");
+        let limit = Http.get(format!("{origin}/limit"), Scope::Configured, vec![]).await.unwrap();
+        assert_eq!(limit.body.len(), 4_194_304);
         let huge = Http.get(format!("{origin}/huge"), Scope::Configured, vec![]).await.unwrap_err();
         assert!(format!("{huge:#}").contains("exceeds"));
         let scheme = Http.get("file:///etc/passwd".into(), Scope::Configured, vec![]).await.unwrap_err();
