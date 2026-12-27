@@ -153,7 +153,6 @@ pub(super) fn items(app: &Mercury) -> Vec<Item> {
             || (!query.is_ascii() && tr(description).contains(&query))
     })
         .map(|(name, _, description, _)| Item { name: (*name).into(), description: tr(description).into(), group: "Commands" }).collect();
-    out.retain(|item| crate::billing_plugin::offers(&item.name, crate::billing_plugin::AVAILABLE));
     out.extend(app.slash.catalog.iter().filter(|item| item.name[1..].to_lowercase().starts_with(&query)).cloned());
     if let Some(library) = &app.library && let Ok(status) = mercury_engine::skill_catalog::status(library.root()) {
         let mut skills: Vec<Item> = status.installed.iter().filter(|id| !status.disabled.contains(*id))
@@ -162,6 +161,7 @@ pub(super) fn items(app: &Mercury) -> Vec<Item> {
         skills.sort_by(|a, b| a.name.cmp(&b.name)); skills.truncate(20);
         out.extend(skills);
     }
+    out.retain(|item| crate::billing_plugin::offers(&item.name, app.billing.enabled()));
     out
 }
 
@@ -676,8 +676,9 @@ fn slash_reasoning(app: &mut Mercury, arg: &str) -> Task<Message> {
 
 /// `/usage`, `/subscription` and `/topup` open a page. The last two exist only for Portal billing.
 fn usage_page(app: &mut Mercury, command: &str) -> Task<Message> {
-    if crate::billing_plugin::offers(command, crate::billing_plugin::AVAILABLE) {
-        return app.update(Message::SettingsView(settings::View::usage()));
+    crate::billing::sync(app);
+    if crate::billing_plugin::offers(command, app.billing.enabled()) {
+        return app.update(Message::SettingsView(settings::View::usage(app)));
     }
     app.note(tr(crate::billing_plugin::ABSENT));
     Task::none()

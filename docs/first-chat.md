@@ -91,7 +91,9 @@ Sign in to Nous Portal and open **Settings → Billing** to read the balance, sp
 
 If Portal cannot answer, the page says the balance is unknown. An account or role without billing access gets its own message, and so does a sign-in that Portal no longer accepts. Reopening Settings on Billing checks the current sign-in before showing a balance. A reply for a previous sign-in is discarded.
 
-The Desktop `portal-billing` feature includes this page and the one-time free-tier offer. It is on by default. A build without it makes no billing request and shows neither the page, `/subscription`, `/topup` nor the offer. **Usage** then opens the model settings. Portal sign-in, provider setup and chat work the same in both builds.
+Under **Settings → Providers → Accounts**, turn off **Show Portal billing and free-tier offers** to hide this page, `/subscription`, `/topup`, the one-time offer and the sidebar sign-in prompt for this profile. Mercury stops requesting balances and **Usage** opens model settings. You can still sign in under **Accounts**, set up providers and chat.
+
+Desktop includes the `portal-billing` feature by default. Builds without it omit the switch and behave like a profile with billing turned off.
 
 ## Find your chats
 

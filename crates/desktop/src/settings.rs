@@ -30,14 +30,19 @@ pub(super) enum View {
 }
 
 impl View {
+    fn selected(self, page: Self, importing: bool) -> bool {
+        !importing && self == page
+    }
+
     /// Where Usage leads: account billing, or the model page with its usage meters without the plugin.
-    pub(super) fn usage() -> Self {
-        if super::billing_plugin::AVAILABLE { Self::Billing } else { Self::Models }
+    pub(super) fn usage(app: &Mercury) -> Self {
+        if app.billing.enabled() { Self::Billing } else { Self::Models }
     }
 }
 
 /// The settings button restores the selected page without a SettingsView message.
 pub(super) fn reopen(app: &mut Mercury) -> iced::Task<Message> {
+    super::billing::sync(app);
     app.portal_connected = mercury_engine::portal::is_available();
     if app.settings_view == View::Billing {
         return super::billing::update(app, super::billing::Action::Refresh);
@@ -209,6 +214,13 @@ fn shell(app: &Mercury, width: f32, importing: bool) -> Element<'_, Message> {
         .into()
 }
 
+#[test]
+fn only_the_current_settings_page_is_selected_outside_import() {
+    assert!(View::Billing.selected(View::Billing, false));
+    assert!(!View::Accounts.selected(View::Billing, false));
+    assert!(!View::Billing.selected(View::Billing, true));
+}
+
 #[cfg(test)]
 #[test]
 fn import_is_visible_under_sessions_and_searchable_from_other_settings() {
@@ -245,7 +257,7 @@ fn navigation<'a>(app: &'a Mercury, view: View, importing: bool) -> Element<'a, 
         } else { nav }
     };
     // Section order of SECTIONS + navGroups in settings/index.tsx.
-    nav = push(nav, "cpu", "Model", "models provider", !importing && view == View::Models, false, Message::SettingsView(View::Models));
+    nav = push(nav, "cpu", "Model", "models provider", view.selected(View::Models, importing), false, Message::SettingsView(View::Models));
     for (page, name, glyph, keywords) in [
         (View::Chat, "Chat", "comment", "behavior personality timezone"),
         (View::Appearance, "Appearance", "palette", "display color light dark system theme typeface backdrop font size zoom reopen language"),
@@ -258,24 +270,28 @@ fn navigation<'a>(app: &'a Mercury, view: View, importing: bool) -> Element<'a, 
         (View::Notifications, "Notifications", "bell", "approval needed response ready turn failed mute sounds"),
         #[cfg(feature = "portal-billing")]
         (View::Billing, "Billing", "card", "account credit balance spending payment method"),
-    ] { nav = push(nav, glyph, name, keywords, !importing && view == page, false, Message::SettingsView(page)); }
+    ] {
+        if page != View::Billing || app.billing.enabled() {
+            nav = push(nav, glyph, name, keywords, view.selected(page, importing), false, Message::SettingsView(page));
+        }
+    }
     let providers = matches!(view, View::Accounts | View::ApiKeys | View::CustomEndpoints);
     // While its pages are listed beneath it, the selected page carries the highlight, not the group.
     nav = push(nav, "bolt", "Providers", "accounts api keys custom endpoints", false, false, Message::SettingsView(View::Accounts));
     if providers || !query.is_empty() {
         for (glyph, name, page) in [("account", "Accounts", View::Accounts), ("key", "API keys", View::ApiKeys), ("globe", "Custom Endpoints", View::CustomEndpoints)] {
-            nav = push(nav, glyph, name, "providers", !importing && view == page, true, Message::SettingsView(page));
+            nav = push(nav, glyph, name, "providers", view.selected(page, importing), true, Message::SettingsView(page));
         }
     }
-    nav = push(nav, "globe", "Gateways", "local gateway connection", !importing && view == View::Gateways, false, Message::SettingsView(View::Gateways));
-    nav = push(nav, "account", "Teams", "members roles permissions audit", !importing && view == View::Teams, false, Message::SettingsView(View::Teams));
-    nav = push(nav, "keyboard", "Keyboard Shortcuts", "keybinds hotkeys", !importing && view == View::Shortcuts, false, Message::SettingsView(View::Shortcuts));
-    nav = push(nav, "archive", "Sessions", "archived import", !importing && view == View::Sessions, false, Message::SettingsView(View::Sessions));
+    nav = push(nav, "globe", "Gateways", "local gateway connection", view.selected(View::Gateways, importing), false, Message::SettingsView(View::Gateways));
+    nav = push(nav, "account", "Teams", "members roles permissions audit", view.selected(View::Teams, importing), false, Message::SettingsView(View::Teams));
+    nav = push(nav, "keyboard", "Keyboard Shortcuts", "keybinds hotkeys", view.selected(View::Shortcuts, importing), false, Message::SettingsView(View::Shortcuts));
+    nav = push(nav, "archive", "Sessions", "archived import", view.selected(View::Sessions, importing), false, Message::SettingsView(View::Sessions));
     if importing || view == View::Sessions || !query.is_empty() {
         nav = push(nav, "archive", "Import", "sessions", importing, true, Message::Navigate(Screen::Import));
     }
-    nav = push(nav, "archive", "Backup", "export restore data transfer", !importing && view == View::Backup, false, Message::SettingsView(View::Backup));
-    nav = push(nav, "info", "About", "version updates", !importing && view == View::About, false, Message::SettingsView(View::About));
+    nav = push(nav, "archive", "Backup", "export restore data transfer", view.selected(View::Backup, importing), false, Message::SettingsView(View::Backup));
+    nav = push(nav, "info", "About", "version updates", view.selected(View::About, importing), false, Message::SettingsView(View::About));
     let search = row![
         icon("search", 14.0, p.muted),
         text_input(tr("Search settings..."), &app.settings_query).id(SEARCH_INPUT).on_input(Message::SettingsSearch).size(13).padding([6, 0])
@@ -471,6 +487,15 @@ fn accounts(app: &Mercury) -> Element<'_, Message> {
         );
     }
     content = content.push(Space::new().height(10));
+    #[cfg(feature = "portal-billing")]
+    if app.library.is_some() {
+        content = content.push(card_row(
+            tr("Show Portal billing and free-tier offers"),
+            tr("Show your balance, billing shortcuts and free-tier sign-in prompts in this profile."),
+            switch(app.billing.enabled(), |on| Message::Billing(super::billing::Action::SetEnabled(on)), app.dark),
+            app.dark,
+        ));
+    }
     content = content.push(super::accounts::view(app));
     if connected {
         content=content.push(button(text(if app.models.disconnecting {tr("Disconnecting…")} else {tr("Disconnect Nous Portal")}).size(12)).on_press_maybe((!app.running && !app.models.disconnecting).then_some(Message::Models(super::models::Action::Disconnect))).padding([7,10]).style(button::text));
