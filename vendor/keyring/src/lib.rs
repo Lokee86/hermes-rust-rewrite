@@ -568,10 +568,7 @@ mod tests {
         let out_pass = entry
             .get_password()
             .unwrap_or_else(|err| panic!("Can't get password for {case}: {err:?}"));
-        assert_eq!(
-            in_pass, out_pass,
-            "Passwords don't match for {case}: set='{in_pass}', get='{out_pass}'",
-        );
+        assert!(in_pass == out_pass, "Passwords don't match for {case}");
         entry
             .delete_credential()
             .unwrap_or_else(|err| panic!("Can't delete password for {case}: {err:?}"));
@@ -590,10 +587,7 @@ mod tests {
         let out_secret = entry
             .get_secret()
             .unwrap_or_else(|err| panic!("Can't get secret for {case}: {err:?}"));
-        assert_eq!(
-            in_secret, &out_secret,
-            "Passwords don't match for {case}: set='{in_secret:?}', get='{out_secret:?}'",
-        );
+        assert!(in_secret == out_secret, "Secrets don't match for {case}");
         entry
             .delete_credential()
             .unwrap_or_else(|err| panic!("Can't delete password for {case}: {err:?}"));
@@ -631,10 +625,10 @@ mod tests {
         F: Fn(&str, &str) -> Entry,
     {
         let name = generate_random_string();
-        let in_pass = "doesn't matter";
-        test_round_trip("empty user", &f(&name, ""), in_pass);
-        test_round_trip("empty service", &f("", &name), in_pass);
-        test_round_trip("empty service & user", &f("", ""), in_pass);
+        let in_pass = generate_random_string();
+        test_round_trip("empty user", &f(&name, ""), &in_pass);
+        test_round_trip("empty service", &f("", &name), &in_pass);
+        test_round_trip("empty service & user", &f("", ""), &in_pass);
     }
 
     pub fn test_missing_entry<F>(f: F)
@@ -655,7 +649,7 @@ mod tests {
     {
         let name = generate_random_string();
         let entry = f(&name, &name);
-        test_round_trip("empty password", &entry, "");
+        test_round_trip("empty password", &entry, &generate_random_string_of_len(0));
     }
 
     pub fn test_round_trip_ascii_password<F>(f: F)
@@ -664,7 +658,7 @@ mod tests {
     {
         let name = generate_random_string();
         let entry = f(&name, &name);
-        test_round_trip("ascii password", &entry, "test ascii password");
+        test_round_trip("ascii password", &entry, &generate_random_string());
     }
 
     pub fn test_round_trip_non_ascii_password<F>(f: F)
@@ -673,7 +667,7 @@ mod tests {
     {
         let name = generate_random_string();
         let entry = f(&name, &name);
-        test_round_trip("non-ascii password", &entry, "このきれいな花は桜です");
+        test_round_trip("non-ascii password", &entry, &format!("桜{}", generate_random_string()));
     }
 
     pub fn test_round_trip_random_secret<F>(f: F)
@@ -692,11 +686,11 @@ mod tests {
     {
         let name = generate_random_string();
         let entry = f(&name, &name);
-        test_round_trip("initial ascii password", &entry, "test ascii password");
+        test_round_trip("initial ascii password", &entry, &generate_random_string());
         test_round_trip(
             "updated non-ascii password",
             &entry,
-            "このきれいな花は桜です",
+            &format!("桜{}", generate_random_string()),
         );
     }
 
@@ -718,7 +712,7 @@ mod tests {
         );
         // create the credential and test again
         entry
-            .set_password("test password for attributes")
+            .set_password(&generate_random_string())
             .unwrap_or_else(|err| panic!("Can't set password for attribute test: {err:?}"));
         match entry.get_attributes() {
             Err(err) => panic!("Couldn't get attributes: {err:?}"),

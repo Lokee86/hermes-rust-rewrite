@@ -111,8 +111,8 @@ mod tests {
         for bytes in [b"\x80".to_vec(), b"\xbf".to_vec(), b"\xed\xa0\xa0".to_vec()] {
             match decode_password(bytes.clone()) {
                 Err(Error::BadEncoding(str)) => assert_eq!(str, bytes),
-                Err(other) => panic!("Bad password ({bytes:?}) decode gave wrong error: {other}"),
-                Ok(s) => panic!("Bad password ({bytes:?}) decode gave results: {s:?}"),
+                Err(_) => panic!("Password decoding returned the wrong error"),
+                Ok(_) => panic!("Invalid password encoding accepted"),
             }
         }
     }

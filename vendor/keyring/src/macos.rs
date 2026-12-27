@@ -346,7 +346,7 @@ mod tests {
             "Platform credential shouldn't exist yet!"
         );
         entry
-            .set_password("test get_credential")
+            .set_password(&generate_random_string())
             .expect("Can't set password for get_credential");
         assert!(credential.get_credential().is_ok());
         entry

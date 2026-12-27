@@ -570,8 +570,8 @@ mod tests {
             let credential = make_platform_credential(bytes);
             match extract_password(&credential) {
                 Err(ErrorCode::BadEncoding(str)) => assert_eq!(&str, bytes),
-                Err(other) => panic!("Bad password ({bytes:?}) decode gave wrong error: {other}"),
-                Ok(s) => panic!("Bad password ({bytes:?}) decode gave results: {s:?}"),
+                Err(_) => panic!("Password decoding returned the wrong error"),
+                Ok(_) => panic!("Invalid password encoding accepted"),
             }
         }
     }
@@ -716,7 +716,7 @@ mod tests {
         );
         // create the credential and test again
         entry
-            .set_password("test password for attributes")
+            .set_password(&generate_random_string())
             .unwrap_or_else(|err| panic!("Can't set password for attribute test: {err:?}"));
         let out_map = entry
             .get_attributes()
@@ -749,9 +749,9 @@ mod tests {
     fn test_get_credential() {
         let name = generate_random_string();
         let entry = entry_new(&name, &name);
-        let password = "test get password";
+        let password = generate_random_string();
         entry
-            .set_password(password)
+            .set_password(&password)
             .expect("Can't set test get password");
         let credential: &WinCredential = entry
             .get_credential()

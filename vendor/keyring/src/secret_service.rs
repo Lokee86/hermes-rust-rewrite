@@ -672,7 +672,7 @@ mod tests {
         let name = generate_random_string();
         let entry = entry_new(&name, &name);
         entry
-            .set_password("test get credential")
+            .set_password(&generate_random_string())
             .expect("Can't set password for get_credential");
         let credential: &SsCredential = entry
             .get_credential()
@@ -718,7 +718,7 @@ mod tests {
         );
         // create the credential and test again
         entry
-            .set_password("test password for attributes")
+            .set_password(&generate_random_string())
             .unwrap_or_else(|err| panic!("Can't set password for attribute test: {err:?}"));
         let out_map = entry
             .get_attributes()
@@ -762,14 +762,14 @@ mod tests {
         let credential = SsCredential::new_with_target(Some(&name), &name, &name)
             .expect("Can't create credential for new collection");
         let entry = Entry::new_with_credential(Box::new(credential));
-        let password = "password in new collection";
+        let password = generate_random_string();
         entry
-            .set_password(password)
+            .set_password(&password)
             .expect("Can't set password for new collection entry");
         let actual = entry
             .get_password()
             .expect("Can't get password for new collection entry");
-        assert_eq!(actual, password);
+        assert!(actual == password);
         entry
             .delete_credential()
             .expect("Couldn't delete password for new collection entry");
@@ -789,30 +789,30 @@ mod tests {
             .expect("Can't create credential2 with new collection");
         let entry2 = Entry::new_with_credential(Box::new(credential2));
         let entry3 = Entry::new(&name1, &name1).expect("Can't create entry in default collection");
-        let password1 = "password for collection 1";
-        let password2 = "password for collection 2";
-        let password3 = "password for default collection";
+        let password1 = generate_random_string();
+        let password2 = generate_random_string();
+        let password3 = generate_random_string();
         entry1
-            .set_password(password1)
+            .set_password(&password1)
             .expect("Can't set password for collection 1");
         entry2
-            .set_password(password2)
+            .set_password(&password2)
             .expect("Can't set password for collection 2");
         entry3
-            .set_password(password3)
+            .set_password(&password3)
             .expect("Can't set password for default collection");
         let actual1 = entry1
             .get_password()
             .expect("Can't get password for collection 1");
-        assert_eq!(actual1, password1);
+        assert!(actual1 == password1);
         let actual2 = entry2
             .get_password()
             .expect("Can't get password for collection 2");
-        assert_eq!(actual2, password2);
+        assert!(actual2 == password2);
         let actual3 = entry3
             .get_password()
             .expect("Can't get password for default collection");
-        assert_eq!(actual3, password3);
+        assert!(actual3 == password3);
         entry1
             .delete_credential()
             .expect("Couldn't delete password for collection 1");
@@ -832,12 +832,12 @@ mod tests {
     #[test]
     fn test_legacy_entry() {
         let name = generate_random_string();
-        let pw = "test password";
+        let pw = generate_random_string();
         let v3_entry = Entry::new(&name, &name).expect("Can't create v3 entry");
         let _ = v3_entry.get_password().expect_err("Found v3 entry");
-        create_v1_entry(&name, pw);
+        create_v1_entry(&name, &pw);
         let password = v3_entry.get_password().expect("Can't find v1 entry");
-        assert_eq!(password, pw);
+        assert!(password == pw);
         v3_entry.delete_credential().expect("Can't delete v1 entry");
         let _ = v3_entry
             .get_password()

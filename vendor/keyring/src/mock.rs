@@ -293,7 +293,7 @@ mod tests {
     fn test_set_error() {
         let name = generate_random_string();
         let entry = entry_new(&name, &name);
-        let password = "test ascii password";
+        let password = generate_random_string();
         let mock: &MockCredential = entry
             .inner
             .as_any()
@@ -304,11 +304,11 @@ mod tests {
             "is an error".to_string(),
         ));
         assert!(
-            matches!(entry.set_password(password), Err(Error::Invalid(_, _))),
+            matches!(entry.set_password(&password), Err(Error::Invalid(_, _))),
             "set: No error"
         );
         entry
-            .set_password(password)
+            .set_password(&password)
             .expect("set: Error not cleared");
         mock.set_error(Error::NoEntry);
         assert!(
@@ -316,10 +316,7 @@ mod tests {
             "get: No error"
         );
         let stored_password = entry.get_password().expect("get: Error not cleared");
-        assert_eq!(
-            stored_password, password,
-            "Retrieved and set ascii passwords don't match"
-        );
+        assert!(stored_password == password, "ASCII passwords don't match");
         mock.set_error(Error::TooLong("mock".to_string(), 3));
         assert!(
             matches!(entry.delete_credential(), Err(Error::TooLong(_, 3))),

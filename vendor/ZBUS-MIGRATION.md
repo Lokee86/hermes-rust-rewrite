@@ -11,8 +11,9 @@ consumers while their upstream dependency constraints catch up.
   The Linux preferences backend uses Variant and OwnedVariant with the proxy
   feature, following [mundy#31](https://github.com/tautropfli/mundy/pull/31).
 - Reliquary uses [keyring 3.6.3](https://crates.io/crates/keyring/3.6.3)
-  (MIT or Apache-2.0). Only trailing spaces in two doc comments have
-  changed in its Rust source. The manifest selects
+  (MIT or Apache-2.0). Its production Rust code is unchanged. Tests use generated credentials,
+  preserve empty and non-ASCII cases and omit credential values from failure
+  messages. The manifest selects
   secret-service 6 and zbus 6.9. Both patches map the existing async-io feature
   to the default zbus runtime.
 

@@ -233,7 +233,7 @@ mod tests {
     fn test_empty_password() {
         let entry = entry_new("empty password service", "empty password user");
         assert!(
-            matches!(entry.set_password(""), Err(Error::Invalid(_, _))),
+            matches!(entry.set_password(&crate::tests::generate_random_string_of_len(0)), Err(Error::Invalid(_, _))),
             "Able to set empty password"
         );
     }

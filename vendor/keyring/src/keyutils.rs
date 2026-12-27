@@ -384,7 +384,7 @@ mod tests {
     fn test_empty_password() {
         let entry = entry_new("empty password service", "empty password user");
         assert!(
-            matches!(entry.set_password(""), Err(Error::Invalid(_, _))),
+            matches!(entry.set_password(&crate::tests::generate_random_string_of_len(0)), Err(Error::Invalid(_, _))),
             "Able to set empty password"
         );
     }
@@ -427,7 +427,7 @@ mod tests {
             "Platform credential shouldn't exist yet!"
         );
         entry
-            .set_password("test get_credential")
+            .set_password(&generate_random_string())
             .expect("Can't set password for get_credential");
         assert!(credential.get_credential().is_ok());
         entry
