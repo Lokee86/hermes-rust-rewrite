@@ -250,7 +250,10 @@ pub fn save_remote(root: &Path, config: &RemoteConfig) -> Result<()> {
 /// Read the installed remote configuration, when a management plugin wrote one.
 pub fn load_remote(root: &Path) -> Result<Option<RemoteConfig>> {
     match fs::read_to_string(root.join(REMOTE_DOCUMENT)) {
-        Ok(text) => Ok(Some(serde_json::from_str(&text).context("Could not read the remote configuration")?)),
+        // A type mismatch can put the original private value into a serde error.
+        Ok(text) => serde_json::from_str(&text).map(Some).map_err(|error| {
+            anyhow::anyhow!("Could not read the remote configuration at line {}, column {}", error.line(), error.column())
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).context("Could not read the remote configuration"),
     }

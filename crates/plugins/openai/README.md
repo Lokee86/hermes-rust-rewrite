@@ -54,6 +54,7 @@ Send `POST /v1/responses` with `input` as text or a list of messages. Supported 
 
 - `GET /v1/responses/{id}` returns the current receipt projection. Add `?stream=true` for a fresh observer. The ID only works for an adapter-owned Responses admission retained by the original profile.
 - `POST /v1/responses/{id}/cancel` stops that background admission. A queued cancellation or an acknowledged interruption yields `cancelled`. An unknown execution outcome yields `failed`. Reusing a settled ID never cancels a later turn.
+- When a background turn is cancelled, its stream ends with `response.incomplete` and `response.status` set to `cancelled`. A failed turn ends with `response.failed` and `response.status` set to `failed`. Discard any partial text in either case. A new observer or a retry with the same key returns the stored outcome, including after a gateway restart.
 - Chat and foreground Responses decline tools requiring approval. Background Responses can wait for the operator. Filter and approve the exact request through the gateway’s [native HTTP controls](../../gateway/README.md#http-runs). The JSON `mercury` field provides `session_id` and `admission_id`. On a stream, use the `X-Hermes-Session-Id` and `X-Mercury-Admission-Id` headers. The server runs approved tools in the session workspace. Completed Responses show paired tool items with redacted arguments and outputs.
 
 For SDK clients, use the listener’s `/v1` base URL, its profile token and a model returned by discovery. The gateway keeps ownership of the model route and tool policy.

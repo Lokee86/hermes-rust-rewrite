@@ -7,6 +7,9 @@ use super::{credential_files, messaging::Message};
 use crate::appearance::text;
 use iced::{Alignment, Border, Color, Element, Fill, Padding, widget::{Space, button, column, container, row, rule, scrollable, text_input}};
 use mercury_engine::secret;
+use mercury_library::MessagingPackageStatus;
+use iced::Task;
+use std::sync::Arc;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::LazyLock};
 
@@ -33,12 +36,21 @@ pub(super) static CATALOG: LazyLock<Vec<Platform>> = LazyLock::new(|| {
 struct Saved { enabled: BTreeSet<String>, values: BTreeMap<String, BTreeMap<String, String>> }
 
 #[derive(Clone, Debug)]
-pub(super) enum Action { Select(String), Field(String, String), Save, Toggle }
+pub(super) enum Action {
+    Select(String), Field(String, String), Save, Toggle,
+    PackageChecked(Arc<()>, Option<MessagingPackageStatus>),
+}
+
+enum Review {
+    Checking(Arc<()>),
+    Finished(Option<MessagingPackageStatus>),
+}
 
 #[derive(Default)]
 pub(super) struct State {
     pub selected: Option<String>, saved: Saved, secrets: BTreeMap<String, BTreeSet<String>>,
     draft: BTreeMap<String, String>, dirty: bool, note: Option<Result<String, String>>, root: Option<PathBuf>,
+    review: Option<Review>,
 }
 
 fn values_path(root: &Path) -> PathBuf { root.join("messaging-platforms.json") }
@@ -90,6 +102,7 @@ fn migrate_secrets(root: &Path) -> Result<Secrets, String> {
 
 impl State {
     pub fn load(&mut self, root: &Path) {
+        self.review = None;
         self.root = Some(root.to_owned());
         self.saved = read_json(&values_path(root)).unwrap_or_default();
         let secrets = migrate_secrets(root).or_else(|_| read_json(&secrets_path(root))).unwrap_or_default();
@@ -144,19 +157,80 @@ impl State {
         self.draft.clear(); self.dirty = false;
         Ok(())
     }
-    pub fn update(&mut self, action: Action) {
+    pub fn deselect(&mut self) {
+        self.selected = None;
+        self.review = None;
+        self.draft.clear();
+        self.dirty = false;
+        self.note = None;
+    }
+
+    pub fn check_package(&mut self) -> Task<Message> {
+        let Some(key) = self.platform().and_then(|p| MessagingPackageStatus::package_key(&p.id)) else {
+            return Task::none();
+        };
+        let Some(root) = self.root.clone() else {
+            self.review = Some(Review::Finished(None));
+            return Task::none();
+        };
+        // A fresh token also distinguishes two visits to the same row after
+        // switching profiles. Results carry no path or installation data.
+        let request = Arc::new(());
+        self.review = Some(Review::Checking(request.clone()));
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || MessagingPackageStatus::inspect(&root, key))
+                    .await.ok().flatten()
+            },
+            move |status| Message::Platform(Action::PackageChecked(request.clone(), status)),
+        )
+    }
+
+    pub fn update(&mut self, action: Action) -> Task<Message> {
         match action {
-            Action::Select(id) => { self.selected = Some(id); self.draft.clear(); self.dirty = false; self.note = None; }
-            _ if self.platform().is_some_and(|p| p.notice.is_some()) => return,
+            Action::Select(id) => {
+                if self.selected.as_ref() == Some(&id) && matches!(self.review, Some(Review::Checking(_))) {
+                    return Task::none();
+                }
+                self.deselect();
+                self.selected = Some(id);
+                return self.check_package();
+            }
+            Action::PackageChecked(request, status) => {
+                if matches!(&self.review, Some(Review::Checking(active)) if Arc::ptr_eq(active, &request)) {
+                    self.review = Some(Review::Finished(status));
+                }
+            }
+            _ if self.platform().is_some_and(|p| p.notice.is_some()) => return Task::none(),
             Action::Field(name, value) => { self.draft.insert(name, value); self.dirty = true; self.note = None; }
             Action::Save => self.note = Some(self.persist(None).map(|_| tr("Saved.").into())),
-            Action::Toggle => {
-                let Some(platform) = self.platform() else { return };
-                if self.dirty && let Err(e) = self.persist(None) { self.note = Some(Err(e)); return; }
-                if !self.configured(platform) { self.note = Some(Err(tr("Fill in the required fields first.").into())); return; }
-                let on = !self.saved.enabled.contains(&platform.id);
-                self.note = Some(self.persist(Some(on)).map(|_| if on { tr("Settings saved. This channel needs a running adapter before it can reply.").into() } else { tr("Disabled.").into() }));
-            }
+            Action::Toggle => self.toggle(),
+        }
+        Task::none()
+    }
+
+    fn toggle(&mut self) {
+        let Some(platform) = self.platform() else { return };
+        if self.dirty && let Err(e) = self.persist(None) { self.note = Some(Err(e)); return; }
+        if !self.configured(platform) { self.note = Some(Err(tr("Fill in the required fields first.").into())); return; }
+        let on = !self.saved.enabled.contains(&platform.id);
+        self.note = Some(self.persist(Some(on)).map(|_| if on { tr("Settings saved. This channel needs a running adapter before it can reply.").into() } else { tr("Disabled.").into() }));
+    }
+}
+
+impl Review {
+    fn label(&self) -> &'static str {
+        use MessagingPackageStatus::*;
+        match self {
+            Self::Checking(_) => tr("Checking package…"),
+            Self::Finished(None) => tr("Could not check this profile’s package."),
+            Self::Finished(Some(CatalogError | AmbiguousCatalog)) => tr("Cannot verify the catalog. Refresh it before reviewing this package."),
+            Self::Finished(Some(Unavailable)) => tr("Package unavailable in this profile’s catalog."),
+            Self::Finished(Some(IndexError | DuplicateInstall)) => tr("Cannot verify the installed package. Check this profile’s plugin index."),
+            Self::Finished(Some(Missing)) => tr("Package not installed in this profile."),
+            Self::Finished(Some(Unverified)) => tr("Check the package source, installed files and profile policy."),
+            Self::Finished(Some(Enabled)) => tr("Package enabled. Messaging remains inactive."),
+            Self::Finished(Some(Disabled)) => tr("Package installed and disabled. Messaging remains inactive."),
         }
     }
 }
@@ -204,6 +278,13 @@ pub(super) fn detail<'a>(state: &'a State, dark: bool) -> Element<'a, Message> {
         text(tr(&platform.description)).size(12).color(p.muted),
     ].spacing(14);
     if platform.notice.is_some() {
+        if let Some(review) = &state.review {
+            body = body.push(text(review.label()).size(13).color(p.foreground));
+            if matches!(review, Review::Finished(_)) {
+                body = body.push(button(text(tr("Check package again")).size(12))
+                    .style(button::text).on_press(Message::Platform(Action::Select(platform.id.clone()))));
+            }
+        }
         return scrollable(container(body).padding(20).max_width(720).width(Fill)).height(Fill).into();
     }
     if let Some(guide) = platform.fields.iter().find(|f| !f.url.is_empty()) {
@@ -243,6 +324,119 @@ pub(super) fn detail<'a>(state: &'a State, dark: bool) -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn result(task: Task<Message>) -> Action {
+        use iced::futures::StreamExt;
+        let mut actions = iced_runtime::task::into_stream(task).expect("a package check");
+        let Some(iced_runtime::Action::Output(Message::Platform(action))) = actions.next().await else {
+            panic!("expected package evidence");
+        };
+        action
+    }
+
+    #[tokio::test]
+    async fn selecting_a_package_during_startup_keeps_both_loading_tasks() {
+        use iced::futures::StreamExt;
+        let home = tempfile::tempdir().unwrap();
+        let library = mercury_library::Library::open(home.path()).unwrap();
+        let mut messaging = crate::messaging::Messaging::default();
+        let select = Message::Platform(Action::Select("weixin".into()));
+        let (task, _) = messaging.update(select.clone(), Some(library.clone()), None);
+        let (repeated, _) = messaging.update(select, Some(library.clone()), None);
+        assert_eq!(repeated.units(), 0, "selecting the pending row must not schedule a second lookup");
+        let mut stream = iced_runtime::task::into_stream(task).unwrap();
+        let mut loaded = false;
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(message) = action {
+                loaded |= matches!(message, Message::Loaded(_, Ok(_)));
+                let _ = messaging.update(message, Some(library.clone()), None);
+            }
+        }
+        assert!(loaded, "selecting an entry must not drop the Telegram settings load");
+        assert!(matches!(messaging.platforms.review, Some(Review::Finished(Some(MessagingPackageStatus::Missing)))));
+
+        let (reload, _) = messaging.update(Message::Reload, Some(library.clone()), None);
+        assert_eq!(reload.units(), 2, "reload must refresh Telegram and the selected package");
+        assert!(matches!(messaging.platforms.review, Some(Review::Checking(_))));
+        let _ = messaging.update(Message::SelectTelegram, Some(library.clone()), None);
+        assert!(messaging.platforms.selected.is_none());
+        assert!(messaging.platforms.review.is_none());
+        let mut stream = iced_runtime::task::into_stream(reload).unwrap();
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(message) = action {
+                let _ = messaging.update(message, Some(library.clone()), None);
+            }
+        }
+        assert!(messaging.platforms.review.is_none(), "a late result must not reopen the row");
+    }
+
+    #[tokio::test]
+    async fn catalog_rows_check_only_the_selected_profile_without_connecting() {
+        let home = tempfile::tempdir().unwrap();
+        let mut state = State::default();
+        state.load(home.path());
+        for id in ["feishu", "weixin", "qqbot"] {
+            let task = state.update(Action::Select(id.into()));
+            assert!(matches!(state.review, Some(Review::Checking(_))));
+            let _ = state.update(result(task).await);
+            let texts = crate::interaction_tests::element_texts(detail(&state, false).map(crate::Message::Messaging));
+            assert!(texts.iter().any(|text| text == "Package not installed in this profile."), "{id}");
+            assert!(texts.iter().any(|text| text == "Check package again"));
+            assert!(!texts.iter().any(|text| matches!(text.as_str(), "Save changes" | "Enable" | "Disable")));
+            assert!(!state.enabled(state.platform().unwrap()));
+        }
+        assert!(!home.path().join("plugins").exists());
+        assert!(!values_path(home.path()).exists());
+        assert!(!secrets_path(home.path()).exists());
+        for id in ["dingtalk", "wecom", "yuanbao", "discord"] {
+            let task = state.update(Action::Select(id.into()));
+            assert!(iced_runtime::task::into_stream(task).is_none());
+            assert!(state.review.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_package_check_cannot_replace_a_new_profile_or_selection() {
+        let first = tempfile::tempdir().unwrap();
+        let next = tempfile::tempdir().unwrap();
+        let mut state = State::default();
+        state.load(first.path());
+        let old = state.update(Action::Select("feishu".into()));
+        std::fs::create_dir(next.path().join("plugins")).unwrap();
+        std::fs::write(next.path().join("plugins/installed.json"), "private-broken-index").unwrap();
+        state.load(next.path());
+        let current = state.check_package();
+        let _ = state.update(result(old).await);
+        assert!(matches!(state.review, Some(Review::Checking(_))));
+        let _ = state.update(result(current).await);
+        assert!(matches!(state.review, Some(Review::Finished(Some(MessagingPackageStatus::IndexError)))));
+        let texts = crate::interaction_tests::element_texts(detail(&state, true).map(crate::Message::Messaging));
+        assert!(texts.iter().any(|s| s.contains("plugin index")));
+        assert!(!texts.iter().any(|s| s.contains("private-broken-index")));
+
+        let previous = state.update(Action::Select("weixin".into()));
+        let fresh = state.update(Action::Select("qqbot".into()));
+        let _ = state.update(result(previous).await);
+        assert!(matches!(state.review, Some(Review::Checking(_))));
+        state.deselect();
+        let _ = state.update(result(fresh).await);
+        assert!(state.review.is_none());
+    }
+
+    #[test]
+    fn an_enabled_package_never_marks_messaging_as_live() {
+        let mut state = State::default();
+        for (status, expected) in [(MessagingPackageStatus::Enabled, "Package enabled."),
+                                   (MessagingPackageStatus::Disabled, "Package installed and disabled.")] {
+            let _ = state.update(Action::Select("feishu".into()));
+            state.review = Some(Review::Finished(Some(status)));
+            let texts = crate::interaction_tests::element_texts(detail(&state, false).map(crate::Message::Messaging));
+            assert!(texts.contains(&format!("{expected} Messaging remains inactive.")));
+            assert!(!state.enabled(state.platform().unwrap()));
+            assert!(!state.configured(state.platform().unwrap()));
+        }
+    }
+
     #[test]
     fn startup_reads_secrets_after_a_concurrent_replacement() {
         use std::{sync::mpsc, time::Duration};
@@ -278,8 +472,8 @@ mod tests {
         std::fs::write(values_path(dir.path()), b"{").unwrap();
         let mut state = State::default();
         state.load(dir.path());
-        state.update(Action::Select("discord".into()));
-        state.update(Action::Save);
+        let _ = state.update(Action::Select("discord".into()));
+        let _ = state.update(Action::Save);
         let error = state.note.clone().unwrap().unwrap_err();
         assert!(error.contains("messaging-platforms.json is damaged"), "{error}");
         assert_eq!(std::fs::read(values_path(dir.path())).unwrap(), b"{");
@@ -311,7 +505,7 @@ mod tests {
         for query in [" sms ", "短信", "SMS (Twilio)"] {
             assert_eq!(rail_rows(&state, query, crate::ui::palette(false)).len(), 1);
         }
-        state.update(Action::Select("sms".into()));
+        let _ = state.update(Action::Select("sms".into()));
         let sms = state.platform().unwrap();
         let token = sms.fields.iter().find(|f| f.name == "TWILIO_AUTH_TOKEN").unwrap();
         let account = sms.fields.iter().find(|f| f.name == "TWILIO_ACCOUNT_SID").unwrap();
@@ -339,7 +533,7 @@ mod tests {
             for id in ids {
                 write_json(&values, &serde_json::json!({"enabled":[id],"values":{(id):{"old":"keep"}}})).unwrap();
                 state.load(dir.path());
-                state.update(Action::Select(id.into()));
+                let _ = state.update(Action::Select(id.into()));
                 let platform = state.platform().unwrap();
                 assert_eq!(rail_rows(&state, id, crate::ui::palette(false)).len(), 1);
                 let texts = crate::interaction_tests::element_texts(detail(&state, false).map(crate::Message::Messaging));
@@ -350,9 +544,9 @@ mod tests {
                 assert!(!state.enabled(platform));
                 assert!(!state.configured(platform));
                 let before = std::fs::read(&values).unwrap();
-                state.update(Action::Field("old".into(), "replace".into()));
-                state.update(Action::Save);
-                state.update(Action::Toggle);
+                let _ = state.update(Action::Field("old".into(), "replace".into()));
+                let _ = state.update(Action::Save);
+                let _ = state.update(Action::Toggle);
                 assert!(state.draft.is_empty() && !state.dirty && state.note.is_none());
                 assert_eq!(std::fs::read(&values).unwrap(), before);
                 assert!(!secrets.exists());
@@ -365,20 +559,20 @@ mod tests {
         assert!(CATALOG.len() >= 25 && CATALOG.iter().any(|p| p.id == "discord") && CATALOG.iter().any(|p| p.id == "slack"));
         let dir = tempfile::tempdir().unwrap();
         let mut state = State::default(); state.load(dir.path());
-        state.update(Action::Select("discord".into()));
-        state.update(Action::Toggle);
+        let _ = state.update(Action::Select("discord".into()));
+        let _ = state.update(Action::Toggle);
         let discord = state.platform().unwrap();
         assert!(!state.enabled(discord), "cannot enable without the required token");
         assert_eq!(status_label(&state, discord), "Needs setup");
-        state.update(Action::Field("DISCORD_BOT_TOKEN".into(), "secret-token".into()));
-        state.update(Action::Toggle);
+        let _ = state.update(Action::Field("DISCORD_BOT_TOKEN".into(), "secret-token".into()));
+        let _ = state.update(Action::Toggle);
         assert!(state.enabled(discord));
         assert_eq!(status_label(&state, discord), "Enabled · not run here");
         assert!(!std::fs::read_to_string(dir.path().join("messaging-platforms.json")).unwrap().contains("secret-token"));
         let mut reopened = State::default(); reopened.load(dir.path());
         assert!(reopened.enabled(discord) && reopened.configured(discord));
-        reopened.update(Action::Select("discord".into()));
-        reopened.update(Action::Toggle);
+        let _ = reopened.update(Action::Select("discord".into()));
+        let _ = reopened.update(Action::Toggle);
         assert_eq!(status_label(&reopened, discord), "Ready");
     }
 }

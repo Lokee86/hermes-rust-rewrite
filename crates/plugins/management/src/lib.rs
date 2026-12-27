@@ -15,11 +15,15 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
 /// The feed format this plugin reads.
 pub const FEED_VERSION: u32 = 1;
+
+/// Maximum size of a decoded fleet document, matching the plugin catalog.
+const MAX_FEED_BYTES: usize = 16 * 1024 * 1024;
 
 /// A fleet feed: the distributions it offers and the pins its services apply.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -97,8 +101,23 @@ impl Fetch for Https {
             .map_err(reqwest::Error::without_url)
             .with_context(|| format!("Could not read the management feed at {origin}"))?;
         ensure!(response.status().is_success(), "The management feed at {origin} answered {}", response.status().as_u16());
-        response.text().map_err(reqwest::Error::without_url).context("Could not read the management feed body")
+        feed_text(response)
     }
+}
+
+fn check_feed_size(bytes: usize) -> Result<()> {
+    ensure!(bytes <= MAX_FEED_BYTES, "The management feed is too large (maximum 16 MiB)");
+    Ok(())
+}
+
+/// Apply the same byte limit to files and responses, including streams that
+/// omit a content length. A failed read must not disclose the request URL.
+fn feed_text(reader: impl Read) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_FEED_BYTES as u64 + 1).read_to_end(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("Could not read the management feed body"))?;
+    check_feed_size(bytes.len())?;
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("The management feed must be UTF-8"))
 }
 
 /// Resolve a feed argument: an https URL, a loopback plaintext URL, or a local path.
@@ -126,10 +145,17 @@ fn loopback_authority(raw: &str) -> bool {
 
 fn read_feed(source: &FeedSource, fetch: &dyn Fetch) -> Result<Feed> {
     let text = match source {
-        FeedSource::Path(path) => fs::read_to_string(path).with_context(|| format!("Could not read the management feed at {}", path.display()))?,
+        FeedSource::Path(path) => {
+            let file = fs::File::open(path).with_context(|| format!("Could not read the management feed at {}", path.display()))?;
+            feed_text(file)?
+        }
         FeedSource::Url(url) => fetch.get(url)?,
     };
-    let feed: Feed = serde_json::from_str(&text).context("The management feed is not a valid JSON document")?;
+    // A custom fetcher may supply the complete body directly.
+    check_feed_size(text.len())?;
+    let feed: Feed = serde_json::from_str(&text).map_err(|error| {
+        anyhow::anyhow!("The management feed is not a valid JSON document at line {}, column {}", error.line(), error.column())
+    })?;
     ensure!(feed.version == FEED_VERSION, "Unsupported management feed version {}", feed.version);
     Ok(feed)
 }
@@ -196,15 +222,21 @@ pub fn distributions(raw_source: &str, fetch: &dyn Fetch) -> Result<Vec<Distribu
 
 /// Install the distribution a fleet feed names into the profile store at `store`.
 pub fn install(store: &Path, raw_source: &str, name: &str, fetch: &dyn Fetch) -> Result<mercury_library::distribution::Report> {
+    install_from_feed(Some(store), raw_source, name, fetch)
+}
+
+fn install_from_feed(store: Option<&Path>, raw_source: &str, name: &str, fetch: &dyn Fetch) -> Result<mercury_library::distribution::Report> {
     let source = feed_source(raw_source)?;
     let feed = read_feed(&source, fetch)?;
-    let entry = feed
-        .distributions
-        .iter()
-        .find(|entry| entry.name == name)
+    let mut matches = feed.distributions.iter().filter(|entry| entry.name == name);
+    let entry = matches.next()
         .with_context(|| format!("The feed does not offer a distribution named {name}"))?;
-    let registry = mercury_library::Library::open(store)?.registry()?;
-    registry.install_distribution(&entry.source, Some(&entry.name))
+    ensure!(matches.next().is_none(), "The feed offers multiple distributions named {name}");
+    let library = match store {
+        Some(path) => mercury_library::Library::open(path)?,
+        None => mercury_library::Library::open_default()?,
+    };
+    library.registry()?.install_distribution(&entry.source, Some(&entry.name))
 }
 
 fn profile_home(store: Option<&Path>, profile: &str) -> Result<PathBuf> {
@@ -285,11 +317,7 @@ pub fn execute(args: &[String], fetch: &dyn Fetch) -> Result<String> {
             Ok(text(&set_enabled(&home, &profile, true)?))
         }
         ["install", source, name] => {
-            let store = match store {
-                Some(path) => path,
-                None => mercury_library::Library::open_default()?.root().to_owned(),
-            };
-            let report = install(&store, source, name, fetch)?;
+            let report = install_from_feed(store.as_deref(), source, name, fetch)?;
             Ok(format!("Installed {} {} from {}\n", report.name, report.version, managed::source_label(&report.source)))
         }
         ["feed" | "refresh" | "install" | "disable" | "enable", ..] => {

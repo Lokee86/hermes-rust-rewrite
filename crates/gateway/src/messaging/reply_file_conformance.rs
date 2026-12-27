@@ -181,6 +181,156 @@ async fn generated_speech_from_the_originating_turn_is_delivered_only_when_allow
 }
 
 #[tokio::test]
+async fn approved_thread_file_survives_an_uncertain_send_and_a_proven_retry() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let mut access = policy();
+    access.direct_tools = true;
+    access.scope.direct.turn.approval = Some(ApprovalPolicy::Manual);
+    let driver = Driver::new(Transport::Push, "file-recovery", true);
+    let gateway = model
+        .gateway(root.path(), vec![driver.config(access.clone())])
+        .await;
+    let ingress = driver.ready().await;
+    let mut request = dm("write", "files", "write artifact");
+    request.room.thread = Some("reports".into());
+    let accepted = driver.push(request.clone()).await;
+    assert_eq!(accepted.disposition, Disposition::Accepted);
+    let prompt = driver.sent().await;
+    assert_eq!(prompt.attempt.payload.room, request.room);
+    let mut approve = control(
+        "allow",
+        "files",
+        Control::Respond {
+            action_id: prompt_id(&prompt.attempt).to_owned(),
+            response: Response::Approve,
+        },
+    );
+    approve.room = request.room.clone();
+    let card = prompt.attempt.delivery_id.clone();
+    prompt.finish(confirmed("approval-card"));
+    let decision = driver.push(approve.clone()).await;
+    applied(&gateway, "allow", "applied").await;
+    let sent = driver.sent().await;
+    let original = sent.attempt.clone();
+    assert_eq!(original.payload.room, request.room);
+    assert_eq!(original.reply_anchor, request.reply_anchor);
+    let [file] = message(&sent).attachments.as_slice() else {
+        panic!("expected one file")
+    };
+    assert_eq!(file.name(), "result.txt");
+    let bytes = ingress.reply_artifact(&original, file).await.unwrap();
+    assert_eq!(bytes, b"scoped artifact");
+    drop(sent); // Lost acknowledgement. A fresh connection has no proof of non-delivery yet.
+    let id = &original.delivery_id;
+    let state = status(&gateway, |s| {
+        delivery(s, id, 0).is_some_and(|p| p["part_state"] == "uncertain")
+    })
+    .await;
+    let session = input(&state, "write").unwrap()["session"].as_str().unwrap();
+    let path = gateway
+        .shared
+        .library
+        .session(session)
+        .unwrap()
+        .directory
+        .join("workspace/result.txt");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    gateway.shutdown().await.unwrap();
+    fs::write(&path, b"local revision").unwrap();
+
+    let driver = Driver::new(Transport::Push, "file-recovery", true);
+    let gateway = model
+        .gateway(root.path(), vec![driver.config(access.clone())])
+        .await;
+    let resumed = driver.ready().await;
+    let duplicate = driver.push(request.clone()).await;
+    assert!(duplicate.repeated);
+    assert_eq!(duplicate.route, accepted.route);
+    assert!(driver.push(approve.clone()).await.repeated);
+    let [pending]: [UncertainDelivery; 1] = resumed
+        .uncertain_deliveries()
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(pending.delivery_id, *id);
+    assert_eq!(pending.room, request.room);
+    assert_eq!((pending.part, pending.attempt), (0, 1));
+    assert!(driver.sent.try_recv().is_err());
+
+    // The platform has now confirmed the original attempt was never accepted.
+    let rejected = DeliveryResult::Retryable {
+        after: Duration::from_millis(1),
+        scope: RetryScope::Part,
+    };
+    assert!(
+        resumed
+            .reconcile_delivery(pending.clone(), rejected.clone())
+            .await
+            .unwrap()
+    );
+    let retry = driver.sent().await;
+    assert_eq!(
+        retry.attempt,
+        SendAttempt {
+            attempt: 2,
+            ..original
+        }
+    );
+    let file = &message(&retry).attachments[0];
+    assert_eq!(
+        resumed.reply_artifact(&retry.attempt, file).await.unwrap(),
+        bytes
+    );
+    retry.finish(confirmed("file-delivered"));
+    let settled = status(&gateway, |s| {
+        delivery(s, &pending.delivery_id, 0).is_some_and(|p| p["part_state"] == "sent")
+    })
+    .await;
+    let receipt = delivery(&settled, &pending.delivery_id, 0).unwrap();
+    assert_eq!(receipt["route"], accepted.route.as_deref().unwrap());
+    assert_eq!(receipt["attempt"], 2);
+    assert_eq!(delivery(&settled, &card, 0).unwrap()["part_state"], "sent");
+    assert_eq!(settled["deliveries"].as_array().unwrap().len(), 2);
+    gateway.shutdown().await.unwrap();
+
+    let gateway = model
+        .gateway(root.path(), vec![driver.config(access)])
+        .await;
+    let reopened = driver.ready().await;
+    assert!(
+        !reopened
+            .reconcile_delivery(pending.clone(), rejected)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        driver.push(request).await,
+        IntakeReceipt {
+            repeated: true,
+            ..accepted
+        }
+    );
+    assert_eq!(
+        driver.push(approve).await,
+        IntakeReceipt {
+            repeated: true,
+            ..decision
+        }
+    );
+    let after = gateway.messaging_status().await.unwrap();
+    assert_eq!(after["deliveries"], settled["deliveries"]);
+    assert_eq!(input(&after, "write").unwrap()["session"], session);
+    assert_eq!(input(&after, "allow").unwrap()["reason"], "applied");
+    assert!(reopened.uncertain_deliveries().await.unwrap().is_empty());
+    assert_eq!(model.requests().len(), 2);
+    assert_eq!(fs::read(path).unwrap(), b"local revision");
+    assert!(driver.sent.try_recv().is_err());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn outbound_file_limit_and_the_connection_capability_still_apply() {
     for (tools, attachments, expected) in [(false, true, 0), (true, false, 0), (true, true, 8)] {
         let root = TempDir::new().unwrap();

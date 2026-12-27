@@ -10,6 +10,19 @@ fn main() -> anyhow::Result<ExitCode> {
             mercury_gateway_core::owner::uses_local_terminal,
         ));
     }
+    #[cfg(feature = "relay")]
+    if let Some("relay") = std::env::args().nth(1).as_deref() {
+        return tokio::runtime::Runtime::new()?.block_on(mercury_relay_plugin::cli::run(
+            std::env::args().skip(2),
+            async |root, client| {
+                let owner = mercury_gateway::owner::discover(root)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("Start the local profile gateway first"))?;
+                anyhow::ensure!(owner.is_native(), "Relay requires a native profile gateway");
+                owner.connect(client).await
+            },
+        ));
+    }
     #[cfg(feature = "acp")]
     if let Some("acp") = std::env::args().nth(1).as_deref() {
         return tokio::runtime::Runtime::new()?.block_on(mercury_acp_plugin::serve(

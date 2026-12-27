@@ -220,6 +220,16 @@ pub async fn dispatch(
         .map_err(|error| error.code)
 }
 
+/// Read the account-wide retry deadline in a gateway fixture without advancing its clock.
+pub fn account_retry_at_ms(ingress: &super::Ingress) -> Option<i64> {
+    use rusqlite::OptionalExtension;
+    ingress.store.read(|db| Ok(db.query_row(
+        "SELECT until_ms FROM messaging_cooldowns WHERE connection=?1 AND scope=''",
+        [&ingress.connection],
+        |row| row.get(0),
+    ).optional()?)).unwrap()
+}
+
 pub async fn transcript(gateway: &RunningGateway, session_id: &str) -> Value {
     let session = gateway.shared.session(session_id).await.unwrap();
     serde_json::to_value(&lock(&session.view).history).unwrap()

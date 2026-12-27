@@ -54,7 +54,9 @@ pub mod memory_capture;
 pub mod native_memory;
 pub mod native_ego;
 mod python_memory;
+pub mod plugin_tools;
 pub use python_memory::RecallStatus;
+use context::{append_turn_context, messages_have_images};
 pub use context::prepared::{SummaryPreparation, discard_prepared_summary};
 pub use context::{
     compress_history, compress_history_in, compress_history_with_group, compress_history_with_options, compress_history_with_plugin,
@@ -176,21 +178,6 @@ pub struct ChannelTurnPolicy {
     pub attachments: Option<ChannelAttachments>,
 }
 
-fn append_turn_context(messages: &mut [Value], entries: usize, text: &str) -> Result<()> {
-    if text.is_empty() {
-        return Ok(());
-    }
-    let start = messages.len().checked_sub(entries + 1).context("Missing current turn input")?;
-    let input = &mut messages[start];
-    ensure!(input["role"] == "user", "Invalid current turn input");
-    match &mut input["content"] {
-        Value::String(content) => content.push_str(text),
-        Value::Array(parts) => parts.push(json!({"type":"text","text":text})),
-        _ => bail!("Invalid current turn content"),
-    }
-    Ok(())
-}
-
 fn needs_saved_native_route(options: &models::GenerationOptions, config: &Config) -> bool {
     options.api_protocol.is_none() && config.kind.uses_catalog_route()
 }
@@ -223,6 +210,7 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     memory_retention: Option<Arc<dyn Fn() -> Result<String> + Send + Sync>>,
     plugin_runtime: Option<Arc<plugins::PluginRuntime>>,
     python_memory: Option<plugins::PythonMemory>,
+    plugin_tools: Vec<Arc<dyn plugin_tools::Tool>>,
     reasoning_summaries: Vec<memory_capture::CapturedReasoningSummary>,
     effective_route: Option<inference::ModelIdentity>,
     cache_clock: Option<prompt_cache::Clock>,
@@ -351,6 +339,14 @@ impl Session {
     pub fn set_python_memory(&mut self, memory: Option<plugins::PythonMemory>) {
         self.python_memory = memory;
     }
+    fn interactive_native(&self, input: SessionInput, unattended: bool) -> bool {
+        input == SessionInput::Native && !self.child && !self.scheduled && !unattended
+    }
+
+    /// Optional native plugins contributing model tools to this session.
+    pub fn set_plugin_tools(&mut self, tools: Vec<Arc<dyn plugin_tools::Tool>>) {
+        self.plugin_tools = tools;
+    }
     pub fn take_reasoning_summaries(&mut self) -> Vec<memory_capture::CapturedReasoningSummary> {
         std::mem::take(&mut self.reasoning_summaries)
     }
@@ -387,7 +383,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, image_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default(), image_shrinks: Default::default() })
+        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, plugin_tools:Vec::new(), reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, image_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default(), image_shrinks: Default::default() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -400,7 +396,7 @@ impl Session {
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
         let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
-            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, image_plugin:self.image_plugin, summary_plan:None,
+            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, plugin_tools:self.plugin_tools.clone(), reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, image_plugin:self.image_plugin, summary_plan:None,
             delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default(), image_shrinks: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
@@ -874,7 +870,7 @@ impl Session {
                 eprintln!("plugin server unavailable: {error}");
             }
         }
-        let interactive_native = input == SessionInput::Native && !self.child && !self.scheduled && !controls.unattended;
+        let interactive_native = self.interactive_native(input, controls.unattended);
         self.resume_children(interactive_native, &provider, controls, runtime.as_ref(), cancel, events);
         #[cfg(feature = "warlock")]
         let warlock = native_warlock::Turn::open(
@@ -898,6 +894,8 @@ impl Session {
             if self.delegates() {
                 prompt_snapshot::add_tools(&mut live, "delegate", [subagents::spec()]);
             }
+            let tools = interactive_native.then_some(self.plugin_tools.as_slice()).unwrap_or_default();
+            prompt_snapshot::add_tools(&mut live, "plugin-tool", tools.iter().map(|tool| tool.spec()));
             // message_agent exists only in a canonical Bot Chat (upstream gate).
             if bot_dm {
                 prompt_snapshot::add_tools(&mut live, "bot-dm", [bot_relay::spec()]);
@@ -1404,6 +1402,8 @@ impl Session {
                 } else {
                     false
                 };
+                let plugin = self.plugin_tools.iter().find(|tool| tool.name() == call.name)
+                    .filter(|_| interactive_native && owner.map(String::as_str) == Some("plugin-tool"));
                 let available = pinned_tool_is_current(
                     owner.map(String::as_str), spec, live.owners.get(&call.name).map(String::as_str), live_spec,
                 )
@@ -1426,12 +1426,17 @@ impl Session {
                             Some("native-warlock") => warlock.as_ref().is_some_and(|turn| turn.allowed(&current)),
                             Some("media") => media_tools::available(&call.name, &current, media_route, self.image_plugin.is_some()),
                             Some("stock" | "delegate" | "processes") => true,
+                            Some("plugin-tool") => plugin.is_some(),
                             Some("bot-dm") => bot_dm,
                             _ => external.is_some_and(|server| server.current(&self.profile_root, &current)),
                         }
                     });
                 let (approved, result) = if !available {
                     (false, unavailable_tool().to_string())
+                } else if let Some(tool) = plugin {
+                    let conversation = db::place(&self.directory).1;
+                    turn_controls::invoke_plugin(tool.as_ref(), &call, events, &self.settings, &self.profile_root,
+                        conversation.strip_prefix("sessions/"), &mut media_result).await?
                 } else if call.name == "clarify" && clarify {
                     turn_controls::clarify(&call, events, self.settings.approval_timeout).await?
                 } else if !allow_tools && !(scoped_memory
@@ -1947,16 +1952,6 @@ fn skill_use(value: &mut Value) -> Option<managed_skills::SkillUse> {
 
 #[cfg(test)]
 mod skill_usage_tests;
-
-fn messages_have_images(messages: &[Value]) -> bool {
-    messages.iter().any(|msg| {
-        msg["content"].as_array().is_some_and(|parts| {
-            parts.iter().any(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image" | "image")))
-        }) || msg["tool_media"]["parts"].as_array().is_some_and(|parts| {
-            parts.iter().any(|part| part["mime"].as_str().is_some_and(|m| m.starts_with("image/")))
-        })
-    })
-}
 
 fn tool_review(
     call: &ToolCall,

@@ -68,6 +68,89 @@ fn imported_guide_shows_its_origin_beside_the_exact_review() {
 }
 
 #[test]
+fn a_new_window_distinguishes_a_refinement_from_the_skills_original_source() {
+    use mercury_engine::managed_skills::{ProposalOrigin, ProposalSource};
+    isolated_ui_test(|| {
+        let mut app = skills_page();
+        let store = Store::new(app.library.as_ref().unwrap().root());
+        let propose = |action, expected_revision, content: &str, origin| {
+            store
+                .propose_from(
+                    vec![Operation {
+                        name: "release-notes".into(),
+                        action,
+                        expected_revision,
+                        files: vec![FileEdit::Put {
+                            path: "SKILL.md".into(),
+                            content: content.into(),
+                        }],
+                    }],
+                    ProposalSource {
+                        origin,
+                        session_id: None,
+                    },
+                )
+                .unwrap()
+        };
+        propose(SkillAction::Create, None, SKILL, ProposalOrigin::UserTaught);
+        let _ = capabilities::open(&mut app);
+        click(&mut app, "Review");
+        assert!(page_text(&app).contains("/learn · release-notes"));
+        click(&mut app, "Approve");
+
+        let edited = format!("{SKILL}\nInclude the migration steps.");
+        let proposal = propose(SkillAction::Edit, Some(1), &edited, ProposalOrigin::Refined);
+        let mut reviewer = skills_page();
+        let _ = capabilities::open(&mut reviewer);
+        click(&mut reviewer, "Review");
+        let shown = page_text(&reviewer);
+        assert!(shown.contains("/refine · release-notes"), "{shown}");
+        assert!(shown.contains(&format!("Before\n{SKILL}")));
+        assert!(shown.contains(&format!("After\n{edited}")));
+        assert_eq!(
+            store.read_snapshot("release-notes").unwrap().skill.revision,
+            1
+        );
+        click(&mut reviewer, "Approve");
+        let saved = store.read_snapshot("release-notes").unwrap();
+        assert_eq!(saved.skill.revision, 2);
+        assert_eq!(saved.skill.origin, "user_taught");
+        assert_eq!(saved.files["SKILL.md"], edited);
+        let mut review = store.review(&proposal.id).unwrap();
+        assert_eq!(review.origin, Some(ProposalOrigin::Refined));
+        use crate::i18n::{Language, activate};
+        for (language, agent, imported, consolidation) in [
+            (
+                Language::English,
+                "Agent proposal",
+                "Profile import",
+                "Skill consolidation",
+            ),
+            (Language::Simplified, "智能体提案", "配置导入", "技能合并"),
+            (Language::Traditional, "代理提案", "設定檔匯入", "技能合併"),
+        ] {
+            activate(Some(language));
+            for (origin, label) in [
+                (ProposalOrigin::AgentAuthored, agent),
+                (ProposalOrigin::ProfileImport, imported),
+                (ProposalOrigin::Consolidation, consolidation),
+                (ProposalOrigin::UserTaught, "/learn"),
+                (ProposalOrigin::Refined, "/refine"),
+            ] {
+                review.origin = Some(origin);
+                assert_eq!(
+                    super::proposal_title(&review),
+                    format!("{label} · release-notes")
+                );
+            }
+            review.origin = None;
+            assert_eq!(super::proposal_title(&review), "release-notes");
+        }
+        activate(None);
+    });
+}
+
+#[test]
 fn review_shelf_keeps_the_tint_subtle_and_the_action_readable() {
     for dark in [false, true] {
         let accent = ui::palette(dark).accent;

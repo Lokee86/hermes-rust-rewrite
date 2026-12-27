@@ -606,11 +606,10 @@ pub fn cached_catalog(config: &Config) -> Option<Vec<Model>> {
     cliproxyapi::cached_catalog(config)
 }
 
-/// A remote composer needs this routing fact without the endpoint or credentials.
+/// Check the selected route before resolving the saved sign-in into a request token.
 pub fn direct_codex(config: &Config) -> bool {
     config.kind == ProviderKind::Auto
-        && accounts::for_base_url(&config.base_url)
-            .is_some_and(|provider| provider.id == "openai-codex")
+        && accounts::plan_allowance::applies(&config.base_url, &config.api_key)
 }
 
 pub fn supports_persistent_reasoning(config: &Config, model: &Model) -> bool {
@@ -620,8 +619,11 @@ pub fn supports_persistent_reasoning(config: &Config, model: &Model) -> bool {
 pub fn persistent_model(model: &Model) -> bool {
     model.supports_reasoning != Some(false)
         && crate::provider::is_persistent_model(&model.id)
-        && (model.reasoning_efforts.is_empty()
-            || model.reasoning_efforts.iter().any(|level| level == "persistent"))
+        && offers_persistent(&model.reasoning_efforts)
+}
+
+pub(crate) fn offers_persistent(efforts: &[String]) -> bool {
+    efforts.is_empty() || efforts.iter().any(|level| level == "persistent")
 }
 
 /// GET /models only: selecting or inspecting a model never invokes inference.
@@ -1163,6 +1165,9 @@ mod tests {
         assert!(supports_persistent_reasoning(&codex, &astra(&[])), "empty catalog efforts offer it");
         let wide = Model { id: "gpt-6.3-astra-900k".into(), reasoning_efforts: vec!["persistent".into()], ..Model::default() };
         assert!(supports_persistent_reasoning(&codex, &wide));
+        let typed = Config { api_key: "explicit-key".into(), ..codex.clone() };
+        assert!(!direct_codex(&typed), "the session must not advertise a saved sign-in");
+        assert!(!supports_persistent_reasoning(&typed, &wide));
         assert!(!supports_persistent_reasoning(&codex, &astra(&["low", "medium", "high"])),
             "a non-empty efforts list without persistent hides it");
         let gpt54 = Model { id: "gpt-5.4".into(), reasoning_efforts: vec!["persistent".into()], ..Model::default() };

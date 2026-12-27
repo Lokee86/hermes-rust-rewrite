@@ -37,8 +37,11 @@ const CRON_ROOT: &str = "cron";
 const CRON_STORE: &str = "jobs.json";
 const DEFAULT_VERSION: &str = "0.1.0";
 
-/// Profile roots the installer owns, including the registry of independent child homes.
-const USER_ROOTS: [&str; 13] = [
+/// Profile-owned roots. A distribution may supply config.yaml, but the
+/// operator's settings and both policy layers belong to the receiving profile.
+const USER_ROOTS: [&str; 15] = [
+    "agent-settings.json",
+    "managed",
     "profiles",
     "memories",
     "sessions",

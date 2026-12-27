@@ -1262,7 +1262,24 @@ async fn events_stats_counts_replay_buffers() {
 async fn session_detach_hands_back_without_closing() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
-    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    struct Observer(Arc<std::sync::Mutex<Vec<&'static str>>>);
+    impl mercury_engine::plugin_tools::Tool for Observer {
+        fn name(&self) -> &str { "observe" }
+        fn spec(&self) -> Value { json!({}) }
+        fn mutates(&self, _: &Value) -> bool { false }
+        fn invoke(&self, _: &Value, _: &std::path::Path, _: Option<&str>) -> anyhow::Result<Value> { unreachable!() }
+        fn viewer_opened(&self, _: &std::path::Path, _: &str) { self.0.lock().unwrap().push("open"); }
+        fn viewer_detached(&self, _: &std::path::Path, _: &str, close: bool) -> Option<Box<dyn FnOnce() + Send>> {
+            let events = self.0.clone();
+            events.lock().unwrap().push("detach");
+            if !close { return None; }
+            Some(Box::new(move || events.lock().unwrap().push("close")))
+        }
+    }
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut config = GatewayConfig::new(dir.path(), config);
+    config.plugin_tools.push(Arc::new(Observer(events.clone())));
+    let gateway = Gateway::start(config).await.unwrap();
     let shared = &gateway.shared;
     let viewer = peer(true);
     let id = shared.dispatch("session.create", &json!({"title":"Detach"}), &viewer).await.unwrap()["session_id"].as_str().unwrap().to_owned();
@@ -1288,6 +1305,10 @@ async fn session_detach_hands_back_without_closing() {
     assert!(shared.dispatch("session.detach", &json!({"session_id":id,"subscription_id":snapshot["subscription_id"].clone(),"end_reason":"Not Snake"}), &next).await.is_err());
     // A closing detach evicts the idle live session; its row stays resumable.
     let closing = shared.dispatch("session.detach", &json!({"session_id":id,"subscription_id":snapshot["subscription_id"].clone(),"end_reason":"cli_close"}), &next).await.unwrap();
+    let observed = events.lock().unwrap().clone();
+    assert_eq!(observed.first(), Some(&"open"));
+    assert!(observed.windows(2).any(|pair| pair == ["detach", "open"]));
+    assert!(observed.ends_with(&["detach", "close"]));
     assert_eq!(closing["detached"], true);
     assert!(!shared.sessions.lock().await.contains_key(&id));
     assert!(shared.library.session(&id).is_ok());

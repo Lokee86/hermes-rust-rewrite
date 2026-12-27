@@ -332,22 +332,22 @@ async fn expand_url(r: &Reference) -> Result<String, String> {
 fn page(r: &Reference, raw: String, html: bool) -> Result<String, String> {
     let mut text = if html { html_text(&raw) } else { raw };
     if text.trim().is_empty() { return Err("no content extracted".into()); }
-    if text.len() > MAX_URL_BYTES { let mut cut = MAX_URL_BYTES; while !text.is_char_boundary(cut) { cut -= 1; } text.truncate(cut); text.push_str("\n… (truncated)"); }
-    Ok(format!("🌐 {} ({} tokens)\n{}", r.raw, tokens(&text), text.trim()))
+    if text.len() > MAX_URL_BYTES {
+        text.truncate(text.floor_char_boundary(MAX_URL_BYTES));
+        text.push_str("\n… (truncated)");
+    }
+    // The HTML formatter already trims normal whitespace. A leading indent can belong to <pre>.
+    let body = if html { text.as_str() } else { text.trim() };
+    Ok(format!("🌐 {} ({} tokens)\n{body}", r.raw, tokens(&text)))
 }
 
-/// Readable text of an HTML page: scripts/styles dropped, block tags as line breaks.
+/// Parse the page once so character references, quoted attributes and table cells retain their meaning.
 pub(crate) fn html_text(html: &str) -> String {
-    static DROP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)<(script|style|noscript|svg|head)\b.*?</(script|style|noscript|svg|head)>").unwrap());
-    static BLOCK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)<(br|/p|/div|/h[1-6]|/li|/tr|/section|/article)\b[^>]*>").unwrap());
-    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"<[^>]*>").unwrap());
-    static BLANK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\n\s*\n\s*\n+").unwrap());
-    let text = DROP.replace_all(html, "");
-    let text = BLOCK.replace_all(&text, "\n");
-    let text = TAG.replace_all(&text, "");
-    let text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'");
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    BLANK.replace_all(&lines.join("\n"), "\n\n").into_owned()
+    let page = dom_query::Document::from(html);
+    page.select("head, script, style, noscript, svg, template").remove();
+    // Inside <pre> the formatter reads descendant text without interpreting <br>.
+    page.select("pre br").set_text("\n");
+    page.formatted_text().to_string()
 }
 
 /// The context block appended to the prompt for the model, or "" when it has no references.
@@ -545,18 +545,48 @@ mod tests {
     }
 
     #[test]
+    fn a_page_reference_keeps_the_source_and_readable_html_text() {
+        let reference = parse("Compare @url:https://example.test/guide?v=2").pop().unwrap();
+        let html = r#"<html><head><script>ignored()</script><title>Hidden title</title></head>
+            <body><h1 title="A > B">Launch &#x1F680;</h1>
+            <p>Write &amp;lt; for &lt;. A&nbsp;&amp;&nbsp;B pay &#8364;5.</p>
+            <table><tr><th>Item</th><th>Count</th></tr><tr><td>Blue</td><td>12</td></tr></table>
+            <p>2 < 3 and 4 > 1</p><pre>first
+    second</pre>
+            <style>.hidden { color: red }</style><noscript>alternative</noscript>
+            <svg><title>diagram</title></svg><script>ignored()</script></body></html>"#;
+        let block = page(&reference, html.into(), true).unwrap();
+        let (source, body) = block.split_once('\n').unwrap();
+        assert!(source.starts_with("🌐 @url:https://example.test/guide?v=2 ("));
+        assert!(body.starts_with("Launch 🚀"), "{body}");
+        assert!(body.contains("Write &lt; for <. A & B pay €5."), "{body}");
+        assert!(body.contains("Item Count\nBlue 12"), "{body}");
+        assert!(body.contains("2 < 3 and 4 > 1"), "{body}");
+        assert!(body.contains("first\n    second"), "{body}");
+        for hidden in ["Hidden title", "ignored()", ".hidden", "alternative", "diagram"] {
+            assert!(!body.contains(hidden), "{body}");
+        }
+    }
+
+    #[test]
     fn a_fetched_page_is_read_as_text_and_cut_at_the_size_limit() {
         let reference = Reference { raw: "@url:https://example.com/".into(), kind: "url".into(), value: "https://example.com/".into() };
         let page = |raw: &str, html| page(&reference, raw.to_owned(), html);
         assert_eq!(page("plain <b>text</b>", false).unwrap(), "🌐 @url:https://example.com/ (5 tokens)\nplain <b>text</b>");
         assert_eq!(page("<p>plain <b>text</b></p>", true).unwrap(), "🌐 @url:https://example.com/ (3 tokens)\nplain text");
         assert_eq!(page(" \n", false).unwrap_err(), "no content extracted");
+        assert_eq!(page("<script>load()</script><template>hidden</template>", true).unwrap_err(), "no content extracted");
+        assert!(page("<pre>  one<br>    two\n  three</pre>", true).unwrap().ends_with("tokens)\n  one\n    two\n  three"));
         let limit = 400 * 1024;
         let whole = "x".repeat(limit);
         assert!(page(&whole, false).unwrap().ends_with(&format!("tokens)\n{whole}")), "a page at the limit is kept whole");
+        let prefix = "x".repeat(limit - 3);
+        assert!(page(&format!("{prefix}🦀"), false).unwrap().ends_with(&format!("{prefix}\n… (truncated)")));
         // The limit falls inside the two-byte character, so the cut moves back to its start.
         let kept = "x".repeat(limit - 1);
-        let cut = page(&format!("{kept}é tail"), false).unwrap();
-        assert!(cut.ends_with(&format!("tokens)\n{kept}\n… (truncated)")), "{}", &cut[cut.len() - 40..]);
+        for cut in [page(&format!("{kept}é tail"), false), page(&format!("<p>{kept}&eacute; tail</p>"), true)] {
+            let cut = cut.unwrap();
+            assert!(cut.ends_with(&format!("tokens)\n{kept}\n… (truncated)")), "{}", &cut[cut.len() - 40..]);
+        }
     }
 }

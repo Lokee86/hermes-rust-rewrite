@@ -1,9 +1,10 @@
-use super::{Event, Sender, ToolCall, TurnCorrection};
+use super::{Event, Sender, ToolCall, TurnCorrection, denial_result, hosted_effects, plugin_tools::Tool,
+    request_approval, settings::ProfileSettings};
 use anyhow::{Context, Result};
 use async_channel::Receiver;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 pub(super) async fn receive(receiver: Option<&Receiver<TurnCorrection>>) -> TurnCorrection {
     if let Some(receiver) = receiver
@@ -68,4 +69,26 @@ pub(super) async fn clarify(
         Ok(Ok(answer)) => Ok((true, json!({"answer":answer}).to_string())),
         _ => Ok((false, json!({"error":"Clarification expired"}).to_string())),
     }
+}
+
+pub(super) async fn invoke_plugin(tool: &dyn Tool, call: &ToolCall, events: &Sender<Event>,
+    settings: &ProfileSettings, profile: &Path, session: Option<&str>,
+    media: &mut Option<Value>) -> Result<(bool, String)> {
+    let args = match serde_json::from_str(&call.arguments) {
+        Ok(args @ Value::Object(_)) => args,
+        _ => return Ok((false, json!({"error":"Tool arguments must be a JSON object"}).to_string())),
+    };
+    if settings.needs_approval(&call.name, tool.mutates(&args), false)
+        && !request_approval(call.clone(), events, settings.approval_timeout).await?
+    {
+        return Ok((false, denial_result().to_string()));
+    }
+    let _effect = hosted_effects::enter()?;
+    let value = tool.invoke(&args, profile, session)
+        .unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
+    if super::tool_media::has_media(&value) {
+        *media = Some(value);
+        return Ok((true, String::new()));
+    }
+    Ok((true, value.to_string()))
 }

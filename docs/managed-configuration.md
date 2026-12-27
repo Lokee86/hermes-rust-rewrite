@@ -60,6 +60,11 @@ Enforcement is the application's refusal plus the layer's precedence. A deployme
 hard boundary places the managed document where the standard user cannot write it, the same
 filesystem-permission model upstream managed scope uses.
 
+A [profile distribution](../crates/library/README.md#install-a-profile-distribution) cannot install
+or replace `agent-settings.json` or anything under `managed/` at the profile root. These paths
+appear in the distribution report's exclusions. Forcing an update of `config.yaml` leaves all
+three settings layers intact.
+
 ## Remote configuration (optional management plugin)
 
 Fleet distribution feeds and service-specific remote configuration live in the optional
@@ -103,8 +108,14 @@ reports keep only the origin (scheme, host and port). `disable` marks the instal
 disabled instead of deleting it, and
 `enable` applies it again. Neither touches `agent-settings.json`, so disabling the plugin
 preserves the operator's overrides exactly as the registry resolved them before the layer was
-installed. `install` hands a feed-named distribution to the registry's own distribution
-installer.
+installed. `install` requires exactly one entry with the requested distribution name.
+If several entries match, the command stops before opening the store. Remove duplicate
+entries or give each version a distinct name. Other names remain installable.
+
+Fleet feeds are UTF-8 JSON documents up to 16 MiB. The limit applies to local files and
+response bodies, including downloads with no declared length. A failed refresh leaves the
+installed layer in place. For a JSON parse error, the command reports a line and column
+without printing the offending value.
 
 ## Reporting the effective setting and its source
 

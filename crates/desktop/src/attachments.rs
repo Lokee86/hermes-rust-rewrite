@@ -59,12 +59,23 @@ impl std::fmt::Debug for Action {
     }
 }
 
+// Keep preview provenance in the draft. Only the underlying Attachment goes to the gateway.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SavedFile {
+    #[serde(flatten)]
+    file: Attachment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    video_preview: Option<bool>,
+}
+
 #[derive(Default)]
 pub(super) struct DraftFiles {
     pub(super) files: Vec<Attachment>,
     pub(super) pending: usize,
+    // Rendering can be disabled or temporarily unavailable. Keep the saved origin either way.
+    saved: Vec<SavedFile>,
     #[cfg(feature = "video-frames")]
-    previews: std::collections::HashMap<String, iced::widget::image::Handle>,
+    previews: Vec<(Attachment, iced::widget::image::Handle)>,
     #[cfg(feature = "video-frames")]
     pub(super) video: Option<(uuid::Uuid, tokio_util::sync::DropGuard)>,
     /// Prevent a picker or drop from starting a capture before the archive reply arrives.
@@ -88,11 +99,13 @@ impl DraftFiles {
         if bytes.len() > 128 * 1024 {
             return Err(tr("Invalid attachment draft").into());
         }
-        let files: Vec<Attachment> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let saved: Vec<SavedFile> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let files: Vec<_> = saved.iter().map(|entry| entry.file.clone()).collect();
         Attachment::validate_set(&files).map_err(|e| e.to_string())?;
         Ok(Self {
             #[cfg(feature = "video-frames")]
-            previews: video::previews(directory, &files),
+            previews: video::previews(directory, &saved),
+            saved,
             files,
             ..Self::default()
         })
@@ -100,16 +113,39 @@ impl DraftFiles {
     pub(super) fn picking(&self, owner: &str, epoch: u64) -> bool { held_for(&self.picking, owner, epoch) }
     pub(super) fn archiving(&self, owner: &str, epoch: u64) -> bool { held_for(&self.archive_pending, owner, epoch) }
     pub(super) fn replace(&mut self, dir: &Path, files: Vec<Attachment>) -> Result<(), String> {
+        self.store(dir, files, None)
+    }
+
+    fn store(
+        &mut self,
+        dir: &Path,
+        files: Vec<Attachment>,
+        new_preview: Option<&Attachment>,
+    ) -> Result<(), String> {
         Attachment::validate_set(&files).map_err(|e| e.to_string())?;
+        let saved: Vec<_> = files
+            .iter()
+            .map(|file| SavedFile {
+                file: file.clone(),
+                video_preview: if Some(file) == new_preview {
+                    Some(true)
+                } else if let Some(entry) = self.saved.iter().find(|entry| entry.file == *file) {
+                    entry.video_preview
+                } else {
+                    (file.media_type == "image/jpeg").then_some(false)
+                },
+            })
+            .collect();
         let mut temp = NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-        serde_json::to_writer(&mut temp, &files).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut temp, &saved).map_err(|e| e.to_string())?;
         temp.flush()
             .and_then(|_| temp.as_file().sync_all())
             .map_err(|e| e.to_string())?;
         temp.persist(dir.join("draft-attachments.json"))
             .map_err(|e| e.to_string())?;
         #[cfg(feature = "video-frames")]
-        self.previews.retain(|id, _| files.iter().any(|f| f.content_digest() == id));
+        self.previews.retain(|(file, _)| files.contains(file));
+        self.saved = saved;
         self.files = files;
         Ok(())
     }
@@ -132,6 +168,13 @@ impl DraftFiles {
     }
 
     #[cfg(feature = "video-frames")]
+    fn preview_for(&self, file: &Attachment) -> Option<&iced::widget::image::Handle> {
+        self.previews
+            .iter()
+            .find_map(|(saved, handle)| (saved == file).then_some(handle))
+    }
+
+    #[cfg(feature = "video-frames")]
     fn end_video(&mut self, job: Uuid) -> bool {
         // Dropping this job's guard cancels its decoder. A delayed click or
         // completion must not release the next job's slot.
@@ -142,9 +185,13 @@ impl DraftFiles {
 
     pub(super) fn view(&self) -> Element<'_, Action> {
         let mut list = column![].spacing(2);
+        #[cfg(feature = "video-frames")]
+        if !self.previews.is_empty() {
+            list = list.push(text(video::sampling_notice()).size(11));
+        }
         for (index, file) in self.files.iter().enumerate() {
             #[cfg(feature = "video-frames")]
-            if let Some(handle) = self.previews.get(file.content_digest()) {
+            if let Some(handle) = self.preview_for(file) {
                 use iced::widget::{image, tooltip};
                 list = list.push(tooltip(
                     image(handle.clone()).height(66),
@@ -464,14 +511,16 @@ fn admit_video(
     let file = Attachment::capture_bytes(directory, name, &sheet.jpeg)?;
     if !duplicate {
         files.push(file);
-        draft
-            .replace(directory, files)
-            .map_err(anyhow::Error::msg)?;
     }
-    draft.previews.insert(
-        preview.content_digest().to_owned(),
+    // A regular JPEG may already have this exact name and content. Record the explicit preview.
+    draft
+        .store(directory, files, Some(&preview))
+        .map_err(anyhow::Error::msg)?;
+    draft.previews.retain(|(saved, _)| saved != &preview);
+    draft.previews.push((
+        preview,
         iced::widget::image::Handle::from_bytes(sheet.jpeg.to_vec()),
-    );
+    ));
     Ok(())
 }
 
@@ -545,9 +594,7 @@ fn finish_video(app: &mut Mercury, request: Request, result: Result<Storyboard, 
     match result.and_then(|sheet| {
         admit_video(&mut app.draft_files, &directory, sheet).map_err(|e| format!("{e:#}"))
     }) {
-        Ok(()) => app.note(tr(
-            "Attached sampled frames from the first 12 seconds. Audio and later footage are omitted.",
-        )),
+        Ok(()) => app.note(video::sampling_notice()),
         Err(error) => app.error(error),
     }
 }

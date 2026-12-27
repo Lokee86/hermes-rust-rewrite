@@ -226,8 +226,20 @@ fn legible(color: Color, ground: Color) -> Color {
 }
 
 static ACTIVE_ACCENT: Mutex<Accent> = Mutex::new(Accent::Blue);
-pub(super) fn accent() -> Accent { *ACTIVE_ACCENT.lock().expect("accent lock") }
-pub(super) fn set_accent(accent: Accent) { *ACTIVE_ACCENT.lock().expect("accent lock") = accent; }
+/// A colour shown live across the shell while its accent picker is open (`$accentPreview`), before
+/// Apply saves it and Close discards it. It never changes the saved preference.
+static ACCENT_PREVIEW: Mutex<Option<Color>> = Mutex::new(None);
+pub(super) fn accent() -> Accent {
+    if let Some(color) = *ACCENT_PREVIEW.lock().expect("accent preview lock") { return Accent::Custom(color); }
+    *ACTIVE_ACCENT.lock().expect("accent lock")
+}
+pub(super) fn set_accent(accent: Accent) {
+    // Saving any accent ends a preview: a preset clears the custom ink, a custom pick is the save.
+    *ACCENT_PREVIEW.lock().expect("accent preview lock") = None;
+    *ACTIVE_ACCENT.lock().expect("accent lock") = accent;
+}
+/// Show `color` as the accent without saving it, or `None` to fall back to the saved accent.
+pub(super) fn set_accent_preview(color: Option<Color>) { *ACCENT_PREVIEW.lock().expect("accent preview lock") = color; }
 
 // ---------------------------------------------------------------- ground (the base background)
 /// The shell's base background colour. Each preset has a light and a dark variant, so the
@@ -523,6 +535,13 @@ mod ground_tests {
         assert_eq!(saved.artwork.as_deref(), Some("ascend"), "the artwork is kept for the way back");
         choose(old.path(), Choice { classic: Some(false), ..Default::default() }).unwrap();
         assert_eq!(shell_artwork(old.path(), &load_choices(old.path())), Some(Artwork::Ascend));
+
+        // A live preview overrides the shell accent until a saved choice replaces it.
+        let preview = Color::from_rgb8(0xae, 0x77, 0xff);
+        set_accent_preview(Some(preview));
+        assert_eq!(accent(), Accent::Custom(preview));
+        set_accent(Accent::Blue);
+        assert_eq!(accent(), Accent::Blue, "saving an accent ends the preview");
 
         // Leave the process on the defaults for any other test that reads the statics.
         set_accent(Accent::Blue);

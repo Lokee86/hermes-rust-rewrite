@@ -24,6 +24,8 @@ To enable Perception for a Reliquary profile, configure General, Embedding and G
 
 Enable **Reliquary Ego** under **Persistent memory** on a Reliquary profile to use its approved Identity, Pins and verified summaries in native chats. The Identity occupies the profile's existing persona slot, which uses `SOUL.md` when there is no approved Identity. Enter `/identity` to view the current Identity or `/identity <exact text>` to open a draft for approval. The active PHY contains the approved Identity and the summary history. [Ego controls and profile admission](../crates/gateway/README.md#reliquary-ego)
 
+**Profiles** and **Edit bot** share the same `SOUL.md` for a bot. If another window saves new instructions, Mercury keeps your draft and stops the save and chat refresh. Copy your edits, then select the profile again or close and reopen **Edit bot**. Apply your edits to the latest text. Choose **Save and refresh current chat** to apply the saved instructions to the next message in the attached idle chat.
+
 ### Moving a chat between projects
 
 Close the chat before using the gateway’s [`catalog.session.move`](../crates/gateway/README.md#supported-operations). Choose a destination project or pass `project_id: null` to move out of all projects. Mercury checks both scopes and preserves the transcript, files and branch history. Unbound chats change workspace directly. With native Reliquary, moving a chat transfers its surviving captured turns, Echoes, ordinary Memories and unfinished capture work to the destination REL. Explicit saves keep their request IDs. A Memory backed by more than one chat stays hidden while each REL processes its own remaining evidence. Moving back keeps intervening rewinds. Observations and Relationships stay with the REL that formed them. Changes between projects using the same REL keep the current capture chain.
@@ -69,11 +71,15 @@ In an eligible native Reliquary chat, ask the assistant to remember something an
 
 The [backend parity plan](../BACKEND_PARITY_PLAN.md) gives contributors the implementation order and acceptance checks for Mercury’s gateway, runtime, and clients.
 
+## Reading a public page
+
+Include `@url:https://example.com/guide` in a prompt to attach the page text and its source. Mercury decodes HTML character references once, keeps table cells separated and preserves indentation in preformatted examples. It skips scripts, styles and document metadata. A page that needs JavaScript to show its contents may return little or no text. The extracted page is limited to 400 KiB, with a notice when the text is cut.
+
 ## Local video previews
 
 Build Desktop with `cargo build --locked -p mercury-desktop --features video-frames`. For the desktop launcher use the same feature on `mercury-cliproxyapi-launcher`. Install FFmpeg on PATH. Both builds leave video support off by default.
 
-In a local chat, select a model whose current catalog entry confirms image input. Attach or drop an MP4 up to 4 MiB. The [optional video plugin](../crates/plugins/video/src/lib.rs) samples the first available frame in each two-second interval of the first twelve seconds, up to six frames. It builds one JPEG in chronological order from left to right, then top to bottom. Short clips can yield one frame. The preview omits audio, later footage and motion between samples. Some MP4 codecs and large frames are unsupported. Decoding has a ten-second timeout.
+In a local chat, select a model whose current catalog entry confirms image input. Attach or drop an MP4 up to 4 MiB. The [optional video plugin](../crates/plugins/video/src/lib.rs) samples the first available frame in each two-second interval of the first twelve seconds, up to six frames. It builds one JPEG in chronological order from left to right, then top to bottom. Short clips can yield one frame. The preview omits audio, later footage and motion between samples. When you reopen the chat, the draft shows one sampling and audio notice above the thumbnails. Desktop records which files are previews in the local draft. This detail stays out of the provider request. Older drafts rely on the generated filename and frame layout. Some MP4 codecs and large frames are unsupported. Decoding has a ten-second timeout.
 
 Choose **Cancel video preview** while the clip is being prepared to stop the decoder and keep the rest of the draft.
 
@@ -185,6 +191,10 @@ Operators can run the same `/cpa` commands through Mercury's stock Discord, Tele
 On stock Telegram, `/model` opens the endpoint and provider-group picker. `/model --refresh` reloads the current proxy catalog and refreshes a saved endpoint when you open it from that picker. Use `/model show <saved endpoint ID> --refresh` to reload a saved proxy. Selection applies to the conversation where you opened the picker. An operator can set the profile default for new conversations with `/model <model ID> --provider <route> --global`.
 
 For Telegram configured through the desktop's manual setup, add the allowed users who can run `/cpa` to **CLIProxyAPI operators** under **Messaging → Telegram**. The headless setup accepts the same grants through `gateway telegram configure --cpa-operator-id ID`.
+
+### Bot desktop idle window
+
+The optional computer-use plugin (the gateway's `computer-use` feature, off by default) retires an unused session's bot-owned screen driver after `bot_desktop.idle_stop_minutes` in the profile's `config.yaml` (default 30; `0`, a negative number, infinity or NaN means never). A person holding the screen lease keeps it running, closing the session's final viewer retires it sooner, resuming a session cancels a pending stop, and a takeover claimed before retirement makes it stale so it does not stop the screen.
 
 ## Optional model runtimes
 
@@ -311,6 +321,8 @@ A source revocation uses `{"kind":"source","repository":"https://github.com/exam
 In **Capabilities › Plugins**, open a plugin review and choose **Check compatibility**. Mercury inspects the pinned package in temporary storage. The review names unavailable desktop contributions and offers installation when the package has a supported part.
 
 The desktop checks the catalog at launch and the gateway checks daily. Automatic updates require matching provenance and a reviewed catalog pin for the same repository and subdirectory. A failed update keeps the installed copy. Disabled plugins stay disabled. A withdrawn package stays installed and stops receiving updates.
+
+A new profile can review messaging packages against the bundled catalog. If a saved catalog or withdrawal record is damaged, the Plugins page can still show bundled entries. Import review cannot confirm a package from that fallback. Refresh the catalog in this profile and repeat the review. A cache from an older release must include platform restrictions.
 
 In **Messaging**, Feishu / Lark, Weixin / WeChat and QQ Bot point to catalog packages. Review each package and authorize it again in the destination profile where supported. These entries provide no native connection. Mercury skips upstream Labs settings and credentials for DingTalk, WeCom and Yuanbao. See [migration limits](../docs/limits.md#boundaries-that-affect-operators).
 

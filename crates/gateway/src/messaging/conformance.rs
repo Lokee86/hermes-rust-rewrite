@@ -45,6 +45,7 @@ struct Frame {
 
 struct Sent {
     attempt: SendAttempt,
+    ingress: Ingress,
     evidence: Option<oneshot::Sender<DeliveryResult>>,
 }
 
@@ -236,33 +237,16 @@ impl Adapter for Fixture {
     fn send(
         &self,
         attempt: SendAttempt,
-        _: Ingress,
+        ingress: Ingress,
         _: CancellationToken,
     ) -> AdapterFuture<'_, DeliveryResult> {
         Box::pin(async move {
             let receipt = format!("{}:{}", attempt.part, attempt.attempt);
-            if self.manual {
-                let (evidence, decision) = oneshot::channel();
-                let _ = self
-                    .sent
-                    .send(Sent {
-                        attempt,
-                        evidence: Some(evidence),
-                    })
-                    .await;
-                decision.await.unwrap_or(DeliveryResult::Uncertain)
-            } else {
-                let _ = self
-                    .sent
-                    .send(Sent {
-                        attempt,
-                        evidence: None,
-                    })
-                    .await;
-                DeliveryResult::Confirmed {
-                    receipt,
-                    editable_message: None,
-                }
+            let (evidence, decision) = self.manual.then(oneshot::channel).unzip();
+            let _ = self.sent.send(Sent { attempt, ingress, evidence }).await;
+            match decision {
+                Some(decision) => decision.await.unwrap_or(DeliveryResult::Uncertain),
+                None => DeliveryResult::Confirmed { receipt, editable_message: None },
             }
         })
     }
@@ -2599,6 +2583,15 @@ async fn expiry_discards_a_held_final_and_delivers_the_following_reply() {
 
 #[tokio::test]
 async fn progress_confirmed_after_interruption_retires_the_original_marker() {
+    interrupted_progress(false).await;
+}
+
+#[tokio::test]
+async fn progress_confirmed_after_interruption_uses_the_reconnected_adapter() {
+    interrupted_progress(true).await;
+}
+
+async fn interrupted_progress(reconnect: bool) {
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
     let mut push = Driver::new(Transport::Push, "progress-stop", true);
@@ -2606,11 +2599,18 @@ async fn progress_confirmed_after_interruption_retires_the_original_marker() {
     push.fixture.capabilities.editing = true;
     push.fixture.capabilities.effects.durable_presentation = true;
     let gateway = model.gateway(root.path(), vec![push.config(policy())]).await;
-    let ingress = push.ready().await;
+    let first = push.ready().await;
+    if reconnect {
+        gateway.configure_adapter(push.config(policy())).await.unwrap();
+    }
     let event = dm("held","destination","hold");
     push.push(event.clone()).await;
     let working = push.sent().await;
-    let generation = ingress.active_execution(&event.room,&event.sender).await.unwrap().unwrap();
+    if reconnect {
+        assert_eq!(first.active_execution(&event.room, &event.sender).await, Err(GatewayError::StaleConnection));
+    }
+    // The first listener can be replaced before this marker reaches the adapter.
+    let generation = working.ingress.active_execution(&event.room, &event.sender).await.unwrap().unwrap();
     push.push(control("stop","destination",Control::Interrupt {execution_generation:generation})).await;
     status(&gateway, |s| input(s,"held").is_some_and(|i| i["state"]=="done")).await;
     let id = working.attempt.delivery_id.clone();

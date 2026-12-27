@@ -667,6 +667,105 @@ fn interrupted() -> (tempfile::TempDir, DelegationControls, Progress) {
     (root, controls, candidates.pop().unwrap())
 }
 
+#[test]
+fn reopening_an_old_ledger_only_corrects_failed_continuations() {
+    let (root, ledger, mut row) = interrupted();
+    drop(ledger);
+    let saved = row.recovery.as_mut().unwrap();
+    saved.attempts = 1;
+    saved.recovered = true;
+    let path = root.path().join("delegations.json");
+    for status in ["failed", "completed", "interrupted"] {
+        row.status = status.into();
+        fs::write(&path, json!({"child": row}).to_string()).unwrap();
+        let ledger = DelegationControls::open(root.path()).unwrap();
+        let result = outcome(&ledger.list(None)[0]);
+        assert_eq!(result["status"], status);
+        assert_eq!(result["recovered"], status != "failed", "{status}");
+        assert_eq!(result["resume_attempts"], 1);
+        assert!(ledger.candidates().is_empty());
+    }
+}
+
+#[test]
+fn losing_a_background_save_keeps_the_pending_recovery_warning() {
+    let (root, ledger, mut job) = interrupted();
+    let cancel = CancellationToken::new();
+    ledger.resume(&mut job, true, &cancel).unwrap();
+    assert_eq!(outcome(&job)["recovered"], false);
+    drop(ledger);
+
+    // open synchronously rewrites the queued attempt as interrupted. Its warning
+    // names the recovery rewrite, unlike the later ordinary save error.
+    let blocked = no_room(root.path());
+    let ledger = DelegationControls::open(root.path()).unwrap();
+    blocked.release();
+    let mut retry = ledger.list(None).pop().unwrap();
+    assert_eq!(retry.status, "interrupted");
+    assert_eq!(outcome(&retry)["recovered"], false);
+    assert!(ledger.candidates().is_empty());
+
+    ledger.resume(&mut retry, false, &cancel).unwrap();
+    retry.status = "completed".into();
+    let blocked = no_room(root.path());
+    let failure = ledger.finish(retry);
+    blocked.release();
+    assert_eq!(failure.unwrap_err().to_string(), "Could not save conversation delegations");
+    let warning = ledger.take_storage_warning().unwrap();
+    assert!(warning.starts_with("Could not save the recovered conversation delegations."));
+    assert!(ledger.take_storage_warning().is_none());
+}
+
+#[tokio::test]
+async fn a_failed_continuation_checkpoint_stays_failed_when_its_sibling_settles() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let batch = [0, 1].map(|index| Progress {
+        id: format!("batch-{index}"),
+        delegation_id: "batch".into(),
+        task_index: index,
+        task_count: 2,
+        status: "queued".into(),
+        background: true,
+        recovery: Some(Recovery::new([42; 32])),
+        ..Default::default()
+    });
+    let open = || DelegationControls::open(root.path()).unwrap();
+    open().enqueue(&batch, &cancel).unwrap();
+    let ledger = open();
+    let mut jobs = ledger.candidates().into_iter();
+    let mut first = jobs.next().unwrap();
+    let mut second = jobs.next().unwrap();
+    for job in [&mut first, &mut second] {
+        let token = ledger.resume(job, true, &cancel).unwrap();
+        assert!(ledger.start(job, 2, &token).await.unwrap());
+        job.status = "completed".into();
+    }
+
+    let blocked = no_room(root.path());
+    let failure = ledger.finish(first);
+    blocked.release();
+    assert!(failure.is_err());
+    let failed = outcome(&ledger.list(Some("batch-0"))[0]);
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["recovered"], false);
+    assert_eq!(failed["resume_attempts"], 1);
+    ledger.finish(second).unwrap();
+    assert!(!ledger.has_running_jobs());
+    let warning = ledger.take_storage_warning().unwrap();
+    assert!(warning.contains("Could not save conversation delegations"));
+    assert!(ledger.take_storage_warning().is_none());
+    drop(ledger);
+
+    let reopened = open();
+    let rows = reopened.list(Some("batch"));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(outcome(&rows[0]), failed);
+    assert_eq!(rows[1].status, "completed");
+    assert_eq!(outcome(&rows[1])["recovered"], true);
+    assert!(reopened.candidates().is_empty());
+}
+
 #[tokio::test]
 async fn parent_stop_fences_both_sides_of_a_claim_and_retains_late_results() {
     for late in ["completed", "failed"] {

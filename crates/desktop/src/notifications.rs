@@ -161,15 +161,15 @@ pub(super) fn view(app:&Mercury)->Element<'_,Message>{
 }
 #[cfg(target_os="linux")]
 type Notification<'a> = (&'static str, u32, &'static str, &'static str, &'a str, Vec<String>,
-    std::collections::HashMap<&'static str, zbus::zvariant::Value<'static>>, i32);
+    std::collections::HashMap<&'static str, zbus::Variant<'static>>, i32);
 
 #[cfg(target_os="linux")]
 fn notification_payload(body: &str, mute: bool) -> Notification<'_> {
-    use zbus::zvariant::Value;
+    use zbus::Variant;
     const ID: &str = "io.github.itsflownium.mercury";
     let hints = std::collections::HashMap::from([
-        ("suppress-sound", Value::from(mute)),
-        ("desktop-entry", Value::from(ID)),
+        ("suppress-sound", Variant::from(mute)),
+        ("desktop-entry", Variant::from(ID)),
     ]);
     ("Mercury", 0, ID, "Mercury", body, Vec::new(), hints, -1)
 }
@@ -257,14 +257,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn native_notification_uses_desktop_identity_and_server_timeout() {
-        use zbus::zvariant::Value;
+        use zbus::Variant;
         for mute in [false, true] {
-            let (app, replaces, icon, title, body, actions, hints, timeout) = notification_payload("Response ready", mute);
+            let payload = notification_payload("Response ready", mute);
+            let message = zbus::Message::method_call("/org/freedesktop/Notifications", "Notify")
+                .build(&payload).unwrap();
+            assert_eq!(message.body().signature().to_string_no_parens(), "susssasa{sv}i");
+            let (app, replaces, icon, title, body, actions, hints, timeout) = payload;
             assert_eq!((app, replaces, icon, title, body, timeout),
                 ("Mercury", 0, "io.github.itsflownium.mercury", "Mercury", "Response ready", -1));
             assert!(actions.is_empty());
-            assert_eq!(hints["desktop-entry"], Value::from(icon));
-            assert_eq!(hints["suppress-sound"], Value::from(mute));
+            assert_eq!(hints["desktop-entry"], Variant::from(icon));
+            assert_eq!(hints["suppress-sound"], Variant::from(mute));
         }
     }
 
