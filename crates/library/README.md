@@ -310,13 +310,17 @@ profile intact.
 | `SOUL.md` | Copy the reviewed persona once. An existing local persona keeps precedence. |
 | `memories/MEMORY.md` and `memories/USER.md` | Copy each enabled store separately. The destination's [memory provider](../gateway/README.md#profile-memory-provider) controls which notes reach a chat. |
 | Reliquary | Records, shared project grants and approved identity stay with their original owners. Enroll and grant access separately. |
-| External or plugin memory | Provider records, credentials and configuration stay behind. Choose a supported provider and reconnect it in Memory settings. |
+| External memory | The original service keeps its records. Configure the connector separately and choose the provider in Memory settings. Credentials stay behind. |
+| Memory plugins | Records and configuration stay with the plugin. Set up the plugin separately in the receiving profile. |
 | Other files, links and invalid text | Check `pending` for items requiring manual review. Databases, locks and old note backups never become live notes. |
 
 A source with `memory` in `agent.disabled_toolsets` or the provider set to
 `off` transfers no notes. A default destination switches to `off`. Check
 `pending` if the destination already chose another provider. The two built-in
-note switches work independently.
+note switches work independently. When the source disables the memory toolset
+and still names a provider, the same **Memory provider** entry reports both
+the opt-out and which records stay behind. The report omits private plugin IDs
+and unrecognized provider names.
 
 Mercury lists identical files in `copied`. It can fill a whitespace placeholder
 on first import. A zero-byte file counts as explicitly cleared. A private receipt
@@ -329,6 +333,12 @@ copies. Inspect `memory_recovery_files` and `memory_scope` in the recovery
 folder's `manifest.json`. Restore leaves the current provider, persona and
 notes untouched. Archives created before a deletion can still contain the old
 text. Protect those archives and remove them separately if necessary.
+
+After forgetting a Markdown note, changing providers and reopening the profile
+leaves the note cleared. Restoring an older archive puts its copy in the recovery
+folder. Repeating the forward import leaves the cleared note in `pending`.
+To forget a record held by Reliquary, an external service or a plugin, use that
+provider's own controls. Deleting a local note has no effect on those stores.
 
 A skill disabled in the source stays behind. New enabled skills appear in
 `reviews` and stay inactive until approved. If Mercury has an active managed skill
