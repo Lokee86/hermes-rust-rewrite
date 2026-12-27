@@ -3,7 +3,7 @@ use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
 use iced::{Task, window};
 use std::{
     cell::RefCell,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 #[cfg(target_os = "macos")]
@@ -17,6 +17,9 @@ use nexaccess_unix::Adapter;
 // Windows and macOS keep an activated adapter for the window's lifetime.
 // Only AT-SPI notifies us of deactivation before that window closes.
 static READING: AtomicBool = AtomicBool::new(false);
+// Linux can detach on a different thread while the window is answering a
+// scale or position query. A reconnect must not revive that earlier read.
+static REVISION: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn reading() -> bool {
     READING.load(Ordering::Acquire)
@@ -72,7 +75,7 @@ impl ActivationHandler for Wake {
 #[cfg(target_os = "linux")]
 impl accesskit::DeactivationHandler for Wake {
     fn deactivate_accessibility(&mut self) {
-        READING.store(false, Ordering::Release);
+        disconnect();
     }
 }
 
@@ -89,9 +92,6 @@ struct Session {
 }
 
 thread_local! {
-    // All updates and widget operations run on the window thread. A scale or position
-    // query may finish after a newer chat has reused the same input ID.
-    static REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
@@ -150,15 +150,24 @@ pub(crate) fn open<M: Send + 'static>(
 
 pub(crate) fn close() {
     drop(SESSION.take());
+    disconnect();
+}
+
+fn disconnect() {
     READING.store(false, Ordering::Release);
+    REVISION.fetch_add(1, Ordering::AcqRel);
 }
 
 pub(crate) fn revision() -> u64 {
-    REVISION.get()
+    REVISION.load(Ordering::Acquire)
+}
+
+pub(super) fn current(expected: u64) -> bool {
+    reading() && revision() == expected
 }
 
 pub(crate) fn changed(read: impl FnOnce(window::Id) -> Task<()>) {
-    REVISION.set(revision().wrapping_add(1));
+    REVISION.fetch_add(1, Ordering::AcqRel);
     if reading() {
         SESSION.with_borrow(|slot| {
             if let Some(session) = slot {
@@ -247,4 +256,87 @@ async fn initial_activation_bypasses_a_full_update_queue_and_its_debounce() {
     assert!(requests.next().now_or_never().is_none());
     tokio::time::advance(std::time::Duration::from_millis(64)).await;
     assert!(requests.next().now_or_never().is_none());
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn closing_or_reconnecting_cancels_queued_and_in_flight_reader_queries() {
+    use iced::futures::{FutureExt, StreamExt};
+    use iced_runtime::{Action, task, window::Action::GetScaleFactor};
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
+    let id = window::Id::unique();
+    let (mut wake, observe) = Wake::subscribe(id, |window| window);
+    let mut requests = task::into_stream(observe).unwrap();
+    let read = || {
+        super::read::<()>(
+            id,
+            1.,
+            super::Fields {
+                revision: revision(),
+                entries: vec![],
+            },
+        )
+    };
+    let wait = std::time::Duration::from_millis(32);
+    wake.request_initial_tree();
+    assert!(matches!(requests.next().await, Some(Action::Output(w)) if w == id));
+    for reconnect in [false, true] {
+        wake.changed(read());
+        assert!(requests.next().now_or_never().is_none());
+        close();
+        if reconnect {
+            wake.request_initial_tree();
+            assert!(matches!(requests.next().await, Some(Action::Output(w)) if w == id));
+        }
+        tokio::time::advance(wait).await;
+        assert!(
+            requests.next().now_or_never().is_none(),
+            "cancelled refresh queried the scale"
+        );
+        if !reconnect {
+            wake.request_initial_tree();
+            assert!(matches!(requests.next().await, Some(Action::Output(w)) if w == id));
+        }
+    }
+
+    for cancel in [true, false] {
+        wake.changed(read());
+        assert!(requests.next().now_or_never().is_none());
+        tokio::time::advance(wait).await;
+        let Some(Some(Action::Window(GetScaleFactor(w, reply)))) = requests.next().now_or_never()
+        else {
+            panic!("missing scale query after activation");
+        };
+        assert_eq!(w, id);
+        if cancel {
+            close();
+            wake.request_initial_tree();
+            assert!(matches!(requests.next().await, Some(Action::Output(w)) if w == id));
+        }
+        reply.send(1.5).unwrap();
+        if cancel {
+            assert!(
+                requests.next().now_or_never().is_none(),
+                "an old read crossed a reconnect"
+            );
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(Some(Action::Window(iced_runtime::window::Action::GetPosition(_, reply)))) =
+                requests.next().now_or_never()
+            else {
+                panic!("missing screen position for AT-SPI");
+            };
+            reply.send(Some(iced::Point::ORIGIN)).unwrap();
+        }
+        assert!(matches!(
+            requests.next().now_or_never(),
+            Some(Some(Action::Widget(_)))
+        ));
+        assert!(requests.next().now_or_never().is_none());
+    }
+    close();
 }

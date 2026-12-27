@@ -273,6 +273,12 @@ fn delayed_read_cannot_reuse_a_draft_after_the_chat_changes() {
         );
         ui.operate(&renderer, &mut stale);
         assert!(stale.tree().is_none());
+        crate::accessibility::close();
+        crate::accessibility::simulate_reader();
+        assert!(
+            current.tree().is_none(),
+            "the prior reader's draft survived reconnect"
+        );
     });
 }
 

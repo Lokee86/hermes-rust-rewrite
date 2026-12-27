@@ -207,6 +207,7 @@ impl Mercury {
     pub(super) fn reader_fields(&self) -> accessibility::Fields {
         use super::settings;
         use accessibility::Field;
+        let revision = accessibility::revision();
         // Only these three plain-text inputs expose values. Other controls carry labels only.
         let mut composer = Field::named(super::COMPOSER_ID, tr("Give Mercury a task"));
         composer.role = accesskit::Role::MultilineTextInput;
@@ -223,7 +224,7 @@ impl Mercury {
         let mut key = Field::named(settings::PROVIDER_API_KEY_INPUT, tr("API key"));
         key.role = accesskit::Role::PasswordInput;
         accessibility::Fields {
-            revision: accessibility::revision(),
+            revision,
             entries: vec![
                 composer, palette, models,
                 Field::named(settings::PROVIDER_ENDPOINT_NAME_INPUT, tr("Endpoint name")),

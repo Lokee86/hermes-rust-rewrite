@@ -26,19 +26,36 @@ pub(super) fn foreground<'a, M: 'a>(view: Element<'a, M>) -> Element<'a, M> {
         .into()
 }
 
+// Check on dispatch. A queued read can be superseded while it waits for
+// the coalescing timer or for the window to answer an earlier query.
+fn while_current<T: Send + 'static>(revision: u64, task: Task<T>) -> Task<T> {
+    Task::done(task).then(move |task| {
+        if native::current(revision) {
+            task
+        } else {
+            Task::none()
+        }
+    })
+}
+
 pub(super) fn read<M: Send + 'static>(id: window::Id, scale: f32, values: Fields) -> Task<M> {
+    let revision = values.revision;
     let fields = std::sync::Arc::new(values);
-    window::scale_factor(id).then(move |dpi| {
+    while_current(revision, window::scale_factor(id)).then(move |dpi| {
         let fields = fields.clone();
         #[cfg(target_os = "linux")]
-        let origin = window::position(id).map(move |p| {
+        let origin = while_current(revision, window::position(id)).map(move |p| {
             let p = p.unwrap_or_default();
             iced::Point::new(p.x * dpi, p.y * dpi)
         });
         #[cfg(not(target_os = "linux"))]
         let origin = Task::done(iced::Point::ORIGIN);
         origin.then(move |origin| {
-            widget::operate(surface::Read::new(id, dpi * scale, origin, fields.clone())).discard()
+            while_current(
+                revision,
+                widget::operate(surface::Read::new(id, dpi * scale, origin, fields.clone())),
+            )
+            .discard()
         })
     })
 }

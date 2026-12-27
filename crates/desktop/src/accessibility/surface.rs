@@ -384,7 +384,9 @@ impl Operation for Read {
     }
 
     fn finish(&self) -> Outcome<()> {
-        if let Some(tree) = self.tree() {
+        if let Some(tree) = self.tree()
+            && super::native::current(self.fields.revision)
+        {
             present(self.window, tree, self.origin);
         }
         Outcome::None
