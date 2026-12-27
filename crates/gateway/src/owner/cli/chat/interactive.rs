@@ -114,17 +114,14 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
     terminal.client.close();
     Ok(())
 }
+fn unsafe_for_line(c: char) -> bool {
+    c.is_control()
+        || matches!(c,'\u{2028}'|'\u{2029}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+}
+
 fn single_line(text: &str) -> String {
     text.chars()
-        .map(|c| {
-            if c.is_control()
-                || matches!(c,'\u{2028}'|'\u{2029}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-            {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if unsafe_for_line(c) { ' ' } else { c })
         .collect()
 }
 
@@ -148,6 +145,148 @@ const CONTROLS: &[(&str, &str)] = &[
     (":help", "rpc.discover"),
     (":quit", "rpc.discover"),
 ];
+
+// Only interactive TTYs reach these renderers. Redirected input or output keeps the wire record.
+fn display_value(value: &Value) -> String {
+    if let Some(text) = value.as_str() {
+        let line = single_line(text);
+        if line == text {
+            return line;
+        }
+    }
+    // Preserve escaped line breaks in multiline commands and the full shape of structured details.
+    let json = value.to_string();
+    let mut line = String::new();
+    for ch in json.chars() {
+        if unsafe_for_line(ch) {
+            line.extend(ch.escape_unicode());
+        } else {
+            line.push(ch);
+        }
+    }
+    line
+}
+
+fn render_choices(
+    mut out: impl Write,
+    prompt: &Value,
+    language: Language,
+    can_respond: bool,
+) -> io::Result<()> {
+    if !can_respond || prompt["execution_generation"].as_u64().is_none() {
+        return Ok(());
+    }
+    let (Some(id), Some(choices)) = (prompt["prompt_id"].as_str(), prompt["choices"].as_array())
+    else {
+        return Ok(());
+    };
+    // Only print a command that the line reader can submit unchanged.
+    if id.is_empty()
+        || id.len() > MAX_PROMPT_BYTES.saturating_sub(6)
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+    {
+        return Ok(());
+    }
+    for (choice, label) in [
+        ("deny", language.select("Deny", "拒绝", "拒絕")),
+        (
+            "once",
+            language.select("Allow once", "仅允许一次", "僅允許一次"),
+        ),
+    ] {
+        if choices.iter().any(|c| c == choice) {
+            writeln!(out, "{label}  :{choice} {id}")?;
+        }
+    }
+    Ok(())
+}
+
+fn render_approval(
+    mut out: impl Write,
+    prompt: &Value,
+    language: Language,
+    can_respond: bool,
+) -> io::Result<()> {
+    let Some(fields) = prompt.as_object() else {
+        return writeln!(out, "approval.request  {}", display_value(prompt));
+    };
+    // Separate a request from the preceding streamed delta, even without a trailing newline.
+    writeln!(
+        out,
+        "\n{}",
+        language.select("Approval required", "需要审批", "需要核准")
+    )?;
+    let primary = [
+        ("tool_name", language.select("Tool", "工具", "工具")),
+        ("description", language.select("Request", "请求", "要求")),
+        ("command", language.select("Command", "命令", "指令")),
+    ];
+    for (key, label) in primary {
+        if let Some(value) = fields.get(key) {
+            writeln!(out, "{label}  {}", display_value(value))?;
+        }
+    }
+    // Keep IDs, scope, timeout and any extra review fields supplied by the owner.
+    for (key, value) in fields {
+        if !primary.iter().any(|(name, _)| key == name) {
+            writeln!(out, "{}  {}", single_line(key), display_value(value))?;
+        }
+    }
+    render_choices(out, prompt, language, can_respond)
+}
+
+fn render_resume(
+    mut out: impl Write,
+    session: &str,
+    detail: &Value,
+    language: Language,
+    can_respond: bool,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "\n{}  {}  {}",
+        language.select("Session", "会话", "工作階段"),
+        single_line(session),
+        single_line(detail["info"]["title"].as_str().unwrap_or_default())
+    )?;
+    render_transcript(&mut out, detail)?;
+    for pending in detail["pending"].as_array().into_iter().flatten() {
+        writeln!(
+            out,
+            "{}  {}",
+            display_value(&pending["admission_id"]),
+            display_value(&pending["status"])
+        )?;
+    }
+    for prompt in detail["prompts"].as_array().into_iter().flatten() {
+        render_approval(&mut out, prompt, language, can_respond)?;
+    }
+    Ok(())
+}
+
+fn render_recovery(
+    mut out: impl Write,
+    detail: &Value,
+    disconnected: bool,
+    language: Language,
+) -> io::Result<()> {
+    if disconnected {
+        return writeln!(out, "\n{}", language.select(
+            "Connection lost. Type :reconnect to reopen this session without resending your message.",
+            "连接已断开。输入 :reconnect 重新连接此会话，不会重发消息。",
+            "連線已中斷。輸入 :reconnect 重新連接此工作階段，不會重送訊息。",
+        ));
+    }
+    let error = detail.get("message").unwrap_or(detail);
+    writeln!(
+        out,
+        "\n{}  {}",
+        language.select("Error", "错误", "錯誤"),
+        display_value(error)
+    )
+}
 
 fn render_sessions(mut out: impl Write, page: &Value, more: bool) -> io::Result<()> {
     for row in page["sessions"].as_array().into_iter().flatten() {
@@ -253,25 +392,25 @@ impl<'a> Terminal<'a> {
         let detail = &value["payload"];
         let mut out = io::stdout().lock();
         match kind {
-            "session.resume" => {
-                writeln!(
-                    out,
-                    "\n{}  {}",
-                    single_line(&self.session),
-                    single_line(detail["info"]["title"].as_str().unwrap_or_default())
-                )?;
-                render_transcript(&mut out, detail)?;
-                for pending in detail["pending"].as_array().into_iter().flatten() {
-                    writeln!(out, "{}  {}", pending["admission_id"], pending["status"])?;
-                }
-                for prompt in detail["prompts"].as_array().into_iter().flatten() {
-                    writeln!(
-                        out,
-                        "approval.request  {}",
-                        single_line(&prompt.to_string())
-                    )?;
-                }
-            }
+            "session.resume" => render_resume(
+                &mut out,
+                &self.session,
+                detail,
+                Language::detect(),
+                self.methods.contains("approval.respond"),
+            )?,
+            "approval.request" => render_approval(
+                &mut out,
+                detail,
+                Language::detect(),
+                self.methods.contains("approval.respond"),
+            )?,
+            "chat.disconnected" | "chat.error" => render_recovery(
+                &mut out,
+                detail,
+                kind == "chat.disconnected",
+                Language::detect(),
+            )?,
             "message.delta" => write!(
                 out,
                 "{}",
@@ -690,6 +829,86 @@ mod tests {
             vec!["--resume"],
         ] {
             assert!(selected(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err());
+        }
+    }
+
+    fn approval() -> Value {
+        json!({
+            "prompt_id":"req-2","tool_name":"list_files","description":"Review files",
+            "command":"list_files({\"folder\":\"资料\"})","choices":["once","deny"],
+            "execution_generation":7,"allow_permanent":false,
+            "review":{"scope":"current session"}
+        })
+    }
+
+    #[test]
+    fn a_resumed_approval_matches_the_live_request_after_a_long_transcript() {
+        let prompt = approval();
+        let mut live = vec![];
+        render_approval(&mut live, &prompt, Language::English, true).unwrap();
+        let live = String::from_utf8(live).unwrap();
+        assert!(live.starts_with("\nApproval required\nTool  list_files\n"));
+        assert!(live.contains("Command  list_files({\"folder\":\"资料\"})\n"));
+        assert!(live.contains("review  {\"scope\":\"current session\"}\n"));
+        assert!(live.contains("allow_permanent  false\n"));
+        assert!(live.contains("execution_generation  7\n"));
+        assert!(live.ends_with("Deny  :deny req-2\nAllow once  :once req-2\n"));
+        let messages: Vec<_> = (0..512)
+            .map(|n| json!({"role":"assistant","text":format!("response {n}")}))
+            .collect();
+        let snapshot = json!({"info":{"title":"重新连接"},"messages":messages,"prompts":[prompt]});
+        let mut resumed = vec![];
+        render_resume(&mut resumed, "chat", &snapshot, Language::English, true).unwrap();
+        let resumed = String::from_utf8(resumed).unwrap();
+        assert!(resumed.starts_with("\nSession  chat  重新连接\n"));
+        assert!(resumed.contains("response 511"));
+        assert!(resumed.ends_with(&live));
+    }
+
+    #[test]
+    fn interactive_hints_only_offer_advertised_choices_on_a_current_request() {
+        let mut prompt = approval();
+        for (can_respond, generation, id) in [
+            (false, json!(7), "req-2"),
+            (true, Value::Null, "req-2"),
+            (true, json!(7), ""),
+            (true, json!(7), "a\nb"),
+        ] {
+            prompt["execution_generation"] = generation;
+            prompt["prompt_id"] = json!(id);
+            let mut out = vec![];
+            render_approval(&mut out, &prompt, Language::English, can_respond).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("Review files"));
+            assert!(!text.contains(":once") && !text.contains(":deny"));
+        }
+        let mut prompt = approval();
+        prompt["choices"] = json!(["deny"]);
+        prompt["command"] = json!("check\nfile\u{1b}[2J\u{202e}");
+        let mut out = vec![];
+        render_approval(&mut out, &prompt, Language::English, true).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(":deny req-2"));
+        assert!(!text.contains(":once"));
+        assert!(text.contains(r"check\nfile\u001b[2J\u{202e}"));
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn terminal_recovery_keeps_commands_literal_in_each_language() {
+        for (language, notice, deny, failure) in [
+            (Language::English, "Connection lost.", "Deny", "Error"),
+            (Language::Simplified, "连接已断开", "拒绝", "错误"),
+            (Language::Traditional, "連線已中斷", "拒絕", "錯誤"),
+        ] {
+            let mut out = vec![];
+            render_recovery(&mut out, &Value::Null, true, language).unwrap();
+            render_recovery(&mut out, &json!({"message":"Try :status"}), false, language).unwrap();
+            render_approval(&mut out, &approval(), language, true).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains(notice) && text.contains(":reconnect"));
+            assert!(text.contains(&format!("{failure}  Try :status\n")));
+            assert!(text.contains(&format!("{deny}  :deny req-2\n")));
         }
     }
 }
