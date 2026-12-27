@@ -68,30 +68,26 @@ async fn invalid_input_missing_decoder_and_pre_cancel_return_no_image() {
 }
 
 #[cfg(unix)]
-fn decoder(script: &str) -> tempfile::TempPath {
-    use std::{fs, os::unix::fs::PermissionsExt};
-    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    path
+async fn decode_fixture(script: &str, cancel: &CancellationToken, limit: Duration) -> Result<Storyboard> {
+    // A concurrent fork can retain a writable descriptor for a freshly created
+    // executable on Linux. Run the fixed test script with an existing interpreter.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script, "fixture-decoder"]);
+    decode_in(b"0000ftypfixture", cancel, cmd, limit, std::env::temp_dir()).await
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn decoder_output_must_fit_six_frames_and_exit_successfully() {
     let cancel = CancellationToken::new();
-    let input = b"0000ftypfixture";
     let limit = Duration::from_secs(5);
     let six = "dd if=/dev/zero bs=442368 count=6";
-    let exact = decoder(six);
-    let result = decode(input, &cancel, exact.as_os_str(), limit)
-        .await
-        .unwrap();
+    let result = decode_fixture(six, &cancel, limit).await.unwrap();
     assert_eq!(result.frames, 6);
-    let extra = decoder(&format!("{six}\nprintf x"));
-    let failed = decoder("dd if=/dev/zero bs=442368 count=1\nexit 1");
-    for (program, expected) in [(&extra, "frame budget"), (&failed, "Could not decode")] {
-        let error = decode(input, &cancel, program.as_os_str(), limit)
+    let extra = format!("{six}\nprintf x");
+    let failed = "dd if=/dev/zero bs=442368 count=1\nexit 1";
+    for (script, expected) in [(extra.as_str(), "frame budget"), (failed, "Could not decode")] {
+        let error = decode_fixture(script, &cancel, limit)
             .await
             .err()
             .unwrap();
@@ -183,7 +179,7 @@ async fn cancelled_and_failed_decodes_release_their_temp_files() {
     let error = decode_in(
         input,
         &cancel,
-        missing,
+        Command::new(missing),
         Duration::from_secs(5),
         dir.path().to_path_buf(),
     )
@@ -198,7 +194,7 @@ async fn cancelled_and_failed_decodes_release_their_temp_files() {
     let quitter = OsStr::new("false");
     for timeout in [Duration::from_secs(10), Duration::ZERO] {
         assert!(
-            decode_in(input, &cancel, quitter, timeout, dir.path().to_path_buf())
+            decode_in(input, &cancel, Command::new(quitter), timeout, dir.path().to_path_buf())
                 .await
                 .is_err()
         );
@@ -207,7 +203,7 @@ async fn cancelled_and_failed_decodes_release_their_temp_files() {
     let pending = decode_in(
         input,
         &cancel,
-        quitter,
+        Command::new(quitter),
         Duration::from_secs(10),
         dir.path().to_path_buf(),
     );
@@ -219,12 +215,11 @@ async fn cancelled_and_failed_decodes_release_their_temp_files() {
 #[cfg(unix)]
 #[tokio::test]
 async fn interrupted_decodes_do_not_return_partial_frames() {
-    let slow = decoder("printf x\nexec sleep 5");
-    let input = b"0000ftypfixture";
+    let slow = "printf x\nexec sleep 5";
     let cancel = CancellationToken::new();
-    let deadline = decode(input, &cancel, slow.as_os_str(), Duration::from_millis(20)).await;
+    let deadline = decode_fixture(slow, &cancel, Duration::from_millis(20)).await;
     assert!(deadline.err().unwrap().to_string().contains("timed out"));
-    let pending = decode(input, &cancel, slow.as_os_str(), Duration::from_secs(2));
+    let pending = decode_fixture(slow, &cancel, Duration::from_secs(2));
     let (result, ()) = tokio::join!(biased; pending, async { cancel.cancel() });
     assert!(result.err().unwrap().to_string().contains("cancelled"));
 }
