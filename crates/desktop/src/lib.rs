@@ -1273,6 +1273,9 @@ impl Mercury {
             self.attach_menu = false;
             return Some(widget::operation::focus(COMPOSER_ID));
         }
+        if self.screen == Screen::Cron {
+            return self.escape_scheduled(*modifiers, window);
+        }
         if let Some(task) = self.escape_chat_input(*modifiers, window) {
             return Some(task);
         }
@@ -1297,6 +1300,19 @@ impl Mercury {
             return Some(widget::operation::focus(COMPOSER_ID));
         }
         let _ = self.toggle_chat_search();
+        Some(widget::operation::focus(COMPOSER_ID))
+    }
+    /// Handle plain Escape on the uncovered Routines screen (even when a form or search input
+    /// captured the key): step back through dialogs, gallery, editor, or search before returning
+    /// to Chat and focusing the composer.
+    fn escape_scheduled(&mut self, modifiers: keyboard::Modifiers, window: iced::window::Id) -> Option<Task<Message>> {
+        if self.webview.window != Some(window) || !modifiers.is_empty() || !self.main_window_uncovered() { return None; }
+        if let Some(action) = self.scheduled.escape_action() {
+            return Some(self.update(Message::Scheduled(action)));
+        }
+        self.screen = Screen::Chat;
+        self.layout_menu = false;
+        self.attach_menu = false;
         Some(widget::operation::focus(COMPOSER_ID))
     }
     /// Whether the main window has no modal, overlay, or floating input surface layered over it.
