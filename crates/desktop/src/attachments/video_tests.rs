@@ -129,6 +129,45 @@ fn only_the_original_job_can_publish_to_its_session_and_model() {
 }
 
 #[test]
+fn cancelling_a_preview_releases_only_its_own_slot_and_ignores_late_results() {
+    use crate::interaction_tests::element_texts;
+    isolated_ui_test(|| {
+        let mut app = chat(Some(true));
+        let job = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        app.draft_files.video = Some((job, cancel.clone().drop_guard()));
+        app.draft_files.pending = 2; // One other capture is in flight.
+        let button_visible = |app: &Mercury| {
+            element_texts(app.draft_files.view().map(Message::Attachment))
+                .iter().any(|text| text == tr("Cancel video preview"))
+        };
+        let request = Request {
+            job,
+            session: app.current.as_ref().unwrap().id.clone(),
+            epoch: app.run_id,
+            draft: app.draft_epoch,
+            owner: app.catalog_owner(),
+            model: app.config.model.clone(),
+            group: app.models.options.provider_group.clone(),
+        };
+        assert!(button_visible(&app));
+        let _ = app.attachment_action(Action::CancelVideo(job));
+        assert!(cancel.is_cancelled());
+        assert_eq!(app.draft_files.pending, 1);
+        assert!(!button_visible(&app));
+
+        let _work = app.attachment_action(Action::Drop("next.mp4".into()));
+        let next = app.draft_files.video.as_ref().unwrap().0;
+        let _ = app.attachment_action(Action::CancelVideo(job));
+        let _ = app.attachment_action(Action::VideoReady(request, Err("cancelled".into())));
+        assert_eq!(app.draft_files.video.as_ref().unwrap().0, next);
+        assert_eq!(app.draft_files.pending, 2);
+        assert!(button_visible(&app));
+        assert!(app.banner.is_none() && app.draft_files.files.is_empty());
+    });
+}
+
+#[test]
 fn video_reserves_one_slot_and_does_not_claim_regular_files() {
     isolated_ui_test(|| {
         let mut app = chat(Some(true));

@@ -18,6 +18,7 @@ pub const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 pub const OPENAI: &str = "https://api.openai.com/v1";
 pub const ANTHROPIC: &str = "https://api.anthropic.com/v1";
 pub const GOOGLE_AI_STUDIO: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+pub const MARTLLM: &str = "https://api.martllm.com/v1";
 pub const CLIPROXYAPI: &str = "http://127.0.0.1:8317/v1";
 pub const OPENCODE_GO: &str = "https://opencode.ai/inference/go";
 pub const COMMANDCODE: &str = "https://api.commandcode.ai/provider/v1";
@@ -34,6 +35,7 @@ const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
 
 mod audio;
 mod checkpoints;
+pub(crate) mod media;
 pub(crate) use checkpoints::RefitRequired;
 mod missing_model;
 mod inference;
@@ -200,6 +202,7 @@ impl Config {
                     | "api.openai.com"
                     | "api.anthropic.com"
                     | "generativelanguage.googleapis.com"
+                    | "api.martllm.com"
             )
         ) {
             ensure!(
@@ -496,6 +499,7 @@ fn official_key_env(base_url: &str) -> Option<&'static str> {
             "generativelanguage.googleapis.com",
             "/v1beta/openai" | "/v1beta/openai/chat/completions",
         ) => Some("GEMINI_API_KEY"),
+        ("api.martllm.com", "/v1" | "/v1/chat/completions") => Some("MARTLLM_API_KEY"),
         ("opencode.ai", "/inference/go" | "/zen/go" | "/zen/go/v1") => Some("OPENCODE_GO_API_KEY"),
         ("api.commandcode.ai", "/provider/v1" | "/provider") => Some("COMMAND_CODE_API_KEY"),
         _ => None,
@@ -569,8 +573,9 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                     let mut message = json!({"role":"tool","tool_call_id":id,"content":result});
                     if let Some(content) = content {
                         message["tool_media"] = content.parts(directory)?;
-                    } else if name.contains("__") && let Some(parts) = crate::tool_media::legacy_parts(result,directory) {
-                        message["content"] = json!("See the attached tool result.");
+                    } else if let Some(legacy) = crate::tool_media::legacy_parts(name, result, directory) {
+                        let (summary, parts) = legacy?;
+                        message["content"] = Value::String(summary);
                         message["tool_media"] = parts;
                     }
                     match slot {
@@ -1164,9 +1169,17 @@ struct ProviderFailure {
     status: Option<reqwest::StatusCode>,
     retry_until: Option<Instant>,
     cooldown_route: Option<[u8; 32]>,
+    plan_limit: Option<crate::accounts::plan_allowance::TurnLimit>,
     committed: bool,
     /// What the provider reported for the reply it did not finish.
     usage: Option<crate::usage::Usage>,
+}
+
+/// Notify the active chat before fallback can hide the refusal.
+pub(crate) fn report_plan_limit(error: Option<&anyhow::Error>, events: &async_channel::Sender<crate::Event>) {
+    if let Some(limit) = error.and_then(|e| e.downcast_ref::<ProviderFailure>()).and_then(|e| e.plan_limit.as_ref()) {
+        let _ = events.try_send(crate::Event::PlanLimit(limit.clone()));
+    }
 }
 
 /// Tokens reported with a reply that ended in this error.
@@ -1182,6 +1195,7 @@ impl ProviderFailure {
             status: None,
             retry_until: None,
             cooldown_route: None,
+            plan_limit: None,
             committed: false,
             usage: None,
         }
@@ -1894,6 +1908,15 @@ impl Provider {
         self.identity_for(&self.endpoint, &self.key())
     }
 
+    /// Only an actual model response can report a limit. A local cooldown may instead
+    /// have come from a temporary outage with Retry-After.
+    fn plan_limit(&self, kind: FailureKind, credential: &RequestCredential) -> Option<crate::accounts::plan_allowance::TurnLimit> {
+        if !matches!(kind, FailureKind::RateLimit | FailureKind::Quota) {
+            return None;
+        }
+        crate::accounts::turn_limit(self.unresolved.as_ref()?, credential)
+    }
+
     pub(crate) fn cooldown_identity(&self) -> [u8; 32] {
         let keys = self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = keys.current.as_deref().unwrap_or(&self.config.api_key);
@@ -1925,6 +1948,10 @@ impl Provider {
     pub(crate) fn with_pool_member(mut self, member: crate::fallback::Member) -> Self {
         self.pool_member = Some(member);
         self
+    }
+
+    pub(crate) fn is_fallback(&self) -> bool {
+        self.fallback_credentials.is_some()
     }
 
     pub(crate) fn protect_fallback(mut self, credentials: Vec<String>) -> Self {
@@ -2781,6 +2808,7 @@ impl Provider {
                 member.reject(&self.config)?;
             }
             failure.message = self.error_message(&failure.message);
+            failure.plan_limit = self.plan_limit(failure.kind, &credential);
             let error = failure.into();
             crate::fallback::note_failure(self, &error);
             return Err(error);

@@ -1,7 +1,7 @@
 //! A self-contained HSV colour picker for the "Make it yours" accent and background slots.
-//! A saturation/value square, a hue slider and a hex field; the chosen colour is applied to
-//! `shell_art` on Apply and restored to the default preset on Reset. Colours are applied
-//! literally, including combinations that read poorly.
+//! A saturation/value square, a hue slider and a hex field; an accent pick previews live across
+//! the shell (`$accentPreview`) until Apply saves it or Close discards it, and Reset restores the
+//! default preset. Colours are applied literally, including combinations that read poorly.
 use crate::i18n::tr;
 use super::{Mercury, shell_art, ui};
 use iced::{
@@ -87,9 +87,18 @@ impl State {
     }
 }
 
+/// While the accent slot is open, paint the whole shell with the picked colour immediately; the
+/// saved preference only changes on Apply. The background slot has no live preview.
+fn preview_accent(app: &Mercury) {
+    if app.color_picker.is_open(Which::Accent) {
+        shell_art::set_accent_preview(Some(app.color_picker.hsv.to_color()));
+    }
+}
+
 pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<super::Message> {
     match action {
         Action::Open(which) => {
+            shell_art::set_accent_preview(None);
             let color = match which {
                 Which::Accent => shell_art::accent().fill(),
                 Which::Background => shell_art::ground(app.dark).base,
@@ -101,11 +110,13 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<super::Mes
             app.color_picker.hsv.v = v.clamp(0.0, 1.0);
             app.color_picker.hex = shell_art::hex(app.color_picker.hsv.to_color());
             app.color_picker.hex_error = false;
+            preview_accent(app);
         }
         Action::Hue(h) => {
             app.color_picker.hsv.h = h.rem_euclid(360.0);
             app.color_picker.hex = shell_art::hex(app.color_picker.hsv.to_color());
             app.color_picker.hex_error = false;
+            preview_accent(app);
         }
         Action::Hex(value) => {
             app.color_picker.hex = value.clone();
@@ -113,11 +124,14 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<super::Mes
                 Some(color) => {
                     app.color_picker.hsv = Hsv::from_color(color);
                     app.color_picker.hex_error = false;
+                    preview_accent(app);
                 }
+                // An unfinished value keeps the last valid preview, as the hex text keeps its typing.
                 None => app.color_picker.hex_error = !value.trim().is_empty(),
             }
         }
         Action::Reset => {
+            shell_art::set_accent_preview(None);
             let Some(which) = app.color_picker.open.take() else { return iced::Task::none() };
             let choice = match which {
                 Which::Accent => shell_art::Choice { accent: Some(shell_art::Accent::Blue), ..Default::default() },
@@ -131,6 +145,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<super::Mes
             if app.color_picker.hex_error {
                 return iced::Task::none();
             }
+            shell_art::set_accent_preview(None);
             let Some(which) = app.color_picker.open.take() else { return iced::Task::none() };
             let color = app.color_picker.hsv.to_color();
             let choice = match which {
@@ -141,7 +156,10 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<super::Mes
                 app.error(crate::tr_format!("Could not save the color: {e}", "无法保存颜色：{e}", "無法儲存顏色：{e}"));
             }
         }
-        Action::Close => app.color_picker.open = None,
+        Action::Close => {
+            shell_art::set_accent_preview(None);
+            app.color_picker.open = None;
+        }
     }
     iced::Task::none()
 }
@@ -349,6 +367,69 @@ mod tests {
             let _ = app.update(Message::ColorPicker(Action::Close));
             assert!(!app.color_picker.is_open(Which::Accent) && !app.color_picker.is_open(Which::Background));
             assert_eq!(shell_art::accent(), shell_art::Accent::Blue, "Close saves nothing");
+        });
+    }
+
+    #[test]
+    fn the_accent_preview_repaints_the_shell_live_and_only_apply_saves_it() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let saved = |root: &std::path::Path| -> shell_art::Choices {
+                std::fs::read(root.join("portal-preferences.json")).ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+            };
+            assert_eq!(shell_art::accent(), shell_art::Accent::Blue, "the default accent is Blue");
+
+            // Typing a valid hex previews it across the whole shell at once, without saving it.
+            let _ = app.update(Message::ColorPicker(Action::Open(Which::Accent)));
+            let _ = app.update(Message::ColorPicker(Action::Hex("#ae77ff".into())));
+            assert_eq!(shell_art::hex(shell_art::accent().fill()), "#ae77ff");
+            assert_eq!(shell_art::accent().id(), "custom");
+            assert_ne!(saved(&root).accent, "custom", "the preview is not persisted");
+
+            // An unfinished value keeps the last valid preview and flags the field.
+            let _ = app.update(Message::ColorPicker(Action::Hex("#nope".into())));
+            assert!(app.color_picker.hex_error);
+            assert_eq!(shell_art::hex(shell_art::accent().fill()), "#ae77ff");
+
+            // Dragging the square and the hue repaints live too, matching the hex field.
+            let _ = app.update(Message::ColorPicker(Action::Sv(0.5, 0.5)));
+            let dragged = shell_art::hex(shell_art::accent().fill());
+            assert_ne!(dragged, "#ae77ff");
+            assert_eq!(dragged, app.color_picker.hex);
+            let _ = app.update(Message::ColorPicker(Action::Hue(120.0)));
+            assert_eq!(shell_art::hex(shell_art::accent().fill()), app.color_picker.hex);
+
+            // Close discards the preview and leaves the saved Blue accent.
+            let _ = app.update(Message::ColorPicker(Action::Close));
+            assert_eq!(shell_art::accent(), shell_art::Accent::Blue);
+            assert_ne!(saved(&root).accent, "custom");
+
+            // Editing the background slot never previews the accent.
+            let _ = app.update(Message::ColorPicker(Action::Open(Which::Background)));
+            let _ = app.update(Message::ColorPicker(Action::Hex("#0a0b0c".into())));
+            assert_eq!(shell_art::accent(), shell_art::Accent::Blue);
+            let _ = app.update(Message::ColorPicker(Action::Close));
+
+            // Reset drops the preview and returns the slot to Blue without saving the pick.
+            let _ = app.update(Message::ColorPicker(Action::Open(Which::Accent)));
+            let _ = app.update(Message::ColorPicker(Action::Hex("#abcdef".into())));
+            assert_eq!(shell_art::hex(shell_art::accent().fill()), "#abcdef");
+            let _ = app.update(Message::ColorPicker(Action::Reset));
+            assert_eq!(shell_art::accent(), shell_art::Accent::Blue);
+            assert_eq!(saved(&root).accent, "blue");
+
+            // Apply commits the previewed colour and ends the preview.
+            let _ = app.update(Message::ColorPicker(Action::Open(Which::Accent)));
+            let _ = app.update(Message::ColorPicker(Action::Hex("#123456".into())));
+            let _ = app.update(Message::ColorPicker(Action::Apply));
+            assert_eq!(shell_art::hex(shell_art::accent().fill()), "#123456");
+            assert_eq!(shell_art::accent().id(), "custom");
+            let persisted = saved(&root);
+            assert_eq!(persisted.accent, "custom");
+            assert_eq!(persisted.accent_custom.as_deref(), Some("#123456"));
+            assert!(!app.color_picker.is_open(Which::Accent));
         });
     }
 

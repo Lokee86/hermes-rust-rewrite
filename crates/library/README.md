@@ -330,12 +330,14 @@ folder's `manifest.json`. Restore leaves the current provider, persona and
 notes untouched. Archives created before a deletion can still contain the old
 text. Protect those archives and remove them separately if necessary.
 
-A skill disabled in the source stays behind. Each enabled skill folder becomes
-a managed-skill review, listed in `reviews`. Nothing
-in it is used until that review is accepted. A skill Mercury already has with
-the same files counts as copied. A skill with a different version, or one that
-breaks the managed-skill rules (frontmatter, supporting folders, size), comes
-back in `pending` with the reason.
+A skill disabled in the source stays behind. New enabled skills appear in
+`reviews` and stay inactive until approved. If Mercury has an active managed skill
+with the same name, the report identifies its revision and origin.
+Matching files count as `copied` without another review. Different files stay
+in `pending`. To keep both versions, make a copy with a new folder name and
+a matching `name` in `SKILL.md` before importing again. Neither outcome
+changes the existing skill or its origin. Invalid folders also appear in
+`pending` with a reason.
 
 Supported prompt routines in `cron/jobs.json` appear in `routines` with a
 Mercury id and a pending review. The preview shows the schedule, time zone,
@@ -429,6 +431,7 @@ println!("wrote {:?}, kept {:?}", report.written, report.kept);
 | `skills/<category>/<name>/` | Managed | Staged as a complete folder | Refresh pristine files, retire unchanged removed files and keep local additions and edits. Refuse a collision with another installed skill before writing. |
 | `memories/`, `sessions/`, `logs/`, `plans/`, `workspace/`, `home/`, `backups/`, `uploads/`, `cache/`, `local/`, `plugin-data/`, `state-snapshots/` | Preserved | Never read | Never touched |
 | `profiles/` and its children | Preserved | No child profiles installed | Child identities, configuration and data stay local even with `force_config` |
+| `agent-settings.json` and `managed/` at the profile root | Preserved | Excluded even when named in the manifest | Operator settings, administrator pins and the remote layer survive `force_config` |
 | `.env`, `auth.json`, `accounts-oauth.json`, `.mercury-storage-key` and its `.lock`, and `state.db` / `mercury.db` with their `-wal`, `-shm` and `-journal` sidecars, at any depth | Preserved | Never read | Never touched |
 | `mercury-profile-identity.json` | Preserved | Never written: the installer mints the profile's id | Never replaced, even when the manifest claims the file |
 

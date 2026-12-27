@@ -2,6 +2,15 @@
 
 **Installed package migration.** [#321](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/321) supersedes this bundled adapter proposal. For an installed Weixin catalog package, preserve settings and binding intent under the [migration rules](ADAPTER_CONTRACT.md#package-migration-and-labs). Before advertising support, verify peer conversations and media through the native owner.
 
+## Verifying an installed package
+
+Run `cargo test --locked -p mercury-gateway-core --lib a_peer_replay_with_restaged_media` for the [shared owner fixture](src/messaging/media_conformance.rs). It uses a test transport. For [#742](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/742), record the Mercury revision, installed package version and date alongside these separate checks.
+
+1. Import into a disposable profile without the package. Confirm the review reports the missing package and no connection starts.
+2. Install and review the package, reconnect a controlled account and verify its intended peer. Send a text marker with two distinct, ordered files. Check the peer's reply and the names and contents of both files.
+3. Restart the owner and connection on that profile. Replay the same event through the package fixture. Check the peer and session, the cursor and a single confirmed reply. Sending the same text again with a fresh event ID is a new message.
+4. Disable the connection and restart. Confirm later input causes no model turn or delivery. Report fixture and live results separately, omitting account identifiers, credentials and message contents.
+
 ## Superseded transport design
 
 The design and acceptance tests below are historical. They do not describe a registered Mercury transport or block the [adapter sequence](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order).

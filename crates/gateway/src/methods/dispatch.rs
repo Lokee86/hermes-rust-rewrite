@@ -793,7 +793,7 @@ impl Shared {
                                     .ok_or_else(|| anyhow::anyhow!("Unknown toolset: {name}"))?);
                             }
                             let mut changes = serde_json::Map::new();
-                            for key in ["file_tools", "terminal_tools", "skill_tools", "memory_tool", "clock_tools"] {
+                            for key in ["file_tools", "terminal_tools", "skill_tools", "memory_tool", "clock_tools", "web_tools", "media_tools"] {
                                 changes.insert(key.to_owned(), json!(keys.contains(key)));
                             }
                             ProfileSettings::update(&profile, &changes)?;
@@ -970,7 +970,10 @@ impl Shared {
                 if wanted.is_none() { wanted = optional_string(params, "id")?; }
                 let wanted = wanted.map(str::to_owned);
                 let settings = blocking(move || ProfileSettings::load(library.root())).await?;
-                tool_show(&settings, wanted.as_deref())
+                let route = mercury_engine::media_tools::Route::from_config(&self.provider());
+                let routes = mercury_engine::media_tools::reports(&settings, &route, self.image_plugin.is_some())
+                    .into_iter().map(|report| (report.tool, report.to_json())).collect();
+                tool_show(&settings, &routes, wanted.as_deref())
             }
             // Upstream tools.configure (tui_gateway/methods_tools.py): persist a
             // toolset / MCP enable-disable change; a live session_id is rebuilt.

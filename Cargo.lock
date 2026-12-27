@@ -5623,6 +5623,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-codex-runtime-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "mercury-engine",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mercury-desktop"
 version = "0.5.0"
 dependencies = [
@@ -5791,15 +5804,19 @@ dependencies = [
  "futures-util",
  "mercury-a2a-plugin",
  "mercury-acp-plugin",
+ "mercury-codex-runtime-plugin",
  "mercury-discord-plugin",
  "mercury-engine",
  "mercury-gateway-core",
+ "mercury-image-plugin",
  "mercury-kanban-plugin",
  "mercury-library",
  "mercury-local-prompt-history-plugin",
+ "mercury-management-plugin",
  "mercury-openai-plugin",
  "mercury-optimization-plugin",
  "mercury-pdf-plugin",
+ "mercury-relay-plugin",
  "mercury-reliquary-plugin",
  "mercury-signal-plugin",
  "mercury-slack-plugin",
@@ -5866,6 +5883,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-image-plugin"
+version = "0.5.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde_json",
+]
+
+[[package]]
 name = "mercury-kanban-plugin"
 version = "0.5.0"
 dependencies = [
@@ -5914,6 +5939,19 @@ dependencies = [
  "tempfile",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mercury-management-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "mercury-engine",
+ "mercury-library",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -5993,6 +6031,26 @@ dependencies = [
  "pyo3-build-config",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "mercury-relay-plugin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "mercury-gateway-core",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]

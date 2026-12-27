@@ -48,7 +48,7 @@ fn is_migration_store(name: &std::ffi::OsStr) -> bool {
 fn omit_profile_archive_member(member: &Path) -> bool {
     // Managed enrollment and pending desktop actions belong to this installation.
     member == Path::new("plugin-data/reliquary-storage.json")
-        || archive::desktop_entry(member)
+        || archive::device_entry(member)
         || (member.parent() == Some(Path::new("")) && member.file_name().is_some_and(|leaf| {
             // Leave out exact installed names even if an optional companion appeared
             // after capturing the protected identities. Do not fold user filenames.
@@ -441,7 +441,8 @@ impl Library {
         // restored profile refuses to open.
         let archive = Library::open_holding(&profile, locks.last())?.holding_catalog(|| {
             let _copy = archive::snapshot(&profile, &copy)?;
-            backup_archive::write(&profile, name, dest, &LIVE_DATABASE_FILES, omit_profile_archive_member)
+            let protected = [LIVE_DATABASE_FILES.as_slice(), archive::RESTART_FILES.as_slice()].concat();
+            backup_archive::write(&profile, name, dest, &protected, omit_profile_archive_member)
         })?;
         archive.persist(dest).context("Could not write the profile archive")?;
         Ok(())
@@ -1282,11 +1283,16 @@ mod tests {
             profile.join(alias),
         ).unwrap();
 
+        fs::write(profile.join("gateway-restarts.sqlite3"), "local receipt").unwrap();
+        fs::hard_link(profile.join("gateway-restarts.sqlite3"), profile.join("restart-alias.bin")).unwrap();
+        fs::write(profile.join("gateway-restarts.sqlite3.notes"), "notes").unwrap();
         let archive = dir.path().join("hardlink.tar.gz");
         source.export_profile("hardlink", &archive).unwrap();
         let output = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
         assert!(output.status.success());
         let listing = String::from_utf8(output.stdout).unwrap();
+        assert!(!listing.lines().any(|entry| entry == "hardlink/restart-alias.bin"));
+        assert!(listing.lines().any(|entry| entry == "hardlink/gateway-restarts.sqlite3.notes"));
         assert!(!listing.lines().any(|entry| entry == format!("hardlink/{alias}")),
             "a hard link to the live database must not be copied into the archive");
 
