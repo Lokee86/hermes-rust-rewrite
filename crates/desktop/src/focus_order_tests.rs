@@ -370,6 +370,20 @@ fn escape_cancels_chat_rename_and_closes_chat_search_even_when_captured() {
         assert!(app.rename.is_some() && app.chat_search);
         app.hud.on = false;
 
+        // An open menu takes precedence over the inputs behind it.
+        app.attach_menu = true;
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(app.attach_menu && app.rename.is_some() && app.chat_search);
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Ignored, main);
+        assert!(!app.attach_menu && app.rename.is_some() && app.chat_search);
+        app.layout_menu = true;
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Ignored, main);
+        assert!(!app.layout_menu && app.rename.is_some() && app.chat_search);
+        app.statusbar.menu = Some(super::statusbar::Menu::Resources);
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(app.rename.is_some() && app.chat_search && app.search == "needle");
+        app.statusbar.menu = None;
+
         // First plain Escape cancels the inline rename and returns focus to the composer.
         let task = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
         assert!(app.rename.is_none(), "inline chat rename is cancelled");

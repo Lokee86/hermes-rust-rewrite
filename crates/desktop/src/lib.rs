@@ -1290,6 +1290,7 @@ impl Mercury {
     /// window, even when the text input captured the key, and return focus to the composer.
     fn escape_chat_input(&mut self, modifiers: keyboard::Modifiers, window: iced::window::Id) -> Option<Task<Message>> {
         if self.screen != Screen::Chat || (!self.chat_search && self.rename.is_none()) { return None; }
+        if self.layout_menu || self.attach_menu || self.statusbar.menu.is_some() { return None; }
         if self.webview.window != Some(window) || !modifiers.is_empty() || !self.main_window_uncovered() { return None; }
         if self.rename.is_some() {
             self.rename = None;
