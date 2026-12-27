@@ -197,11 +197,12 @@ async fn a_repaired_link_reuses_the_saved_device_without_parallel_streams() {
     *daemon.linked.lock().unwrap() = true;
     ready(&owner).await;
     daemon.unlink();
-    let problem = status(&owner, |s| {
+    // Verification changes before the gateway publishes the loss of transport.
+    status(&owner, |s| {
         s["verification"]["phone"]["signal"]["state"] == "account_missing"
+            && s["connections"][0]["health"] != "ready"
     })
     .await;
-    assert_ne!(problem["connections"][0]["health"], "ready");
     stopped(&daemon).await;
     *daemon.linked.lock().unwrap() = true;
     ready(&owner).await;

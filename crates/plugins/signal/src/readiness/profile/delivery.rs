@@ -117,7 +117,8 @@ async fn reserve(ingress: Ingress, attempt: &SendAttempt) -> Result<Option<i64>,
                 return Err(GatewayError::Forbidden);
             }
             db(ingress.storage().write(|tx| {
-                let stamp = now() - 1;
+                // Use the last complete millisecond, never a future timestamp.
+                let stamp = now().saturating_sub(1);
                 let changed = tx.execute(
                     "UPDATE messaging_signal_sends SET sent=?5 WHERE connection=?1 AND delivery=?2
                  AND part=?3 AND attempt=?4 AND sent IS NULL AND NOT EXISTS
@@ -183,15 +184,31 @@ impl Signal {
         matches!(&*self.status.borrow(), Some(Readiness::Ready { .. }))
     }
 
+    fn check_ready(&self, stop: &CancellationToken) -> Result<(), DeliveryResult> {
+        if !self.ready() || stop.is_cancelled() {
+            return Err(later());
+        }
+        Ok(())
+    }
+
+    fn recheck_failure(&self, error: GatewayError, state: &watch::Receiver<Option<Readiness>>) -> DeliveryResult {
+        if matches!(error, GatewayError::TemporarilyUnavailable)
+            || state.has_changed().unwrap_or(true)
+            || !self.ready()
+        {
+            later()
+        } else {
+            DeliveryResult::Rejected
+        }
+    }
+
     async fn preflight(
         &self,
         attempt: &SendAttempt,
         ingress: &Ingress,
         stop: &CancellationToken,
     ) -> Result<i64, DeliveryResult> {
-        if !self.ready() || stop.is_cancelled() {
-            return Err(later());
-        }
+        self.check_ready(stop)?;
         match begin(ingress.clone(), attempt, self.daemon.device.aci).await {
             Ok(true) => {}
             Ok(false) => return Err(DeliveryResult::Uncertain),
@@ -199,9 +216,8 @@ impl Signal {
             Err(_) => return Err(later()),
         }
         // The ACI is stable even if a relink changed the local phone number.
-        if self.daemon.number().await.is_err() || !self.ready() || stop.is_cancelled() {
-            return Err(later());
-        }
+        self.daemon.number().await.map_err(|_| later())?;
+        self.check_ready(stop)?;
         let state = self.status.subscribe();
         let sent = match reserve(ingress.clone(), attempt).await {
             Ok(Some(stamp)) => stamp,
@@ -209,20 +225,9 @@ impl Signal {
             _ => return Err(later()),
         };
         if let Err(error) = ingress.recheck_send(attempt).await {
-            return Err(
-                if matches!(error, GatewayError::TemporarilyUnavailable)
-                    || state.has_changed().unwrap_or(true)
-                    || !self.ready()
-                {
-                    later()
-                } else {
-                    DeliveryResult::Rejected
-                },
-            );
+            return Err(self.recheck_failure(error, &state));
         }
-        if stop.is_cancelled() || !self.ready() {
-            return Err(later());
-        }
+        self.check_ready(stop)?;
         Ok(sent)
     }
 
@@ -232,15 +237,11 @@ impl Signal {
         ingress: Ingress,
         stop: CancellationToken,
     ) -> DeliveryResult {
-        let Some(target) = recipient(&attempt.payload.room, self.daemon.device.aci) else {
+        let Some((target, text)) = direct_reply(
+            &attempt.payload, self.daemon.device.aci, attempt.effect.retransmission,
+        ) else {
             return DeliveryResult::Rejected;
         };
-        let Some(text) = plain(&attempt.payload.body) else {
-            return DeliveryResult::Rejected;
-        };
-        if attempt.effect.retransmission || attempt.payload.edit_target.is_some() {
-            return DeliveryResult::Rejected;
-        }
         let sent = match self.preflight(&attempt, &ingress, &stop).await {
             Ok(sent) => sent,
             Err(outcome) => return outcome,
@@ -253,6 +254,13 @@ impl Signal {
         };
         result(&reply, target, sent)
     }
+}
+
+fn direct_reply(part: &DeliveryPart, local: Uuid, retransmission: bool) -> Option<(Uuid, &str)> {
+    if retransmission || part.edit_target.is_some() {
+        return None;
+    }
+    Some((recipient(&part.room, local)?, plain(&part.body)?))
 }
 
 fn result(reply: &Value, target: Uuid, sent: i64) -> DeliveryResult {
@@ -291,6 +299,61 @@ fn result(reply: &Value, target: Uuid, sent: i64) -> DeliveryResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_device_and_endpoint_each_own_the_credential() {
+        let saved = json!({"aci":"account","device":2,"endpoint":"http://localhost:8080"});
+        let replace = STOCK_ADAPTER.replace_credential;
+        assert!(!replace(&saved, &saved));
+        for (field, value) in [
+            ("aci", json!("other")),
+            ("device", json!(3)),
+            ("endpoint", json!("http://localhost:8081")),
+        ] {
+            let mut changed = saved.clone();
+            changed[field] = value;
+            assert!(replace(&saved, &changed), "{field}");
+        }
+    }
+
+    #[test]
+    fn only_canonical_peers_and_bounded_phone_digits_are_accepted() {
+        let id = Uuid::from_u128(0xab);
+        assert_eq!(peer(&format!("aci:{id}")), Some(id));
+        assert_eq!(peer(&format!("aci:{}", id.simple())), None);
+        assert_eq!(peer(&format!("aci:{}", Uuid::nil())), None);
+        assert_eq!(Daemon::phone(&json!({})).unwrap(), None);
+        for number in ["+1", "+123456789012345"] {
+            assert_eq!(Daemon::phone(&json!({"number":number})).unwrap().as_deref(), Some(number));
+        }
+        for number in ["+", "123", "+12x", "+1234567890123456"] {
+            assert!(Daemon::phone(&json!({"number":number})).is_err(), "{number}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_send_needs_a_live_stream_and_an_uncancelled_attempt() {
+        let device = Device::new("http://127.0.0.1:8080", "01234567-89ab-4def-8123-0123456789ab").unwrap();
+        let signal = Signal {
+            daemon: Daemon::new(device, TIMING, watch::channel(None).1).unwrap(),
+            status: watch::channel(Some(Readiness::Checking)).0,
+            id: 2,
+        };
+        let stop = CancellationToken::new();
+        assert!(!signal.initial_transport_ready());
+        assert_eq!(signal.check_ready(&stop), Err(later()));
+        let checking = signal.status.subscribe();
+        assert_eq!(signal.recheck_failure(GatewayError::Forbidden, &checking), later());
+
+        signal.status.send_replace(Some(Readiness::Ready { version: "0.14.10".into() }));
+        assert_eq!(signal.check_ready(&stop), Ok(()));
+        assert_eq!(signal.recheck_failure(GatewayError::Forbidden, &checking), later());
+        let stable = signal.status.subscribe();
+        assert_eq!(signal.recheck_failure(GatewayError::TemporarilyUnavailable, &stable), later());
+        assert_eq!(signal.recheck_failure(GatewayError::Forbidden, &stable), DeliveryResult::Rejected);
+        stop.cancel();
+        assert_eq!(signal.check_ready(&stop), Err(later()));
+    }
 
     #[test]
     fn only_a_matching_success_confirms_a_direct_reply() {
@@ -334,6 +397,7 @@ mod tests {
         assert_eq!(result(&ambiguous, target, 42), DeliveryResult::Uncertain);
         let mut error = json!({"id":42,"jsonrpc":"2.0","error":{
             "code":-1,"message":"send failed","data":{"response":good["result"]}}});
+        assert_eq!(result(&error, target, 42), DeliveryResult::Uncertain);
         let evidence = &mut error["error"]["data"]["response"]["results"][0];
         evidence["type"] = json!("RATE_LIMIT_FAILURE");
         evidence["retryAfterSeconds"] = json!(13);
@@ -344,6 +408,9 @@ mod tests {
                 scope: RetryScope::Account,
             }
         );
+        let mut challenge = error.clone();
+        challenge["error"]["data"]["response"]["results"][0]["token"] = json!("captcha");
+        assert_eq!(result(&challenge, target, 42), DeliveryResult::Uncertain);
         // Match group delivery. Only a positive, explicit delay permits an automatic retry.
         for delay in [Value::Null, json!(0)] {
             error["error"]["data"]["response"]["results"][0]["retryAfterSeconds"] = delay;
@@ -373,6 +440,18 @@ mod tests {
         };
         let parts = prepare(&intent, local).unwrap();
         assert!(parts.len() > 1);
+        let mut first = parts[0].clone();
+        assert_eq!(direct_reply(&first, local, false), Some((target, plain(&first.body).unwrap())));
+        assert!(direct_reply(&first, local, true).is_none());
+        first.edit_target = Some("42".into());
+        assert!(direct_reply(&first, local, false).is_none());
+        let mut media = parts[0].clone();
+        let mut message = Message::text("caption");
+        message.attachments.push(serde_json::from_value(json!({"id":"file","name":"picture.jpg"})).unwrap());
+        media.body = DeliveryBody::Reply(message);
+        assert!(direct_reply(&media, local, false).is_none());
+        intent.body = media.body;
+        assert!(matches!(prepare(&intent, local), Err(PreparationFailure::Unsupported)));
         let joined = parts
             .iter()
             .map(|part| {
