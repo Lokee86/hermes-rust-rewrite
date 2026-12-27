@@ -235,14 +235,20 @@ function display() {
   const chat = selected?.state;
   el('compose').hidden = !chat || !canSend || !profilesReady;
   el('live').textContent = chat?.preview || '';
-  el('receipt').textContent = chat?.notice || '';
+  const notice = chat?.notice || '';
+  if (el('receipt').textContent !== notice) el('receipt').textContent = notice;
   renderControls(chat);
   renderAttachments(chat);
   if (!chat) { el('prompt').value = ''; return; }
   if (el('prompt').value !== chat.text) el('prompt').value = chat.text;
   el('prompt').readOnly = !!chat.sending || !profilesReady;
-  el('send').disabled = !profilesReady || !!chat.sending || !!chat.run || (!chat.text.trim() && !(chat.attachments || []).length);
-  el('send').textContent = chat.retry?.signature === draftSignature(chat) ? 'Retry' : 'Send';
+  const send = el('send');
+  // Keep the button focused during admission. The submit handler rejects repeated activation.
+  send.disabled = !profilesReady || !!chat.run || (!chat.text.trim() && !(chat.attachments || []).length);
+  if (chat.sending && !send.disabled) send.setAttribute('aria-disabled', 'true');
+  else send.removeAttribute('aria-disabled');
+  send.textContent = chat.sending && !send.disabled ? 'Sending…'
+    : chat.retry?.signature === draftSignature(chat) ? 'Retry' : 'Send';
 }
 function post(body, headers = {}) {
   return {method:'POST', headers:{'Content-Type':'application/json', ...headers},
@@ -530,6 +536,7 @@ el('compose').onsubmit = async event => {
     }));
     if (!current()) return;
     if (!receipt.admission_id || receipt.ref?.session_id !== chat.id) throw Error();
+    if (selected?.state === chat && document.activeElement === el('send')) el('prompt').focus();
     chat.uncertain = false;
     const label = [chat.text, ...(chat.attachments || []).map(item => item.name)].filter(Boolean).join('\n');
     chat.preview = label;
