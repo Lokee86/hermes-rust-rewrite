@@ -3,6 +3,9 @@
 //! These cases use only local profile owners and a deterministic loopback model. They exercise
 //! route generations, attenuated peer tickets, durable admission identity, and result recovery.
 
+#[path = "support/a2a_fixture.rs"]
+mod a2a_fixture;
+
 use axum::{Json, Router, extract::State, http::header, response::IntoResponse, routing::post};
 use mercury_engine::{Config, ConversationWriter, read_conversation};
 use mercury_gateway::{
@@ -362,6 +365,93 @@ async fn pause_an_armed_native_loop_before_handoff() {
 
     client.close();
     assert!(host.stop_profile(&home).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_saved_peer_route_exposes_a2a_only_when_bundled() {
+    use reqwest::StatusCode;
+    let home = TempDir::new().unwrap();
+    let model = LocalModel::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let owner = host.start_profile(model.config(home.path())).await.unwrap();
+    let (client, session) = create_session(&owner, "optional transport").await;
+    let identity = peer("worker", "alice");
+    let route = handoff(&client, &session, 1, "to-worker", Some(identity.clone())).await;
+    drop(client);
+    assert!(host.stop_profile(home.path()).await.unwrap());
+    let token = a2a_fixture::token();
+    std::fs::write(
+        home.path().join("a2a.json"),
+        json!({"inbound":[{
+            "session_id":session, "route_generation":route["generation"],
+            "hosted_room":false, "token_sha256":a2a_fixture::token_hash(&token)
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+
+    let owner = host.start_profile(model.config(home.path())).await.unwrap();
+    let native = GatewayClient::new(ClientOptions::default());
+    owner.connect(&native).await.unwrap();
+    assert_eq!(
+        native
+            .request("session.route", json!({"session_id":session}))
+            .await
+            .unwrap(),
+        json!({"generation":2,"peer":identity})
+    );
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let base = owner.api_base_url();
+    let card = http
+        .get(format!("{base}/.well-known/agent-card.json"))
+        .send()
+        .await
+        .unwrap();
+    let rpc_url = format!("{base}/a2a");
+    let reply = http
+        .post(&rpc_url)
+        .header("A2A-Version", "1.0")
+        .bearer_auth(token)
+        .json(&json!({
+            "jsonrpc":"2.0", "id":1, "method":"SendMessage",
+            "params":{"message":{
+                "role":"ROLE_USER", "messageId":"after-restart",
+                "parts":[{"text":"Use the saved handoff"}]
+            }}
+        }))
+        .send()
+        .await
+        .unwrap();
+    if cfg!(feature = "a2a") {
+        assert_eq!(card.status(), StatusCode::OK);
+        let card: Value = card.json().await.unwrap();
+        assert_eq!(card["supportedInterfaces"][0]["url"], rpc_url);
+        assert_eq!(reply.status(), StatusCode::OK);
+        let reply: Value = reply.json().await.unwrap();
+        let task = &reply["result"]["task"];
+        assert_eq!(task["contextId"], identity["context_id"]);
+        assert_eq!(task["status"]["state"], "TASK_STATE_COMPLETED");
+        let client = mint_peer(&owner, &session, 2).await;
+        let receipt = peer_result(&client, &session, 2, "after-restart")
+            .await
+            .unwrap();
+        assert_eq!(receipt["admission_id"], task["id"]);
+        assert_eq!(receipt["outcome"], "complete");
+        assert_eq!(model.state.requests.load(Ordering::SeqCst), 1);
+    } else {
+        assert_eq!(card.status(), StatusCode::NOT_FOUND);
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        assert_eq!(model.state.requests.load(Ordering::SeqCst), 0);
+    }
+    drop(native);
+    assert!(host.stop_profile(home.path()).await.unwrap());
 }
 
 #[tokio::test]

@@ -2008,7 +2008,18 @@ impl Provider {
         };
         let managed = renew.is_some();
         let mut provider = self.with_renewal(renew);
-        if managed { provider.unresolved = Some(original.clone()); }
+        if managed {
+            // Only a saved Codex sign-in can lose a Persistent opt-in to a catalog update.
+            // Other routes keep their normal fixed-effort fallback.
+            if crate::models::direct_codex(original)
+                && responses_reasoning::persistent_model(&provider.config.model)
+                && provider.options.reasoning_effort.as_deref() == Some(responses_reasoning::PERSISTENT_EFFORT)
+                && !crate::models::offers_persistent(&provider.options.reasoning_efforts)
+            {
+                provider.options.reasoning_effort = None;
+            }
+            provider.unresolved = Some(original.clone());
+        }
         provider.keys.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).grant = grant;
         provider
     }
@@ -2064,6 +2075,7 @@ impl Provider {
             && self.config.kind == ProviderKind::Auto
             && !tools.is_empty()
             && self.options.reasoning_effort.as_deref() == Some(responses_reasoning::PERSISTENT_EFFORT)
+            && self.unresolved.as_ref().is_some_and(crate::models::direct_codex)
             && responses_reasoning::persistent_model(&self.config.model)
     }
 

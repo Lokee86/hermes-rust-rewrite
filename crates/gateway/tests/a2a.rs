@@ -1,6 +1,10 @@
 //! Exercise the optional A2A transport across two independently mounted gateway listeners.
 #![cfg(feature = "a2a")]
 
+#[path = "support/a2a_fixture.rs"]
+mod a2a_fixture;
+
+use a2a_fixture::{token, token_hash};
 use axum::{Json, Router, extract::State, http::header, response::IntoResponse, routing::post};
 use mercury_engine::Config;
 use mercury_gateway::{
@@ -9,10 +13,8 @@ use mercury_gateway::{
     owner::OwnerConnection,
 };
 use reqwest::{Client, StatusCode};
-use ring::{digest, rand::SecureRandom};
 use serde_json::{Value, json};
 use std::{
-    fmt::Write as _,
     fs,
     net::SocketAddr,
     path::Path,
@@ -99,20 +101,6 @@ impl Drop for LocalModel {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(encoded, "{byte:02x}").unwrap();
-    }
-    encoded
-}
-
-fn token() -> String {
-    let mut bytes = [0; 32];
-    ring::rand::SystemRandom::new().fill(&mut bytes).unwrap();
-    hex(&bytes)
-}
-
 async fn host() -> GatewayHost {
     GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -144,7 +132,7 @@ async fn provision(client: &GatewayClient, context: &str, token: &str) -> Value 
     assert_eq!(route["generation"], 2);
     json!({
         "session_id":session_id, "route_generation":2, "hosted_room":false,
-        "token_sha256":hex(digest::digest(&digest::SHA256, token.as_bytes()).as_ref())
+        "token_sha256":token_hash(token)
     })
 }
 
@@ -368,11 +356,11 @@ async fn expired_binding_cannot_read_or_submit_after_lease_transfer() {
     config.hosted_rooms = true;
     let binding = json!({
         "session_id":receiver.session_id, "route_generation":3, "hosted_room":true,
-        "token_sha256":hex(digest::digest(&digest::SHA256, receiver.token.as_bytes()).as_ref())
+        "token_sha256":token_hash(&receiver.token)
     });
     let replacement = json!({
         "session_id":receiver.session_id, "route_generation":5,
-        "token_sha256":hex(digest::digest(&digest::SHA256, receiver.other_token.as_bytes()).as_ref())
+        "token_sha256":token_hash(&receiver.other_token)
     });
     fs::write(
         home.join("a2a.json"),
@@ -504,6 +492,143 @@ async fn check_replacement_tenant(
             .reject(http, &receiver.other_token, method, wrong_tenant, -32001)
             .await;
     }
+}
+
+// Use only HTTP and JSON on the caller side. A shared decoder could hide a wire mismatch
+// between the two Mercury gateways, and the external interoperability hook is optional.
+#[tokio::test]
+async fn an_independent_peer_follows_the_advertised_interface_to_one_result() {
+    let model = LocalModel::start().await;
+    let receiver = Receiver::start(&model).await;
+    let base = receiver.owner.api_base_url();
+    let http = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let card: Value = http
+        .get(format!("{base}/.well-known/agent-card.json"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let interface = card["supportedInterfaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["protocolBinding"] == "JSONRPC" && entry["protocolVersion"] == "1.0")
+        .expect("a v1 JSON-RPC interface");
+    let url = interface["url"].as_str().unwrap();
+    assert_eq!(url, format!("{base}/a2a"));
+    let skill = card["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["id"] == "chat")
+        .expect("the chat skill");
+    for (modes, defaults) in [
+        ("inputModes", "defaultInputModes"),
+        ("outputModes", "defaultOutputModes"),
+    ] {
+        let advertised = skill.get(modes).unwrap_or(&card[defaults]);
+        assert!(
+            advertised
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|mode| mode == "text/plain")
+        );
+    }
+    assert_eq!(
+        card["securitySchemes"]["bearer"]["httpAuthSecurityScheme"]["scheme"],
+        "bearer"
+    );
+    let call = |id: u64, method: &str, params: &Value| {
+        let request = http
+            .post(url)
+            .header(
+                "A2A-Version",
+                interface["protocolVersion"].as_str().unwrap(),
+            )
+            .bearer_auth(&receiver.token)
+            .json(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}));
+        async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut reply: Value = response.json().await.unwrap();
+            assert_eq!(reply["jsonrpc"], "2.0");
+            assert_eq!(reply["id"], id);
+            assert!(reply.get("error").is_none(), "{reply}");
+            reply["result"].take()
+        }
+    };
+    let send = json!({
+        "message":{
+            "role":"ROLE_USER", "messageId":"independent-request", "contextId":CONTEXT,
+            "parts":[{"mediaType":"text/plain","text":"hold-a2a-turn"}]
+        },
+        "metadata":{"skillId":skill["id"]},
+        "configuration":{"returnImmediately":true,"acceptedOutputModes":["text/plain"]}
+    });
+    let accepted = call(1, "SendMessage", &send).await;
+    let task = &accepted["task"];
+    let id = task["id"].as_str().unwrap();
+    assert!(!id.is_empty());
+    assert_eq!(task["contextId"], CONTEXT);
+    assert!(matches!(
+        task["status"]["state"].as_str().unwrap(),
+        "TASK_STATE_SUBMITTED" | "TASK_STATE_WORKING"
+    ));
+    timeout(Duration::from_secs(5), model.state.held.notified())
+        .await
+        .unwrap();
+    let query = json!({"id":id});
+    let running = call(2, "GetTask", &query).await;
+    assert_eq!(running["id"], id);
+    assert_eq!(running["status"]["state"], "TASK_STATE_WORKING");
+    model.state.release.notify_one();
+
+    let completed = timeout(Duration::from_secs(10), async {
+        let mut request_id = 3;
+        loop {
+            let result = call(request_id, "GetTask", &query).await;
+            assert_eq!(result["id"], id);
+            assert_eq!(result["contextId"], CONTEXT);
+            if result["status"]["state"] != "TASK_STATE_WORKING" {
+                break result;
+            }
+            request_id += 1;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the independent client never saw a terminal task");
+    assert_eq!(completed["status"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(completed["artifacts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        completed["artifacts"][0]["parts"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        completed["artifacts"][0]["parts"][0]["text"],
+        "fixture-result-1"
+    );
+    let replay = call(1000, "SendMessage", &send).await;
+    assert_eq!(replay["task"], completed);
+    assert_eq!(model.state.prompts.lock().unwrap().len(), 1);
+    assert!(
+        receiver
+            .host
+            .stop_profile(receiver.home.path())
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -707,6 +832,28 @@ async fn two_gateways_discover_deliver_recover_cancel_and_fence_tasks() {
     assert_eq!(canceled["status"]["state"], "TASK_STATE_CANCELED");
     let terminal = forward(&client, "GetTask", active_id).await;
     assert_eq!(terminal["status"]["state"], "TASK_STATE_CANCELED");
+
+    // Check the receiving peer's native receipt independently of the sender's A2A projection.
+    let ticket = receiver
+        .owner
+        .mint_peer(&receiver.session_id, 2)
+        .await
+        .unwrap();
+    let peer = GatewayClient::new(ClientOptions::default());
+    ticket.connect(&peer).await.unwrap();
+    let receipt = peer
+        .request(
+            "peer.result",
+            json!({
+                "session_id":receiver.session_id, "route_generation":2, "request_id":"cancel-message"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt["admission_id"], canceled["id"]);
+    assert_eq!(receipt["status"], "terminal");
+    assert_eq!(receipt["outcome"], "interrupted");
+    drop(peer);
 
     let owner = native(&receiver.owner).await;
     owner
