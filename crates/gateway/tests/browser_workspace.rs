@@ -1323,3 +1323,195 @@ async fn browser_workspace_reconnects_active_run_after_fallback_profile_recovery
     assert!(store.history_queries.iter().any(|profile| profile == "beta"));
     assert!(store.history_queries.iter().any(|profile| profile == "alpha"));
 }
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_controls_keep_keyboard_focus_and_drafts_across_reconnect_and_retry() {
+    for prefix in ["", "/mercury"] {
+        let state = Fixture::default();
+        browser::run(prefix, routes(state.clone()), r#"
+          await wait('ready', () => known.has('chat') && !el('new').hidden);
+          known.get('chat').click();
+          await wait('loaded', () => selected?.state && !selected.loading);
+          // Inject event boundaries explicitly. Submit, receipt lookup and control POSTs use loopback.
+          window.EventSource = class extends EventTarget { close() {} };
+          el('prompt').value = 'keyboard controls';
+          el('prompt').dispatchEvent(new Event('input'));
+          el('send').click();
+          await wait('admitted', () => selected.state.run?.stream);
+          const run = selected.state.run;
+          const emit = (type, data) => run.stream.dispatchEvent(new MessageEvent(type, {data:JSON.stringify(data)}));
+          const question = {kind:'clarification',request_id:'ask-1',execution_generation:7,question:'Which colour?'};
+          const approval = {kind:'approval',prompt_id:'prompt-1',execution_generation:7,tool_name:'terminal',command:'echo fixture'};
+          const panel = el('controls');
+          const active = (element, message) => { if (document.activeElement !== element) throw Error(message); };
+          el('prompt').focus();
+          emit('clarify.request', {payload:question});
+          active(el('prompt'), 'incoming controls stole focus');
+          const input = panel.querySelector('textarea');
+          input.focus();
+          input.value = '深蓝色';
+          input.dispatchEvent(new Event('input'));
+          input.setSelectionRange(1,2);
+          input.dispatchEvent(new CompositionEvent('compositionstart', {data:'蓝'}));
+          const stream = run.stream;
+          stream.onerror();
+          await wait('same run reconnected', () => run.stream && run.stream !== stream);
+          if (!el('receipt').textContent.includes('Waiting for your answer')) throw Error('idle resume lost waiting status');
+          const messages = Array.from({length:512}, (_, i) => ({role:'assistant', text:'turn ' + i}));
+          emit('run.snapshot', {pending_controls:[question], messages});
+          emit('run.snapshot', {pending_controls:[approval, question]});
+          if (panel.firstElementChild.dataset.promptKind !== 'approval' || !panel.lastElementChild.contains(input)) throw Error('replay did not insert before the active answer');
+          active(input, 'insertion moved focus');
+          emit('run.snapshot', {pending_controls:[question, approval]});
+          if (!panel.firstElementChild.contains(input) || panel.lastElementChild.dataset.promptKind !== 'approval') throw Error('replay did not move the approval behind the answer');
+          active(input, 'reorder moved focus');
+          emit('approval.request', {payload:approval});
+          emit('tool.started', {tool_id:'slow',tool:'fixture'});
+          if (!el('live').textContent.includes('turn 511') || !el('receipt').textContent.includes('Waiting for your answer')) throw Error('lost waiting status');
+          active(input, 'reconnect or sibling replaced the active answer');
+          if (input.value !== '深蓝色' || input.selectionStart !== 1 || input.selectionEnd !== 2) throw Error('draft or selection lost');
+          input.dispatchEvent(new CompositionEvent('compositionend', {data:'蓝'}));
+          if (!input.labels.length || !input.getAttribute('aria-describedby')?.split(' ').some(id => el(id)?.textContent === question.question)) throw Error('answer is not labelled by its question');
+          const button = label => [...panel.querySelectorAll('button')].find(node => node.textContent === label);
+          // A settled middle card should move to the next heading, never a decision button.
+          emit('approval.request', {payload:{...approval,prompt_id:'middle'}});
+          emit('approval.request', {payload:{...approval,prompt_id:'last'}});
+          const groups = panel.querySelectorAll('[role=group]');
+          groups[2].querySelector('button').focus();
+          emit('approval.settled', {payload:{prompt_id:'middle'}});
+          active(groups[3].querySelector('h3'), 'middle settlement skipped next heading');
+          emit('approval.cancelled', {payload:{request_ids:['last']}});
+          active(groups[1].querySelector('h3'), 'last settlement skipped previous heading');
+          const deny = button('Deny');
+          const answer = button('Answer');
+          const original = window.fetch;
+          let resume, calls = 0;
+          const held = new Promise(resolve => { resume = resolve; });
+          window.fetch = async (...args) => {
+            if (String(args[0]).includes('/approvals/')) {
+              ++calls;
+              await held;
+              return new Response('', {status:503});
+            }
+            return original(...args);
+          };
+          deny.focus();
+          deny.click();
+          button('Approve once').click();
+          active(deny, 'pending decision lost focus');
+          if (deny.closest('[role=group]')?.getAttribute('aria-busy') !== 'true') throw Error('decision is not busy');
+          if (calls !== 1 || deny.getAttribute('aria-disabled') !== 'true') throw Error('decision submitted twice');
+          // A replay during submission must leave both the busy guard and draft intact.
+          emit('run.snapshot', {pending_controls:[question, approval]});
+          button('Deny').click();
+          if (calls !== 1) throw Error('snapshot re-enabled the in-flight decision');
+          resume();
+          await wait('approval failure', () => panel.textContent.includes('Approval was not accepted'));
+          active(deny, 'failed decision lost retry focus');
+          if (deny.hasAttribute('aria-disabled') || !panel.querySelector('[role=alert]')) throw Error('retry unavailable');
+          window.fetch = original;
+          deny.click();
+          input.focus();
+          await wait('denied', () => !button('Deny'));
+          active(input, 'decision stole focus back');
+          if (input.value !== '深蓝色') throw Error('lost answer after denial');
+          input.value = '';
+          input.dispatchEvent(new Event('input'));
+          answer.focus();
+          answer.click();
+          active(input, 'empty answer did not return to field');
+          if (input.getAttribute('aria-invalid') !== 'true' || !panel.textContent.includes('Enter an answer first')) throw Error('missing answer guidance');
+          input.value = '蓝色';
+          input.dispatchEvent(new Event('input'));
+          if (input.hasAttribute('aria-invalid') || panel.textContent.includes('Enter an answer first')) throw Error('stale validation');
+          answer.focus();
+          answer.click();
+          answer.click();
+          active(answer, 'pending answer lost focus');
+          if (!input.readOnly) throw Error('answer still editable');
+          await wait('answer submitted', () => !panel.childElementCount);
+          active(el('prompt'), 'settlement did not restore composer');
+        "#).await;
+        let store = state.lock().unwrap();
+        assert_eq!(
+            store.approvals,
+            [json!({"choice":"deny","execution_generation":7})]
+        );
+        assert_eq!(
+            store.clarifications,
+            [json!({"answer":"蓝色","execution_generation":7})]
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_controls_distinguish_replaced_questions_and_ignore_obsolete_success() {
+    let state = Fixture::default();
+    browser::run("", routes(state.clone()), r#"
+      await wait('ready', () => known.has('chat') && !el('new').hidden);
+      known.get('chat').click();
+      await wait('loaded', () => selected?.state && !selected.loading);
+      window.EventSource = class extends EventTarget { close() {} };
+      el('prompt').value = 'new question';
+      el('prompt').dispatchEvent(new Event('input'));
+      el('send').click();
+      await wait('admitted', () => selected.state.run?.stream);
+      const run = selected.state.run;
+      const panel = el('controls');
+      const snapshot = (generation, question) => run.stream.dispatchEvent(new MessageEvent('run.snapshot', {
+        data:JSON.stringify({pending_controls:[{kind:'clarification',request_id:'ask-1',execution_generation:generation,question}]})
+      }));
+      snapshot(7, 'First question');
+      const old = panel.querySelector('textarea');
+      old.value = 'private draft';
+      old.dispatchEvent(new Event('input'));
+      const original = window.fetch;
+      let resume;
+      const held = new Promise(resolve => { resume = resolve; });
+      window.fetch = async (...args) => { const response = await original(...args); await held; return response; };
+      const submit = panel.querySelector('button');
+      submit.focus();
+      const previousReply = submit.onclick();
+      snapshot(8, 'Second question');
+      const current = panel.querySelector('textarea');
+      if (current === old || current.value || !panel.textContent.includes('Second question')) throw Error('carried stale question or answer');
+      current.focus();
+      current.value = 'next draft';
+      current.dispatchEvent(new Event('input'));
+      resume();
+      await previousReply;
+      if (document.activeElement !== current || current.value !== 'next draft' || !run.pending.size) throw Error('old response settled the replacement');
+      snapshot(8, 'Corrected question');
+      if (panel.querySelector('textarea').value || !panel.textContent.includes('Corrected question')) throw Error('changed question reused draft');
+      snapshot(9, 'Corrected question');
+      if (document.activeElement === document.body) throw Error('lost focus when replacing the focused question');
+    "#).await;
+    assert_eq!(state.lock().unwrap().clarifications.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_file_removal_identifies_the_file_and_returns_focus_to_its_neighbor() {
+    browser::run("",routes(Fixture::default()), r#"
+      await wait('ready', () => known.has('chat') && !el('new').hidden);
+      known.get('chat').click();
+      await wait('loaded', () => selected?.state && !selected.loading);
+      const transfer = new DataTransfer();
+      for (const name of ['one.txt','two.txt','three.txt']) transfer.items.add(new File([name], name));
+      const picker = el('file');
+      picker.focus();
+      picker.files = transfer.files;
+      picker.dispatchEvent(new Event('change'));
+      const buttons = () => [...el('pending').querySelectorAll('button')];
+      if (document.activeElement !== picker || !buttons()[1].getAttribute('aria-label')?.includes('two.txt')) throw Error('unnamed file action');
+      buttons()[1].focus();
+      buttons()[1].click();
+      if (document.activeElement !== buttons()[1] || !document.activeElement.getAttribute('aria-label').includes('three.txt')) throw Error('missing next file focus');
+      buttons()[1].click();
+      if (document.activeElement !== buttons()[0]) throw Error('missing previous file focus');
+      buttons()[0].click();
+      if (document.activeElement !== picker || buttons().length) throw Error('missing picker focus');
+    "#).await;
+}
