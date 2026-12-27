@@ -394,7 +394,7 @@ impl Session {
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
         let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
-            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, image_plugin:None, summary_plan:None,
+            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, image_plugin:self.image_plugin, summary_plan:None,
             delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default(), image_shrinks: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.

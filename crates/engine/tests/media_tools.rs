@@ -507,3 +507,107 @@ async fn vision_analyze_answers_over_real_loopback_without_media_plugin_dependen
     assert_eq!(name, "vision_analyze");
     assert!(result.contains("does not advertise PDF input"), "{result}");
 }
+
+
+fn image_plugin() -> ImagePlugin {
+    fn request(model: &str, prompt: &str) -> Value {
+        json!({"model": model, "messages": [{"role": "user", "content": prompt}], "modalities": ["image", "text"], "stream": false})
+    }
+    fn read(_: &Value) -> Result<ImageOutput, String> {
+        Ok(ImageOutput::Inline(PNG.to_vec()))
+    }
+    ImagePlugin { request, read }
+}
+
+#[tokio::test]
+async fn profile_variant_inherits_the_image_plugin_for_member_turns() {
+    let model = Model::new(|body| {
+        let messages = body["messages"].as_array().unwrap();
+        let start = messages.iter().rposition(|message| {
+            message["role"] == "user" && message["content"].as_str().is_some_and(|text| text.contains("member"))
+        }).unwrap_or(0);
+        let results: String = messages[start + 1..].iter().filter(|message| message["role"] == "tool").map(|message| message["content"].to_string()).collect();
+        if !results.is_empty() {
+            (json!({"content": "member image handled"}), "stop".into())
+        } else {
+            assert!(offers(body, "image_generate"), "member turn advertises the inherited plugin");
+            (tool_call("image_generate", json!({"prompt": "member image"})), "tool_calls".into())
+        }
+    });
+    let model_origin = serve(Router::new().route("/v1/chat/completions", post(model_handler)).with_state(model.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    ProfileSettings::update(dir.path(), json!({"approval_mode": "off", "image_model": "image-fixture"}).as_object().unwrap()).unwrap();
+    let mut parent = Session::open(dir.path()).unwrap();
+    parent.set_image_plugin(Some(image_plugin()));
+    let mut member = parent.profile_variant(dir.path(), "member-chat").unwrap();
+    let (tx, rx) = async_channel::unbounded();
+    let task = tokio::spawn(async move {
+        member.turn(config(format!("{model_origin}/v1")), "Make a member image.".into(), tx, CancellationToken::new()).await.unwrap();
+        member
+    });
+    while let Ok(_event) = rx.recv().await {}
+    let member = task.await.unwrap();
+    let turn = &member.history().turns[0];
+    assert_eq!(turn.status, Status::Complete);
+    let Entry::Tool { name, content: Some(content), .. } = &turn.entries[1] else { panic!("expected member image result") };
+    assert_eq!(name, "image_generate");
+    let files: Vec<_> = content.attachments().collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].media_type, "image/png");
+    assert!(offers(&model.bodies()[0], "image_generate"), "the member's request carries the image tool");
+}
+
+#[tokio::test]
+async fn delegated_child_inherits_the_image_plugin() {
+    let model = Model::new(|body| {
+        let messages = body["messages"].as_array().unwrap();
+        let in_child = messages.iter().any(|message| {
+            message["role"] == "user" && message["content"].as_str().is_some_and(|text| text.starts_with("You are a subagent"))
+        });
+        let last = messages.last().unwrap();
+        if in_child {
+            let start = messages.iter().rposition(|message| {
+                message["role"] == "user" && message["content"].as_str().is_some_and(|text| text.contains("Goal: child image"))
+            }).unwrap_or(0);
+            let results: String = messages[start + 1..].iter().filter(|message| message["role"] == "tool").map(|message| message["content"].to_string()).collect();
+            if !results.is_empty() {
+                (json!({"content": "child image ready"}), "stop".into())
+            } else {
+                assert!(offers(body, "image_generate"), "child turn advertises the inherited plugin");
+                (tool_call("image_generate", json!({"prompt": "child image"})), "tool_calls".into())
+            }
+        } else if last["role"] == "tool" {
+            (json!({"content": "parent saw child image"}), "stop".into())
+        } else {
+            assert!(offers(body, "image_generate"), "parent turn advertises the plugin");
+            (tool_call("delegate_task", json!({"tasks": [{"goal": "child image"}]})), "tool_calls".into())
+        }
+    });
+    let model_origin = serve(Router::new().route("/v1/chat/completions", post(model_handler)).with_state(model.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    ProfileSettings::update(dir.path(), json!({"approval_mode": "off", "image_model": "image-fixture"}).as_object().unwrap()).unwrap();
+    let (tx, rx) = async_channel::unbounded();
+    let mut session = Session::open(dir.path()).unwrap();
+    session.set_image_plugin(Some(image_plugin()));
+    let task = tokio::spawn(async move {
+        session.turn(config(format!("{model_origin}/v1")), "Delegate an image.".into(), tx, CancellationToken::new()).await.unwrap();
+        session
+    });
+    let mut child_summary = None;
+    while let Ok(event) = rx.recv().await {
+        if let Event::Subagent(progress) = event {
+            if progress.status == "completed" {
+                child_summary = progress.summary.clone();
+            }
+        }
+    }
+    let session = task.await.unwrap();
+    assert_eq!(child_summary.as_deref(), Some("child image ready"));
+    let turn = &session.history().turns[0];
+    assert_eq!(turn.status, Status::Complete);
+    let child_turn = session.history().turns.get(1);
+    assert!(child_turn.is_none(), "the child keeps its own session");
+    let Entry::Tool { name, result, .. } = &turn.entries[1] else { panic!("expected delegate_task entry") };
+    assert_eq!(name, "delegate_task");
+    assert!(result.contains("child image ready"), "{result}");
+}

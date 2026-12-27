@@ -4049,6 +4049,7 @@ impl Shared {
             members.insert(member.name.clone(), variant);
         }
         let target = members.get_mut(&member.name).expect("prepared group member");
+        target.set_image_plugin(self.image_plugin);
         target.set_plugin_runtime(self.plugin_runtime(&profile).await);
         Ok(())
     }
