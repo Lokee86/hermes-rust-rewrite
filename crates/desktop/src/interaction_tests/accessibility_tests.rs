@@ -40,7 +40,7 @@ fn project_after(
     read.tree()
 }
 
-fn window(app: &Mercury, focus: &'static str) -> TreeUpdate {
+pub(crate) fn window(app: &Mercury, focus: &'static str) -> TreeUpdate {
     let tree = project(app, app.view_window(app.webview.window.unwrap()), focus).unwrap();
     let ids: std::collections::HashSet<_> = tree.nodes.iter().map(|(id, _)| *id).collect();
     assert_eq!(ids.len(), tree.nodes.len());
