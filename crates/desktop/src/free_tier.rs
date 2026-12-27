@@ -32,12 +32,15 @@ pub struct State {
     pub status: Option<Status>,
     /// The check last put in front of the user, so each attempt opens once.
     opened: Option<(String, u32)>,
+    pub(super) shown_offer: Option<&'static str>,
 }
 
 impl State {
     /// A signed-out user who should see the standing Sign in: the free tier carries inference, or an
     /// identity exists without it.
     pub fn sign_in_open(&self) -> bool { self.status.as_ref().is_some_and(|status| status.available || status.has_guest) }
+    pub fn show_sign_in(&self, billing: bool) -> bool { billing && self.sign_in_open() }
+
     pub fn subscription(&self, running: bool) -> Subscription<Message> {
         if running && self.status.as_ref().is_some_and(|status| status.available) {
             iced::time::every(Duration::from_secs(2)).map(|_| Message::FreeTier(Action::Poll))
@@ -62,9 +65,16 @@ pub fn reserve_on_first_launch() {
     }
 }
 
+pub(super) fn start(app: &mut Mercury) -> Task<Message> {
+    let (state, claim) = boot(&app.config);
+    app.free_tier = state;
+    super::billing::sync(app);
+    claim
+}
+
 /// Read the status, and claim the trial when nothing blocks it. The claim is a task, so it runs
 /// only in the real app (never in a scripted capture, which must not reach the account service).
-pub fn boot(config: &Config) -> (State, Task<Message>) {
+fn boot(config: &Config) -> (State, Task<Message>) {
     let Ok(tier) = FreeTier::local() else { return (State::default(), Task::none()) };
     let install = install(config);
     let status = tier.status(install);
@@ -77,7 +87,7 @@ pub fn boot(config: &Config) -> (State, Task<Message>) {
     } else {
         Task::none()
     };
-    (State { status: Some(status), opened: None }, claim)
+    (State { status: Some(status), ..State::default() }, claim)
 }
 
 #[test]
@@ -126,11 +136,35 @@ pub fn update(app: &mut Mercury, action: Action) -> Task<Message> {
 
 /// Keep the answer, and show the availability notice once per identity.
 fn settle(app: &mut Mercury, status: Status) -> Task<Message> {
-    // Without the account plugin the notice stays pending for a build that has it.
-    if status.notice_pending && let Some(offer) = super::billing_plugin::OFFER
-        && FreeTier::local().and_then(|tier| tier.ack_notice()).unwrap_or(false) {
-        app.note(tr(offer));
-    }
-    app.free_tier.status = Some(Status { notice_pending: false, ..status });
+    app.free_tier.status = Some(status);
+    super::billing::sync(app);
     Task::none()
+}
+
+pub(super) fn sync_offer(app: &mut Mercury) {
+    if !app.billing.enabled() {
+        if let Some(shown) = app.free_tier.shown_offer.take()
+            && app.banner.as_ref().is_some_and(|banner| banner.text == shown)
+        {
+            app.banner = None;
+        }
+        return;
+    }
+    if let Some(status) = &mut app.free_tier.status
+        && status.notice_pending
+        && let Some(offer) = super::billing_plugin::OFFER
+        && let (Some(library), Some(revision)) = (&app.library, app.billing.revision)
+    {
+        if super::billing_plugin::take_offer(library.root(), revision, || {
+            let Ok(tier) = FreeTier::local() else { return false };
+            let pending = tier.status(install(&app.config)).notice_pending;
+            let shown = pending && tier.ack_notice().unwrap_or(false);
+            status.notice_pending = pending && !shown;
+            shown
+        }) {
+            let shown = tr(offer);
+            app.free_tier.shown_offer = Some(shown);
+            app.note(shown);
+        }
+    }
 }

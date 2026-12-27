@@ -1612,6 +1612,55 @@ async fn piped_chat_reports_permission_denial_and_cancellation_without_attemptin
 }
 
 #[tokio::test]
+async fn interactive_chat_follows_only_the_current_stored_listing() -> Result<()> {
+    let root = tempdir()?;
+    let home = Library::open(root.path())?.create_profile(PROFILE)?.path;
+    let library = Library::open(&home)?;
+    let mut created = Vec::new();
+    for index in 0..201 {
+        created.push(library.create_session(None, Some(&format!("Chat {index}")))?.id);
+    }
+    library.set_pinned(&created[7], true)?;
+    library.set_pinned(&created[1], true)?;
+    let current = &created[3];
+    let expected = library.list_sessions(&Default::default())?;
+    assert_eq!(expected.len(), created.len());
+    let mut expected = expected.iter();
+    drop(library);
+    let (gateway, _) = start_owner(&home, "http://127.0.0.1:1/v1", &home.join("gateway.token")).await?;
+    let mut chat = Process::with_input(
+        discovered_chat(root.path()).args(["--interactive", "--session", current]),
+        Stdio::piped(),
+    )?;
+    chat.record("type", "session.resume").await?;
+    chat.send(":sessions bogus\n:sessions\n:sessions more\n:sessions more\n:sessions\n").await?;
+    assert_eq!(chat_error(&mut chat).await?, "Use :sessions or :sessions more");
+    for count in [200, 1] {
+        let page = chat.record("type", "session.list").await?;
+        let rows = page["payload"]["sessions"].as_array().context("missing page")?;
+        assert_eq!(rows.len(), count);
+        for row in rows {
+            assert_eq!(row["id"], expected.next().context("unexpected chat")?.id);
+        }
+    }
+    assert!(expected.next().is_none());
+    let no_page = "No next page. Use :sessions to start again";
+    assert_eq!(chat_error(&mut chat).await?, no_page);
+    let fresh = chat.record("type", "session.list").await?;
+    assert!(fresh["payload"]["next_cursor"].is_string());
+    chat.send(":reconnect\n:sessions more\n").await?;
+    assert_eq!(chat.record("type", "session.resume").await?["session_id"], current.as_str());
+    assert_eq!(chat_error(&mut chat).await?, no_page);
+    chat.send(":sessions\n:new\n:sessions more\n").await?;
+    chat.record("type", "session.list").await?;
+    assert_ne!(chat.record("type", "session.resume").await?["session_id"], current.as_str());
+    assert_eq!(chat_error(&mut chat).await?, no_page);
+    chat.send(":quit\n").await?;
+    assert!(chat.finish().await?.status.success());
+    stop_owner(&home, gateway).await
+}
+
+#[tokio::test]
 async fn interactive_chat_refreshes_on_gaps_and_keeps_only_current_approvals_and_commands()
 -> Result<()> {
     let dir = tempdir()?;

@@ -1630,7 +1630,6 @@ impl Mercury {
                             }
                         }
                     }
-                    // The owner pushed the goal and loop it now holds; no extra read is needed.
                     _ => self.accept_other_event(&frame),
                 }
             }
@@ -1758,7 +1757,7 @@ fn dispatch_plugin_command(connection:Arc<remote::Connection>,session_id:String,
 mod transcript_resend_tests;
 
 #[cfg(test)]
-mod remote_settings_tests;
+pub(super) mod remote_settings_tests;
 
 #[cfg(test)]
 mod interrupt_send_tests;
@@ -1907,8 +1906,10 @@ impl Mercury {
     /// Event kinds the transcript dispatch does not name itself. The owner's pushed control
     /// snapshot is applied here, so the dispatch's default arm stays one arm.
     pub(crate) fn accept_other_event(&mut self, frame: &Value) {
-        if frame["type"] == "session.control.update" {
-            self.accept_goal_event(&frame["payload"]);
+        match frame["type"].as_str() {
+            Some("session.control.update") => self.accept_goal_event(&frame["payload"]),
+            Some("session.plan_limit") => self.accept_plan_limit(frame),
+            _ => {}
         }
     }
 

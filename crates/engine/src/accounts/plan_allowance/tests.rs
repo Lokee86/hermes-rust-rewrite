@@ -64,6 +64,25 @@ fn a_reply_separates_a_limit_from_usage_and_from_no_answer() {
 }
 
 #[test]
+fn a_reset_time_requires_every_full_window_to_report_one() {
+    for name in ["primary_window", "secondary_window"] {
+        let mut raw = reply(100.0, 100.0, false);
+        raw["rate_limit"][name].as_object_mut().unwrap().remove("reset_at");
+        let read = allowance(&raw).unwrap();
+        assert!(read.limited);
+        assert_eq!(read.resets_at(), None, "{name} omitted the reset");
+        for invalid in [json!(null), json!(0), json!(-1), json!("later"), json!(i64::MAX)] {
+            raw["rate_limit"][name]["reset_at"] = invalid;
+            assert_eq!(allowance(&raw).unwrap().resets_at(), None, "{raw}");
+        }
+
+        raw["rate_limit"][name]["used_percent"] = json!(99.0);
+        let other = if name == "primary_window" { RESET + 500 } else { RESET };
+        assert_eq!(allowance(&raw).unwrap().resets_at(), Some(other));
+    }
+}
+
+#[test]
 fn window_and_plan_fields_accept_only_plain_values() {
     let read = window(&json!({"used_percent":0,"limit_window_seconds":59,"reset_at":0})).unwrap();
     assert_eq!(read, Window { minutes: None, used: 0.0, resets_at: None });
@@ -153,8 +172,8 @@ async fn a_failed_check_is_an_error_that_names_no_token() {
     assert!(!one.account.contains("one"));
 }
 
-#[test]
-fn plan_identity_follows_the_active_cli_account() {
+#[tokio::test]
+async fn plan_identity_follows_the_active_cli_account() {
     const CHILD: &str = "MERCURY_TEST_ALLOWANCE_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let root = tempfile::tempdir().unwrap();
@@ -171,12 +190,19 @@ fn plan_identity_follows_the_active_cli_account() {
     assert_eq!(account(), None);
     let auth = super::super::upstream_home().unwrap().join("auth.json");
     let mut output = std::fs::File::create_new(auth).unwrap();
+    let mut previous = None;
     for token in ["first", "second"] {
         use std::io::{Seek, Write};
         output.rewind().unwrap();
         output.set_len(0).unwrap();
         let credentials = json!({"providers":{(ACCOUNT):{"access_token":token,"expires_at":super::super::now() + 3600}}});
         output.write_all(credentials.to_string().as_bytes()).unwrap();
-        assert_eq!(account(), Some(RequestCredential::borrowed(token.into()).identity()));
+        let active = account().unwrap();
+        assert_eq!(active, RequestCredential::borrowed(token.into()).identity());
+        let notice = TurnLimit::new(&request_credential(ACCOUNT).await.unwrap().identity());
+        let wire = serde_json::to_value(&notice).unwrap();
+        let received: TurnLimit = serde_json::from_value(wire).unwrap();
+        assert!(received.matches(&active));
+        if let Some(prior) = previous.replace(received) { assert!(!prior.matches(&active)); }
     }
 }

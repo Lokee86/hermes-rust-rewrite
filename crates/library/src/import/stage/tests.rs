@@ -149,7 +149,10 @@ fn imported_ownership_survives_cross_client_edit_and_reviewed_rollback() {
     assert_eq!(read().files["SKILL.md"], edited);
     let conflict = import(&library, &fixture.root);
     assert!(conflict.reviews.is_empty());
-    assert!(conflict.pending.iter().any(|item| item.label == "ops/deploy-check" && item.reason.contains("already has")));
+    let kept = conflict.pending.iter().find(|item| item.label == "ops/deploy-check").unwrap();
+    assert_eq!(kept.origin, "upstream:skill:skills/ops/deploy-check");
+    assert!(kept.reason.contains("already has") && kept.reason.contains("origin profile_import"));
+    assert!(kept.reason.contains(&format!("revision {}", read().skill.revision)));
     assert_eq!(read().files["SKILL.md"], edited);
 
     let rollback = other.propose_rollback("deploy-check", first.skill.revision).unwrap();
@@ -158,6 +161,11 @@ fn imported_ownership_survives_cross_client_edit_and_reviewed_rollback() {
     assert_eq!(restored.files, first.files);
     assert_eq!(restored.skill.origin, "profile_import");
     assert!(restored.skill.revision > first.skill.revision);
+    let matched = import(&library, &fixture.root);
+    assert!(matched.reviews.is_empty());
+    let same = matched.copied.iter().find(|item| item.label == "ops/deploy-check").unwrap();
+    assert!(same.reason.contains("files match") && same.reason.contains("origin profile_import"));
+    assert!(same.reason.contains(&format!("revision {}", restored.skill.revision)));
     assert_eq!(fs::read_to_string(path).unwrap(), SKILL);
 
     let archive = other.propose(vec![Operation {
@@ -171,6 +179,54 @@ fn imported_ownership_survives_cross_client_edit_and_reviewed_rollback() {
     assert!(retry.reviews.is_empty());
     assert!(retry.pending.iter().any(|item| item.label == "ops/deploy-check" && item.reason.contains("approved")));
     assert!(other.list(false).unwrap().is_empty());
+}
+
+#[test]
+fn a_matching_source_does_not_claim_an_operator_skill_or_stage_a_conflicting_revision() {
+    let fixture = profile();
+    let source = fixture.root.join("skills/ops/deploy-check/SKILL.md");
+    write(&source, SKILL);
+    let directory = tempfile::tempdir().unwrap();
+    let library = Library::open(directory.path().join("destination")).unwrap();
+    let store = Store::new(library.root());
+    let review = store.propose(vec![Operation {
+        name: "deploy-check".into(),
+        action: SkillAction::Create,
+        expected_revision: None,
+        files: vec![FileEdit::Put { path: "SKILL.md".into(), content: SKILL.into() }],
+    }]).unwrap();
+    store.resolve(&review.id, &review.revision, true).unwrap();
+    let original = store.read_snapshot("deploy-check").unwrap();
+    for matches in [true, false] {
+        if !matches {
+            write(&source, &SKILL.replace("Run the checks", "Run extra checks"));
+        }
+        let report = import(&library, &fixture.root);
+        assert!(report.reviews.is_empty());
+        let items = if matches { &report.copied } else { &report.pending };
+        let row = items.iter().find(|item| item.label == "ops/deploy-check").unwrap();
+        assert_eq!(row.origin, "upstream:skill:skills/ops/deploy-check");
+        assert!(row.reason.contains("origin operator"), "{}", row.reason);
+        assert!(row.reason.contains(if matches { "without a new review" } else { "name in SKILL.md" }));
+        let saved = Store::new(library.root()).read_snapshot("deploy-check").unwrap();
+        assert_eq!(saved.skill.origin, "operator");
+        assert_eq!(saved.skill.revision, original.skill.revision);
+        assert_eq!(saved.files, original.files);
+    }
+
+    let copy = fixture.root.join("skills/ops/deploy-extra/SKILL.md");
+    let renamed = fs::read_to_string(&source).unwrap().replace("deploy-check", "deploy-extra");
+    write(&copy, &renamed);
+    let report = import(&library, &fixture.root);
+    assert_eq!(report.reviews.len(), 1);
+    let (_, review) = &report.reviews[0];
+    assert_eq!(review.skills, ["deploy-extra"]);
+    assert!(store.read_snapshot("deploy-extra").is_err());
+    store.resolve(&review.id, &review.revision, true).unwrap();
+    assert_eq!(store.read_snapshot("deploy-extra").unwrap().files["SKILL.md"], renamed);
+    let kept = store.read_snapshot("deploy-check").unwrap();
+    assert_eq!(kept.skill.revision, original.skill.revision);
+    assert_eq!(kept.files, original.files);
 }
 
 #[test]

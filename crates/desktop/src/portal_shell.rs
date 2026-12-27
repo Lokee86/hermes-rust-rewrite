@@ -677,10 +677,10 @@ impl Mercury {
         let bell = super::tray::bell(self, chrome_button("bell", tr("Notifications"), Some(Message::Tray(super::tray::Action::Toggle)), self.tray.open, dark, RAIL_BUTTON));
         let mut foot = column![].spacing(RAIL_GAP).align_x(Alignment::Center);
         // The free tier's standing Sign in: the rail's brand-filled account square.
-        if self.free_tier.sign_in_open() { foot = foot.push(sign_in_square()); }
+        if self.free_tier.show_sign_in(self.billing.enabled()) { foot = foot.push(sign_in_square()); }
         let foot = foot.push(column![
             bell,
-            chrome_button("graph-line", tr("Usage"), Some(Message::SettingsView(settings::View::usage())), false, dark, RAIL_BUTTON),
+            chrome_button("graph-line", tr("Usage"), Some(Message::SettingsView(settings::View::usage(self))), false, dark, RAIL_BUTTON),
             chrome_button("settings-gear", tr("Settings"), Some(Message::Navigate(Screen::Provider)), matches!(self.screen, Screen::Provider | Screen::Import), dark, RAIL_BUTTON),
         ].spacing(RAIL_GAP).align_x(Alignment::Center));
         let column = column![

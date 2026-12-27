@@ -18,9 +18,9 @@ System instructions become part of the stored prompt. User images must be suppor
 
 ## Streaming and retries
 
-Each Chat or Responses admission has its own execution, answer and usage, even when several requests wait behind a busy turn. A full replay buffer from an earlier turn does not delay new text. If the current turn loses events, the observer waits for the committed result before adding more text.
+Each Chat or Responses admission has its own execution, answer and usage, even when several requests wait behind a busy turn. A full replay buffer from an earlier turn does not delay new text. If the current turn loses events, the observer waits for the committed result before adding more text. If Chat has only sent part of a tool update when the turn ends, it finishes that update from the receipt and then sends the final answer in full.
 
-The local operator can retry a keyed Chat request created by the previous adapter in its original API session. Use the same history, prompt and attachments. A conflicting retry returns HTTP 409.
+The local operator can retry a keyed Chat request created by the previous adapter in its original API session. Use the same history, prompt and attachments. Chat retries from that adapter recover the final answer without replaying held tool updates. A conflicting retry returns HTTP 409.
 
 Use `stream: true` for an event stream. Chat sends `chat.completion.chunk` objects, a terminal reason and `[DONE]`. With `stream_options.include_usage` enabled, ordinary chunks carry `usage: null` through the stop event. The final usage chunk has empty `choices` and precedes `[DONE]`. Responses sends named events with sequence numbers, content deltas and a terminal response. Read the terminal object to distinguish a completed turn from cancellation or failure. An interrupted connection never authorizes a second tool call.
 
@@ -54,6 +54,7 @@ Send `POST /v1/responses` with `input` as text or a list of messages. Supported 
 
 - `GET /v1/responses/{id}` returns the current receipt projection. Add `?stream=true` for a fresh observer. The ID only works for an adapter-owned Responses admission retained by the original profile.
 - `POST /v1/responses/{id}/cancel` stops that background admission. A queued cancellation or an acknowledged interruption yields `cancelled`. An unknown execution outcome yields `failed`. Reusing a settled ID never cancels a later turn.
+- When a background turn is cancelled, its stream ends with `response.incomplete` and `response.status` set to `cancelled`. A failed turn ends with `response.failed` and `response.status` set to `failed`. Discard any partial text in either case. A new observer or a retry with the same key returns the stored outcome, including after a gateway restart.
 - Chat and foreground Responses decline tools requiring approval. Background Responses can wait for the operator. Filter and approve the exact request through the gateway’s [native HTTP controls](../../gateway/README.md#http-runs). The JSON `mercury` field provides `session_id` and `admission_id`. On a stream, use the `X-Hermes-Session-Id` and `X-Mercury-Admission-Id` headers. The server runs approved tools in the session workspace. Completed Responses show paired tool items with redacted arguments and outputs.
 
 For SDK clients, use the listener’s `/v1` base URL, its profile token and a model returned by discovery. The gateway keeps ownership of the model route and tool policy.

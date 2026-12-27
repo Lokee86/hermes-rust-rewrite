@@ -2,7 +2,7 @@ use super::*;
 use iced::futures::StreamExt;
 
 /// A remote chat that is not connected: the route is remote, nothing is listening.
-fn offline_remote_chat(app: &mut Mercury) -> SessionSummary {
+pub(crate) fn offline_remote_chat(app: &mut Mercury) -> SessionSummary {
     let root = app.library.as_ref().unwrap().root().to_owned();
     app.connections.config.mode = connections::Mode::Remote;
     let origin = "http://127.0.0.1:1";

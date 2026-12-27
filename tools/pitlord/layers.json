@@ -98,7 +98,8 @@
         "crates/engine/src/checkpoint", "crates/engine/src/memory.rs",
         "crates/engine/src/memory", "crates/engine/src/history.rs",
         "crates/engine/src/accounts.rs", "crates/engine/src/accounts",
-        "crates/engine/src/credentials.rs", "crates/engine/src/settings.rs"
+        "crates/engine/src/credentials.rs", "crates/engine/src/settings.rs",
+        "crates/engine/src/settings"
       ]
     },
     {

@@ -138,6 +138,75 @@ fn both_instruction_editors_describe_the_explicit_refresh_boundary() {
 }
 
 #[test]
+fn stale_persona_refresh_keeps_the_bot_edit_and_the_profile_draft() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let library = app.library.clone().unwrap();
+        let (bot, chat) = pinned_chat(&library, "Shared");
+        app.open_chat(chat.clone());
+        app.chat.ready = true;
+        app.bots.refresh(Some(&library));
+        let _ = update(&mut app, Action::Select(bot.name.clone()));
+        append_bot_instructions(&mut app, &bot.name);
+        let _ = crate::bots::update(&mut app, crate::bots::Action::Save);
+        let current = library.bot_soul(&bot.name).unwrap();
+        assert!(current.contains("Updated bot instructions"));
+        assert!(can_refresh_instructions(
+            &app,
+            &library.bot_profile(&bot.name).unwrap()
+        ));
+
+        // Even an unmodified editor can ask for a refresh.
+        let task = update(&mut app, Action::SaveSoulAndRefresh);
+        assert_eq!(library.bot_soul(&bot.name).unwrap(), current);
+        assert!(iced_runtime::task::into_stream(task).is_none());
+        assert!(app.profiles.refreshing.is_none());
+        assert!(app.profiles.error.as_deref().unwrap().contains("changed"));
+        app.profiles.soul = text_editor::Content::with_text("Pending profile edit");
+        let _ = update(&mut app, Action::SaveSoul);
+        assert_eq!(library.bot_soul(&bot.name).unwrap(), current);
+        assert_eq!(app.profiles.soul.text(), "Pending profile edit");
+        assert!(has_snapshot(&chat));
+
+        let _ = update(&mut app, Action::Select(bot.name.clone()));
+        assert_eq!(app.profiles.soul_saved.as_deref(), Some(current.as_str()));
+        app.profiles.soul = text_editor::Content::with_text("Merged instructions");
+        let _ = update(&mut app, Action::SaveSoul);
+        assert_eq!(library.bot_soul(&bot.name).unwrap(), "Merged instructions");
+    });
+}
+
+#[test]
+fn stale_persona_edit_cannot_change_the_bot_or_refresh_its_chat() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let library = app.library.clone().unwrap();
+        let (bot, chat) = pinned_chat(&library, "Shared");
+        app.open_chat(chat.clone());
+        app.chat.ready = true;
+        app.bots.refresh(Some(&library));
+        append_bot_instructions(&mut app, &bot.name);
+        let _ = crate::bots::update(&mut app, crate::bots::Action::Name("Draft".into()));
+        let _ = update(&mut app, Action::Select(bot.name.clone()));
+        app.profiles.soul = text_editor::Content::with_text("New profile text");
+        let _ = update(&mut app, Action::SaveSoul);
+        let task = crate::bots::update(&mut app, crate::bots::Action::SaveAndRefresh);
+        assert_eq!(library.bot_soul(&bot.name).unwrap(), "New profile text");
+        assert!(iced_runtime::task::into_stream(task).is_none());
+        assert!(app.profiles.refreshing.is_none());
+        assert!(has_snapshot(&chat));
+        let shown = text_labels(crate::bots::view(&app));
+        assert!(
+            shown.iter().any(|label| label.contains("changed")),
+            "{shown:?}"
+        );
+        assert!(shown.iter().any(|label| label == "Edit bot"), "{shown:?}");
+        app.bots.refresh(Some(&library));
+        assert!(app.bots.bots.contains(&bot));
+    });
+}
+
+#[test]
 fn refresh_receipts_must_acknowledge_the_requested_chat() {
     let receipt = json!({"session_id":"chat", "status":"refresh_pending", "generation":3});
     assert_eq!(refresh_receipt("chat", receipt.clone()).unwrap(), receipt);

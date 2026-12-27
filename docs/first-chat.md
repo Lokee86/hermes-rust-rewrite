@@ -47,7 +47,9 @@ If Mercury confirms the selected local model accepts only text, an image stays i
 
 Open **Context usage** in the status bar to see the estimated size of the conversation. **Your messages** includes expanded file references and attached text or images. Once earlier turns are summarized, their files count toward the summary only through the summary text.
 
-A chat that runs on your saved ChatGPT sign-in also shows a **Plan allowance** there. It is the plan's own limit and is separate from the size of the conversation. Mercury checks it when you open the panel. If a check fails, the allowance is shown as unavailable, because it is unknown and not used up. A limit stays on screen until a later check of the same account confirms it has lifted. **Review fallback models** opens the model settings and changes nothing by itself. A chat on another gateway uses that gateway's sign-in, so its allowance is not shown.
+A chat that runs on your saved ChatGPT sign-in also shows a **Plan allowance** there. It is the plan's own limit and is separate from the size of the conversation. Mercury checks it when you open the panel. If ChatGPT limits a turn or a background task in this chat, the panel warns you even if a fallback answered. Use **Refresh** to check the allowance. A rate limit alone cannot tell you how much of the plan remains. If a check fails, the allowance is shown as unavailable, because it is unknown and not used up. A limit stays on screen until a later check of the same account confirms it has lifted. **Review fallback models** opens the model settings and changes nothing by itself. A chat on another gateway uses that gateway's sign-in, so its allowance is not shown.
+
+If ChatGPT reports a limit and both the five-hour and weekly windows are full, check each reset time. When either is missing, the panel shows **Reset time unavailable** and still shows any known times. Select **Refresh** to check again.
 
 In the Chats sidebar, expand **Cron jobs** and choose a routine to see its five most recent runs. Each routine shows its own history.
 
@@ -91,7 +93,9 @@ Sign in to Nous Portal and open **Settings → Billing** to read the balance, sp
 
 If Portal cannot answer, the page says the balance is unknown. An account or role without billing access gets its own message, and so does a sign-in that Portal no longer accepts. Reopening Settings on Billing checks the current sign-in before showing a balance. A reply for a previous sign-in is discarded.
 
-The Desktop `portal-billing` feature includes this page and the one-time free-tier offer. It is on by default. A build without it makes no billing request and shows neither the page, `/subscription`, `/topup` nor the offer. **Usage** then opens the model settings. Portal sign-in, provider setup and chat work the same in both builds.
+Under **Settings → Providers → Accounts**, turn off **Show Portal billing and free-tier offers** to hide this page, `/subscription`, `/topup`, the one-time offer and the sidebar sign-in prompt for this profile. Mercury stops requesting balances and **Usage** opens model settings. You can still sign in under **Accounts**, set up providers and chat.
+
+Desktop includes the `portal-billing` feature by default. Builds without it omit the switch and behave like a profile with billing turned off.
 
 ## Find your chats
 
@@ -129,7 +133,7 @@ A paste goes only to the terminal connection where you requested it. If another 
 
 ## Follow a local routine result
 
-In **Routines → Inbox**, select a result. **Open result chat** opens the conversation for that run. **Routine chat** takes you back to its source. **Show run** selects the run that delivered this result, even if the routine has run again. After switching profiles or choosing another result, use the links on the newly selected item.
+In **Routines → Inbox**, select a result. When new results arrive, refreshing the local Inbox keeps the selected result open while it remains in history. **Open result chat** opens the conversation for that run. **Routine chat** takes you back to its source. **Show run** selects the run that delivered this result, even if the routine has run again. After switching profiles or choosing another result, use the links on the newly selected item.
 
 ## Follow a remote routine result
 
@@ -192,6 +196,8 @@ If a file has both staged and unstaged edits, open **Review**, select the file, 
 ## Check a messaging connection
 
 Open **Connections → Messaging**. **Catalog package only** marks Feishu/Lark, Weixin and QQ Bot. **Unsupported Labs integration** marks DingTalk, WeCom and Yuanbao. These entries show migration guidance and have no credential form or Enable action. If you used one in a previous profile, [review the connection before switching](local-runtime.md#review-imported-messaging-settings).
+
+Select Feishu/Lark, Weixin or QQ Bot to check the package in this profile. The result distinguishes a missing package from an installed package that is disabled or needs review. Even an enabled package leaves messaging inactive. After making changes in **Capabilities › Plugins**, choose **Check package again**. The check reads local files without installing anything or contacting the service.
 
 ## Find webhook subscriptions
 

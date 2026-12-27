@@ -64,7 +64,7 @@ impl Section {
             Self::Instructions => tr("The persona this agent always uses (SOUL.md)"),
             Self::Model => tr("Context window, subagents and multi-model setups"),
             Self::Chat => tr("Attachments and timezone"),
-            Self::Memory => tr("Budgets and compression tuning"),
+            Self::Memory => tr("Memory provider and note limits"),
             Self::Voice => tr("Speech in and out"),
             Self::Tools => tr("Toolsets this agent can call"),
             Self::Skills => tr("Skills installed for this agent"),
@@ -376,12 +376,12 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Soul(edit) => if state.soul_saved.is_some() { state.soul.perform(edit); },
         Action::SaveSoul | Action::SaveSoulAndRefresh => if state.soul_saved.is_some() && let Some(name) = &state.selected {
             let text = state.soul.text();
-            match library.set_profile_soul(name, &text, state.selected_identity.as_deref()) {
+            match library.save_profile_soul(name, &text, state.selected_identity.as_deref(), state.soul_saved.as_deref()) {
                 Ok(()) => {
                     state.soul_saved = Some(text); state.error = None; state.notice = Some(tr(INSTRUCTION_SAVE_NOTICE).into());
                     if let Some(profile) = refresh_profile { return refresh_instructions(app, profile); }
                 }
-                Err(e) => state.error = Some(format!("{e:#}")),
+                Err(e) => { state.notice = None; state.error = Some(tr(&format!("{e:#}")).into()); }
             }
         },
         Action::Export => if let Some(name) = state.selected.clone() {

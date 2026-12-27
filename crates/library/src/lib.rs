@@ -11,12 +11,14 @@ mod projects;
 pub mod webhooks;
 pub mod profiles;
 pub mod memory_plugin;
+pub mod managed;
 mod import;
 mod lifecycle;
 mod native_backup;
 mod storage;
 
 pub use import::{
+    MessagingPackageStatus,
     Disposition, UpstreamArchive, UpstreamHistory, UpstreamMessage, UpstreamSession, ImportPreview,
     BatchImportReport, ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_upstream_profile, upstream_archive_path,
 };

@@ -22,11 +22,23 @@ fn commands_navigation_and_offer_follow_the_plugin() {
         assert_eq!(typed(&mut app, "/subscr").contains(&"/subscription".into()), AVAILABLE);
         assert!(typed(&mut app, "/usage").contains(&"/usage".into()), "token usage is not Portal billing");
         assert_eq!(OFFER.is_some(), AVAILABLE);
+        let mut guest = app.free_tier.status.clone().unwrap();
+        guest.available = true;
+        guest.has_guest = true;
+        guest.notice_pending = true;
+        let _ = app.update(Message::FreeTier(crate::free_tier::Action::Claimed(Ok(guest))));
+        assert_eq!(app.free_tier.show_sign_in(app.billing.enabled()), AVAILABLE);
+        assert!(!crate::starter::sign_up_required(&app));
+        if !AVAILABLE {
+            assert!(app.free_tier.status.as_ref().unwrap().notice_pending);
+            let _ = app.update(Message::SettingsView(View::Billing));
+            assert_eq!(app.settings_view, View::Models);
+        }
 
         let _ = app.update(Message::SettingsView(View::About));
         assert!(slash::run(&mut app, "/usage").is_some());
-        assert!(app.settings_view == View::usage());
-        assert_eq!(View::usage() == View::Billing, AVAILABLE);
+        assert!(app.settings_view == View::usage(&app));
+        assert_eq!(View::usage(&app) == View::Billing, AVAILABLE);
 
         let _ = app.update(Message::SettingsView(View::About));
         app.banner = None;
@@ -40,6 +52,7 @@ fn commands_navigation_and_offer_follow_the_plugin() {
         let _ = app.update(Message::SettingsView(View::Accounts));
         let labels = element_texts(app.view());
         assert_eq!(labels.iter().any(|label| label == "Billing"), AVAILABLE);
+        assert_eq!(labels.contains(&"Show Portal billing and free-tier offers".into()), AVAILABLE);
         assert!(labels.iter().any(|label| label == "Accounts"), "provider sign-in stays");
     });
 }
@@ -131,7 +144,7 @@ mod plugin {
             app.portal_connected = true;
             for reloading in [false, true] {
                 for reply in [Ok(("b".to_owned(), balance("34"))), Err("offline".to_owned())] {
-                    app.billing = State::default();
+                    app.billing.clear();
                     let id = begin(&mut app.billing, who("a")).unwrap();
                     settle(&mut app.billing, id, Ok(("a".into(), balance("12.50"))), who("a"));
                     assert!(element_texts(view(&app)).contains(&"12.50".into()));
@@ -149,6 +162,178 @@ mod plugin {
                     assert!(labels.contains(&shown.into()) && !labels.contains(&"12.50".into()), "{labels:?}");
                 }
             }
+        });
+    }
+
+    #[test]
+    fn disabling_billing_cancels_the_read_and_ignores_late_replies_across_windows() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let (mut other, _) = Mercury::new();
+            let account = sign_in("fixture-a");
+            let _ = app.update(Message::SettingsView(View::Billing));
+            let _ = other.update(Message::SettingsView(View::Billing));
+            let old = app.billing.request;
+            let request = app.billing.active.clone().unwrap();
+            let other_request = other.billing.active.clone().unwrap();
+            let shown = tr(OFFER.unwrap());
+            app.note(shown);
+            app.free_tier.shown_offer = Some(shown);
+            crate::i18n::activate(Some(crate::i18n::Language::Simplified));
+
+            let _ = app.update(Message::Billing(Action::SetEnabled(false)));
+            assert!(request.is_aborted() && app.banner.is_none());
+            crate::i18n::activate(None);
+            assert_eq!(app.settings_view, View::Models);
+            assert!(!app.billing.enabled() && !app.billing.loading);
+            assert!(app.billing.account.is_none() && app.billing.overview.is_none());
+            let disabled = app.billing.request;
+            let _ = update(&mut app, Action::Loaded(disabled, Ok((account.clone(), balance("9.00")))));
+            assert!(app.billing.account.is_none(), "a disabled page cannot cache the signed-in account");
+            assert!(app.billing.overview.is_none());
+            crate::sync::tick(&mut other);
+            assert!(other_request.is_aborted());
+            assert_eq!(other.settings_view, View::Models);
+            assert!(iced_runtime::task::into_stream(update(&mut app, Action::Refresh)).is_none());
+            let _ = app.update(Message::SettingsView(View::Billing));
+            assert_eq!(app.settings_view, View::Models);
+            assert!(!app.billing.loading);
+            assert!(!element_texts(view(&app)).contains(&"Refresh billing details".into()));
+
+            let _ = app.update(Message::Billing(Action::SetEnabled(true)));
+            let _ = app.update(Message::SettingsView(View::Billing));
+            let current = app.billing.request;
+            assert_ne!(current, old);
+            let _ = update(&mut app, Action::Loaded(old, Ok((account.clone(), balance("12.50")))));
+            assert!(app.billing.loading && app.billing.overview.is_none());
+            let _ = update(&mut app, Action::Loaded(current, Ok((account, balance("4.00")))));
+            assert!(element_texts(view(&app)).contains(&"4.00".into()));
+        });
+    }
+
+    #[test]
+    fn a_window_that_misses_both_switches_discards_its_old_balance() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let account = sign_in("fixture");
+            let _ = app.update(Message::SettingsView(View::Billing));
+            let id = app.billing.request;
+            let request = app.billing.active.clone().unwrap();
+            let root = app.library.as_ref().unwrap().root();
+            crate::billing_plugin::set(root, false).unwrap();
+            crate::billing_plugin::set(root, true).unwrap();
+            let _ = update(&mut app, Action::Loaded(id, Ok((account, balance("12.50")))));
+            assert!(request.is_aborted());
+            assert!(app.billing.enabled() && app.billing.overview.is_none());
+            assert!(!app.billing.loading);
+        });
+    }
+
+    #[test]
+    fn the_one_time_offer_needs_a_current_and_exclusive_profile_choice() {
+        use crate::billing_plugin::{set, take_offer};
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        assert!(take_offer(root, 0, || {
+            assert!(!take_offer(root, 0, || panic!("second window claimed the same offer")));
+            true
+        }));
+        set(root, false).unwrap();
+        assert!(!take_offer(root, 0, || panic!("disabled offer")));
+        set(root, true).unwrap();
+        assert!(!take_offer(root, 0, || panic!("stale offer")));
+        assert!(take_offer(root, 2, || true));
+    }
+
+    #[test]
+    fn two_windows_show_a_pending_guest_offer_only_once() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let (mut other, _) = Mercury::new();
+            let path = session_path().with_file_name("portal-guest.json");
+            std::fs::write(path, br#"{"token":"fixture","welcome_claim":true}"#).unwrap();
+            let mut pending = app.free_tier.status.clone().unwrap();
+            pending.notice_pending = true;
+            for window in [&mut app, &mut other] {
+                window.free_tier.status = Some(pending.clone());
+                crate::free_tier::sync_offer(window);
+                assert!(!window.free_tier.status.as_ref().unwrap().notice_pending);
+            }
+            assert_eq!(app.free_tier.shown_offer, Some(tr(OFFER.unwrap())));
+            assert!(other.free_tier.shown_offer.is_none());
+        });
+    }
+
+    #[test]
+    fn a_busy_profile_keeps_the_offer_pending_until_the_next_sync() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let path = app.library.as_ref().unwrap().root().join("desktop-portal-billing.json");
+            let mut guest = app.free_tier.status.clone().unwrap();
+            guest.notice_pending = true;
+            let guard = crate::credential_files::lock(&path).unwrap();
+            let _ = app.update(Message::FreeTier(crate::free_tier::Action::Claimed(Ok(guest))));
+            assert!(app.free_tier.status.as_ref().unwrap().notice_pending);
+            drop(guard);
+            // This profile has no real guest. A retry reconciles the stale claim without an offer.
+            crate::sync::tick(&mut app);
+            assert!(!app.free_tier.status.as_ref().unwrap().notice_pending);
+        });
+    }
+
+    #[test]
+    fn damaged_switch_settings_prevent_reads_and_are_not_overwritten() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let path = app.library.as_ref().unwrap().root().join("desktop-portal-billing.json");
+            std::fs::write(&path, b"broken").unwrap();
+            app.portal_connected = true;
+            assert!(iced_runtime::task::into_stream(update(&mut app, Action::Refresh)).is_none());
+            assert!(!app.billing.enabled());
+            let _ = update(&mut app, Action::SetEnabled(true));
+            assert!(app.banner.as_ref().unwrap().error);
+            assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+            std::fs::write(&path, br#"{"revision":2,"disabled":false}"#).unwrap();
+            crate::sync::tick(&mut app);
+            assert!(app.billing.enabled());
+        });
+    }
+
+    #[test]
+    fn the_profile_switch_survives_restart_without_changing_sign_in_or_chat() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let _ = app.update(Message::Billing(Action::SetEnabled(false)));
+            let (mut app, _) = Mercury::new();
+            assert!(!app.billing.enabled());
+            let fresh = tempfile::tempdir().unwrap();
+            assert_eq!(crate::billing_plugin::revision(fresh.path()), Some(0));
+            for command in ["/subscription", "/topup"] {
+                assert!(!typed(&mut app, command).contains(&command.into()));
+                assert!(slash::run(&mut app, command).is_some());
+                assert_ne!(app.settings_view, View::Billing);
+            }
+            assert!(slash::run(&mut app, "/usage").is_some());
+            assert_eq!(app.settings_view, View::Models);
+            let mut guest = app.free_tier.status.clone().unwrap();
+            guest.available = true;
+            guest.has_guest = true;
+            guest.notice_pending = true;
+            let _ = app.update(Message::FreeTier(crate::free_tier::Action::Claimed(Ok(guest))));
+            assert!(!app.free_tier.show_sign_in(app.billing.enabled()));
+            assert!(app.free_tier.status.as_ref().unwrap().notice_pending);
+            assert!(!crate::starter::sign_up_required(&app));
+            let _ = app.update(Message::FreeTier(crate::free_tier::Action::SignIn));
+            assert_eq!(app.settings_view, View::Accounts);
+            let labels = element_texts(app.view());
+            assert!(!labels.contains(&"Billing".into()));
+            assert!(labels.contains(&"Show Portal billing and free-tier offers".into()));
+            let _ = app.update(Message::Billing(Action::SetEnabled(true)));
+            assert!(app.free_tier.show_sign_in(app.billing.enabled()));
+            assert!(typed(&mut app, "/topup").contains(&"/topup".into()));
+            app.library = None;
+            let labels = element_texts(settings::page(&app, View::Accounts, false).1);
+            assert!(!labels.contains(&"Show Portal billing and free-tier offers".into()));
         });
     }
 
@@ -178,11 +363,15 @@ mod plugin {
             assert!(element_texts(view(&app)).contains(&"12.50".into()));
             let _ = app.update(Message::Billing(Action::Refresh));
             let old = app.billing.request;
+            let superseded = app.billing.active.clone().unwrap();
+            assert!(!superseded.is_aborted());
             let _ = app.update(Message::Navigate(Screen::Chat));
 
             let b = sign_in("fixture-b");
             let opened = app.update(Message::Navigate(Screen::Provider));
             let new = app.billing.request;
+            assert!(superseded.is_aborted(), "switching accounts cancels the first read");
+            assert!(!app.billing.active.as_ref().unwrap().is_aborted());
             assert!(opened.units() > 0 && app.billing.loading);
             assert_eq!(app.billing.account.as_ref(), Some(&b));
             assert_ne!(new, old);

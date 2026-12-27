@@ -183,7 +183,34 @@ fn encode(rows: &[Row]) -> Result<Vec<u8>> {
 /// Keep installed plugins visible offline when an older cache only lacks default flags.
 /// A cache without platforms could offer plugins for a different system after a profile move.
 fn cached(root: &Path) -> Option<CatalogTable> {
-    fs::read(cache(root)).ok().and_then(|bytes| parse_table(&bytes).ok()).filter(|table| table.has_platforms)
+    fs::read(cache(root)).ok().and_then(|bytes| parse_cache(&bytes).ok())
+}
+
+/// Only an absent record means there is no history. A dangling link must not
+/// look like a fresh profile, and a special file must not block the reviewer.
+fn review_record(path: &Path) -> Result<Option<Vec<u8>>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(metadata.is_file(), "Expected a regular plugin catalog record");
+    ensure!(metadata.len() <= MAX_LIVE_BYTES as u64, "The plugin catalog record is too large");
+    read_record_bytes(fs::File::open(path)?).map(Some)
+}
+
+// A record can grow between the metadata check and the read.
+fn read_record_bytes(reader: impl std::io::Read) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut reader.take(MAX_LIVE_BYTES as u64 + 1), &mut bytes)?;
+    ensure!(bytes.len() <= MAX_LIVE_BYTES, "The plugin catalog record is too large");
+    Ok(bytes)
+}
+
+fn parse_cache(bytes: &[u8]) -> Result<CatalogTable> {
+    let table = parse_table(bytes)?;
+    ensure!(table.has_platforms, "The cached plugin catalog lacks platform data");
+    Ok(table)
 }
 
 fn bundled() -> Vec<Row> { parse(include_bytes!("../../assets/catalog/plugins.json.gz")).unwrap_or_default() }
@@ -191,18 +218,25 @@ fn bundled() -> Vec<Row> { parse(include_bytes!("../../assets/catalog/plugins.js
 /// The newest catalog this profile has: the last fetched copy, else the bundled one, without
 /// the plugins the catalog has since withdrawn or that do not run on this system.
 pub fn catalog(root: &Path) -> Vec<Row> {
-    available(root, status(root))
+    available(cached(root), status(root))
 }
 
-/// An import review must not treat unreadable withdrawal records as approval.
+/// An import review requires readable pins and withdrawal records.
 /// A new profile with no update history can still review the bundled catalog.
 pub fn catalog_for_review(root: &Path) -> Result<Vec<Row>> {
-    Ok(available(root, read_status(root)?))
+    match fs::symlink_metadata(dir(root)) {
+        Ok(metadata) => ensure!(metadata.is_dir(), "Expected a profile plugin directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(available(None, Status::default())),
+        Err(error) => return Err(error.into()),
+    }
+    let status = review_record(&status_path(root))?.as_deref().map(serde_json::from_slice).transpose()?.unwrap_or_default();
+    let table = review_record(&cache(root))?.as_deref().map(parse_cache).transpose()?;
+    Ok(available(table, status))
 }
 
-fn available(root: &Path, status: Status) -> Vec<Row> {
+fn available(table: Option<CatalogTable>, status: Status) -> Vec<Row> {
     let withdrawn = status.withdrawn;
-    let rows = cached(root).map(|table| table.rows).unwrap_or_else(bundled);
+    let rows = table.map(|table| table.rows).unwrap_or_else(bundled);
     rows.into_iter().filter(|row| row.runs_here() && !withdrawn.iter().any(|gone| gone.name == row.name)).collect()
 }
 
@@ -217,15 +251,7 @@ fn store_catalog(root: &Path, gz: &[u8]) -> Result<Vec<Row>> {
 }
 
 pub fn status(root: &Path) -> Status {
-    read_status(root).unwrap_or_default()
-}
-
-fn read_status(root: &Path) -> Result<Status> {
-    match fs::read(status_path(root)) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Status::default()),
-        Err(error) => Err(error.into()),
-    }
+    fs::read(status_path(root)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
 pub fn save_status(profile: &(impl ProfileTarget + ?Sized), status: &Status) -> Result<()> {
@@ -657,6 +683,95 @@ mod tests {
         assert_eq!(withdrawn, [Withdrawn { name: "renamed".into(), reason: "Install notes instead.".into() }]);
         assert!(parse_live(b"<html>").is_err());
         assert!(parse_live(&live(serde_json::json!([]), serde_json::json!([]))).is_err(), "an empty catalog never replaces the cached one");
+    }
+
+    #[test]
+    fn review_rejects_an_unusable_cache_instead_of_falling_back_to_bundled_pins() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let fresh = catalog_for_review(root).unwrap();
+        assert!(!fresh.is_empty());
+        fs::create_dir_all(dir(root)).unwrap();
+        let legacy = gz(serde_json::json!([["notes", "", "", "", "", "https://github.com/a/b", sha('a'), ""]]));
+        for bytes in [b"broken private data".to_vec(), legacy] {
+            fs::write(cache(root), &bytes).unwrap();
+            assert!(catalog_for_review(root).is_err());
+            assert_eq!(catalog(root), fresh);
+            assert_eq!(fs::read(cache(root)).unwrap(), bytes);
+        }
+        fs::remove_file(cache(root)).unwrap();
+        fs::create_dir(cache(root)).unwrap();
+        assert!(catalog_for_review(root).is_err());
+        assert_eq!(catalog(root), fresh);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn review_does_not_follow_links_or_treat_dangling_links_as_fresh_history() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let other = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(), dir(root)).unwrap();
+        assert!(catalog_for_review(root).is_err());
+        fs::remove_file(dir(root)).unwrap();
+        fs::create_dir_all(dir(root)).unwrap();
+        let target = root.join("another-profile");
+        for path in [cache(root), status_path(root)] {
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            assert!(catalog_for_review(root).is_err());
+            let data = if path == cache(root) { encode(&bundled()[..1]).unwrap() } else { b"{}".to_vec() };
+            fs::write(&target, &data).unwrap();
+            assert!(catalog_for_review(root).is_err());
+            assert_eq!(fs::read(&target).unwrap(), data);
+            fs::remove_file(&path).unwrap();
+            fs::remove_file(&target).unwrap();
+        }
+    }
+
+    #[test]
+    fn review_rejects_metadata_errors_other_than_not_found() {
+        // An embedded NUL gives a deterministic lookup error even as an administrator.
+        let invalid = Path::new("bad\0profile");
+        assert!(review_record(invalid).is_err());
+        assert!(catalog_for_review(invalid).is_err());
+    }
+
+    #[test]
+    fn review_bounds_both_cached_records_before_parsing() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        fs::create_dir_all(dir(root)).unwrap();
+        for path in [cache(root), status_path(root)] {
+            let record = fs::File::create(&path).unwrap();
+            record.set_len(MAX_LIVE_BYTES as u64).unwrap();
+            assert_eq!(review_record(&path).unwrap().unwrap().len(), MAX_LIVE_BYTES);
+            record.set_len(MAX_LIVE_BYTES as u64 + 1).unwrap();
+            drop(record);
+            assert!(catalog_for_review(root).unwrap_err().to_string().contains("too large"));
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_growing_record_stops_at_the_first_excess_byte() {
+        use std::io::Read;
+        let mut record = std::io::repeat(0).take(MAX_LIVE_BYTES as u64 + 2);
+        assert!(read_record_bytes(&mut record).unwrap_err().to_string().contains("too large"));
+        assert_eq!(record.limit(), 1);
+    }
+
+    #[test]
+    fn review_uses_cached_platform_rows_even_before_the_default_flag_was_added() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        fs::create_dir_all(dir(root)).unwrap();
+        fs::write(cache(root), gz(serde_json::json!([
+            ["notes", "", "", "", "", "https://github.com/a/b", sha('b'), "", [host_platform()]],
+            ["other", "", "", "", "", "https://github.com/a/c", sha('c'), "", ["elsewhere"]]
+        ]))).unwrap();
+        let rows = catalog_for_review(root).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].entry.sha, sha('b'));
     }
 
     #[test]

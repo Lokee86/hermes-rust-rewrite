@@ -411,7 +411,9 @@ async fn keyed_chat_recovers_the_pre_upgrade_producer_after_restart() {
         .unwrap();
     assert_eq!(replay.session_id(), id);
     assert_eq!(replay.admission_id(), admission);
-    assert_eq!(replay.wait().await.unwrap()["text"], "original reply");
+    let settled = replay.wait().await.unwrap();
+    assert_eq!(settled["text"], "original reply");
+    assert!(settled.get("narration").is_none());
     let changed = service
         .begin(owner(&gateway.shared), Mode::Chat, input("changed"))
         .await

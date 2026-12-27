@@ -462,6 +462,20 @@ jobs:
           MERCURY_DATA_DIR="$RUNNER_TEMP/installed-profile" /usr/bin/mercury gateway --help
           grep -Fx 'MimeType=x-scheme-handler/mercury;' /usr/share/applications/io.github.itsflownium.mercury.desktop
           xvfb-run -a -s "-screen 0 1280x800x24" scripts/smoke-linux.sh dist/Mercury-linux-x86_64.tar.gz dist/smoke-linux.png
+      - name: Verify packaged headless restart on fresh and upgraded profiles
+        if: runner.os == 'Linux' || (runner.os == 'macOS' && github.event_name != 'pull_request')
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            export MERCURY_SERVICE_TEST_BINARY=/usr/bin/mercury
+            /usr/bin/mercury gateway service systemd --data-dir "$RUNNER_TEMP/service profile" > "$RUNNER_TEMP/mercury-gateway.service"
+            systemd-analyze verify "$RUNNER_TEMP/mercury-gateway.service"
+          else
+            export MERCURY_SERVICE_TEST_BINARY="$PWD/dist/Mercury.app/Contents/MacOS/mercury"
+            "$MERCURY_SERVICE_TEST_BINARY" gateway service launchd --data-dir "$RUNNER_TEMP/service profile" > "$RUNNER_TEMP/mercury-gateway.plist"
+            plutil -lint "$RUNNER_TEMP/mercury-gateway.plist"
+          fi
+          cargo test --locked -p mercury-gateway --test supervised
       - if: runner.os == 'Windows' && github.event_name != 'pull_request'
         run: ./scripts/smoke-windows.ps1 dist/Mercury-windows-AMD64.zip dist/smoke-windows.png
       - if: runner.os == 'macOS' && github.event_name != 'pull_request'

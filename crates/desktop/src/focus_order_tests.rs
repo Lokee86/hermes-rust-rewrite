@@ -249,3 +249,99 @@ fn tab_belongs_to_the_page_only_when_nothing_covers_it() {
         assert!(app.settings_tab(&plain, Status::Ignored, main).is_some());
     });
 }
+
+#[test]
+fn queue_resume_only_handles_an_ignored_shortcut() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let _ = app.update(Message::Onboarding(crate::onboarding::Action::Close));
+        let root = app.library.as_ref().unwrap().root();
+        app.current = Some(super::remote::remote_summary(root, "fixture", &serde_json::json!({"id":"queue","title":"Queue"})).unwrap());
+        app.screen = Screen::Chat;
+        app.banner = None;
+        let window = app.webview.window.unwrap();
+        let key = Key::Character("k".into());
+        let resume = keyboard::Event::KeyPressed {
+            key: key.clone(), modified_key: key, physical_key: Physical::Code(Code::KeyK),
+            location: Location::Standard, modifiers: Modifiers::COMMAND | Modifiers::SHIFT, text: None, repeat: false,
+        };
+        let _ = app.dispatch_keyboard(resume.clone(), Status::Captured, window);
+        assert!(app.banner.is_none(), "a captured key belongs to the widget");
+        let _ = app.dispatch_keyboard(resume, Status::Ignored, window);
+        assert_eq!(app.banner.as_ref().unwrap().text, super::tr("No parked gateway messages to resume."));
+    });
+}
+
+fn escape(modifiers: Modifiers) -> keyboard::Event {
+    let key = Key::Named(Named::Escape);
+    keyboard::Event::KeyPressed {
+        key: key.clone(), modified_key: key, physical_key: Physical::Code(Code::Escape),
+        location: Location::Standard, modifiers, text: None, repeat: false,
+    }
+}
+
+#[test]
+fn ignored_escape_stays_with_its_window_and_does_not_bypass_a_settings_overlay() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        open_provider_settings(&mut app);
+        let main = app.webview.window.unwrap();
+        let other = iced::window::Id::unique();
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Ignored, other);
+        assert_eq!(app.screen, Screen::Provider, "Escape came from another window");
+        let _ = app.dispatch_keyboard(escape(Modifiers::SHIFT), Status::Ignored, main);
+        assert_eq!(app.screen, Screen::Provider, "modified Escape");
+        app.quick_entry.window = Some(other);
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Ignored, main);
+        assert_eq!(app.screen, Screen::Provider, "Quick Entry owns the input");
+        app.quick_entry.window = None;
+        app.screen = Screen::Import;
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Ignored, main);
+        assert_eq!(app.screen, Screen::Chat);
+    });
+}
+
+#[test]
+fn escape_leaves_settings_even_when_a_settings_text_input_captured_it() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        open_provider_settings(&mut app);
+        let main = app.webview.window.unwrap();
+        app.settings_navigation_open = true;
+
+        // Escape in another window or with modifiers does not close Settings.
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, iced::window::Id::unique());
+        assert_eq!(app.screen, Screen::Provider);
+        let _ = app.dispatch_keyboard(escape(Modifiers::SHIFT), Status::Captured, main);
+        assert_eq!(app.screen, Screen::Provider);
+
+        // Escape while a settings text_input is focused (Status::Captured) returns to Chat and focuses the composer.
+        let task = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert_eq!(app.screen, Screen::Chat);
+        assert!(!app.settings_navigation_open);
+        assert!(iced_runtime::task::into_stream(task).is_some(), "returns a composer focus task");
+
+        // On an inline gateway rename in Settings › Gateways, Escape cancels the rename first, then leaves Settings.
+        open_provider_settings(&mut app);
+        let _ = app.update(Message::SettingsView(settings::View::Gateways));
+        let _ = app.update(Message::Connection(crate::connections::Action::SaveAs("Office".into())));
+        let _ = app.update(Message::Connection(crate::connections::Action::SaveNamed));
+        let id = app.connections.config.registry.gateways.first().unwrap().id.clone();
+        let _ = app.update(Message::Connection(crate::connections::Action::RenameStart(id)));
+        assert!(app.connections.is_renaming());
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(!app.connections.is_renaming(), "first Escape cancels the inline rename");
+        assert_eq!(app.screen, Screen::Provider, "and stays on Settings");
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert_eq!(app.screen, Screen::Chat, "second Escape returns to Chat");
+
+        // An unfinished rename on a different settings page does not own Escape.
+        let _ = app.update(Message::SettingsView(settings::View::Gateways));
+        let id = app.connections.config.registry.gateways.first().unwrap().id.clone();
+        let _ = app.update(Message::Connection(crate::connections::Action::RenameStart(id)));
+        app.settings_view = settings::View::ApiKeys;
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert_eq!(app.screen, Screen::Chat, "a hidden rename did not consume Escape");
+        assert!(app.connections.is_renaming());
+    });
+}

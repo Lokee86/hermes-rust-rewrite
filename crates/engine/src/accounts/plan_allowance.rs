@@ -28,10 +28,11 @@ pub struct Window {
 }
 
 impl Allowance {
-    /// When every full window has reset. `None` if the backend gave no time.
+    /// Latest reset across full windows, if there is at least one and all report a time.
     pub fn resets_at(&self) -> Option<i64> {
-        let full = self.windows.iter().filter(|window| window.used >= 100.0);
-        full.filter_map(|window| window.resets_at).max()
+        let mut full = self.windows.iter().filter(|window| window.used >= 100.0);
+        let first = full.next()?.resets_at?;
+        full.try_fold(first, |latest, window| Some(latest.max(window.resets_at?)))
     }
 }
 
@@ -40,6 +41,26 @@ impl Allowance {
 pub struct Reading {
     pub account: String,
     pub allowance: Allowance,
+}
+
+/// A refusal during inference. A fresh nonce lets Desktop match the sign-in locally
+/// without putting its token, grant or a stable account identifier in a session event.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TurnLimit {
+    nonce: String,
+    tag: [u8; 32],
+}
+
+impl TurnLimit {
+    pub fn new(account: &str) -> Self {
+        let nonce = crate::provider::new_grant_identity();
+        let tag = crate::provider::digest(&[&nonce, account]);
+        Self { nonce, tag }
+    }
+
+    pub fn matches(&self, account: &str) -> bool {
+        self.tag == crate::provider::digest(&[&self.nonce, account])
+    }
 }
 
 /// Whether requests to `base_url` use the saved ChatGPT sign-in. A typed key or another endpoint has
@@ -106,7 +127,7 @@ fn window(value: &Value) -> Option<Window> {
     Some(Window {
         minutes: value["limit_window_seconds"].as_u64().map(|seconds| seconds / 60).filter(|minutes| *minutes > 0),
         used: used.min(100.0),
-        resets_at: value["reset_at"].as_i64().filter(|at| *at > 0),
+        resets_at: value["reset_at"].as_i64().filter(|at| *at > 0 && chrono::DateTime::from_timestamp(*at, 0).is_some()),
     })
 }
 

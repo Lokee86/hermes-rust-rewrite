@@ -1,4 +1,5 @@
 use super::*;
+use axum::response::IntoResponse;
 use reqwest::{RequestBuilder, StatusCode};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
@@ -11,6 +12,11 @@ pub(super) fn provider_reply(request: &Value, release: Arc<AtomicBool>) -> Optio
     let last = request["messages"].as_array()?.last()?;
     let content = last["content"].as_str()?;
     let builder = Response::builder().header(header::CONTENT_TYPE, "text/event-stream");
+    if content == "declined by fixture" {
+        let error =
+            json!({"error":{"message":"Invalid fixture input","type":"invalid_request_error"}});
+        return Some((StatusCode::BAD_REQUEST, Json(error)).into_response());
+    }
     if content == "evict old events" {
         let delta = json!({"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":null}]});
         let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
@@ -28,13 +34,18 @@ pub(super) fn provider_reply(request: &Value, release: Arc<AtomicBool>) -> Optio
         let body = format!("data: {answer}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
         return Some(builder.body(axum::body::Body::from(body)).unwrap());
     }
-    if content == "incremental sentinel" {
-        let frames = futures_util::stream::unfold((false, release), |(sent, gate)| async move {
+    if matches!(content, "incremental sentinel" | "fail after delta") {
+        let fail = content == "fail after delta";
+        let frames = futures_util::stream::unfold((false, release), move |(sent, gate)| async move {
             let frame = if sent {
                 while !gate.load(Ordering::Relaxed) {
                     sleep(Duration::from_millis(10)).await;
                 }
-                let final_part = json!({"choices":[{"index":0,"delta":{"content":LAST},"finish_reason":"stop"}]});
+                let final_part = if fail {
+                    json!({"error":{"message":"fixture rejected","type":"invalid_request_error"}})
+                } else {
+                    json!({"choices":[{"index":0,"delta":{"content":LAST},"finish_reason":"stop"}]})
+                };
                 format!("data: {final_part}\n\ndata: [DONE]\n\n")
             } else {
                 let first =
@@ -430,29 +441,191 @@ async fn bad_capabilities_models_and_anonymous_requests_never_reach_inference() 
     gateway.shutdown().await.unwrap();
 }
 
+fn assert_terminal(frames: &str, kind: &str, stored: &Value, text: &str) {
+    let events = data(frames);
+    assert!(!frames.contains("data: [DONE]"));
+    let names = frames
+        .lines()
+        .filter_map(|line| line.strip_prefix("event: "));
+    assert!(
+        names.eq(events.iter().map(|event| event["type"].as_str().unwrap())),
+        "{frames}"
+    );
+    let deltas: String = events
+        .iter()
+        .filter_map(|event| event["delta"].as_str())
+        .collect();
+    assert_eq!(deltas, text);
+    assert_eq!(events[0]["type"], "response.created");
+    assert_eq!(events[0]["response"]["id"], stored["id"]);
+    for (sequence, event) in events.iter().enumerate() {
+        assert_eq!(event["sequence_number"], sequence);
+    }
+    let terminal: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("response.completed" | "response.incomplete" | "response.failed" | "error")
+            )
+        })
+        .collect();
+    assert_eq!(terminal.len(), 1, "{events:?}");
+    assert_eq!(terminal[0], events.last().unwrap());
+    assert_eq!(terminal[0]["type"], kind);
+    assert_eq!(terminal[0]["response"], *stored);
+}
+
 #[tokio::test]
 async fn background_cancellation_stays_terminal_on_keyed_retry() {
     let home = TempDir::new().unwrap();
     let release = Arc::new(AtomicBool::new(false));
     let provider = Provider::start_gated(release.clone()).await;
     let gateway = launch(home.path(), &provider).await;
-    let start = || {
-        post(&gateway, "/v1/responses")
+    let start = |gateway: &RunningGateway| {
+        post(gateway, "/v1/responses")
             .header("Idempotency-Key", "cancel-test")
-            .json(&json!({"input":"wait for release","background":true}))
+            .json(&json!({"input":"incremental sentinel","background":true}))
     };
-    let response = send(start(), StatusCode::OK).await;
+    let response = send(start(&gateway), StatusCode::OK).await;
     assert!(matches!(
         response["status"].as_str(),
         Some("queued" | "in_progress")
     ));
-    wait_for_provider_requests(&provider, 1).await;
     let path = format!("/v1/responses/{}", response["id"].as_str().unwrap());
-    let result = send(post(&gateway, &format!("{path}/cancel")), StatusCode::OK).await;
-    release.store(true, Ordering::Relaxed);
+    let cancel = |gateway: &RunningGateway| post(gateway, &format!("{path}/cancel"));
+    let observe = |gateway: &RunningGateway| get(gateway, &format!("{path}?stream=true"));
+    let mut live = FixtureStream::open(observe(&gateway)).await;
+    live.expect_text(FIRST).await;
+    let result = send(cancel(&gateway), StatusCode::OK).await;
     assert_eq!(result["status"], "cancelled", "{result}");
+    assert_eq!(result["output"], json!([]));
+    assert_terminal(&live.finish().await, "response.incomplete", &result, FIRST);
     assert_eq!(send(get(&gateway, &path), StatusCode::OK).await, result);
-    assert_eq!(send(start(), StatusCode::OK).await, result);
+    assert_eq!(send(start(&gateway), StatusCode::OK).await, result);
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+    gateway.shutdown().await.unwrap();
+
+    let gateway = launch(home.path(), &provider).await;
+    let replay = FixtureStream::open(observe(&gateway)).await.finish().await;
+    assert_terminal(&replay, "response.incomplete", &result, "");
+    assert_eq!(send(start(&gateway), StatusCode::OK).await, result);
+    let session = response["mercury"]["session_id"].as_str().unwrap();
+    let mut next = FixtureStream::open(
+        post(&gateway, "/v1/responses")
+            .header(SESSION_HEADER, session)
+            .json(&json!({"input":"incremental sentinel","background":true,"stream":true})),
+    )
+    .await;
+    next.expect_text(FIRST).await;
+
+    // Cancel a request behind the active one before it reaches the provider.
+    let queued = |gateway: &RunningGateway| {
+        post(gateway, "/v1/responses")
+            .header(SESSION_HEADER, session)
+            .header("Idempotency-Key", "queued-cancel")
+            .json(&json!({"input":"must stay queued","background":true}))
+    };
+    let waiting = send(queued(&gateway), StatusCode::OK).await;
+    assert_eq!(waiting["status"], "queued");
+    let queued_path = format!("/v1/responses/{}", waiting["id"].as_str().unwrap());
+    let stopped = send(
+        post(&gateway, &format!("{queued_path}/cancel")),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(stopped["status"], "cancelled");
+    assert_eq!(stopped["id"], waiting["id"]);
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
+
+    // A delayed cancellation for the old response must leave the current turn running.
+    assert_eq!(send(cancel(&gateway), StatusCode::OK).await, result);
+    release.store(true, Ordering::Relaxed);
+    let events = data(&next.finish().await);
+    let last = &events.last().unwrap()["response"];
+    assert_ne!(last["id"], result["id"]);
+    assert_eq!(last["mercury"]["session_id"], session);
+    assert_eq!(last["status"], "completed", "{events:?}");
+    assert_eq!(
+        last["output"][0]["content"][0]["text"],
+        format!("{FIRST}{LAST}")
+    );
+    // A completed foreground turn in this session waits behind any work still
+    // queued. Repeat after restart to catch a cancellation lost on disk.
+    let mut gateway = gateway;
+    for (restart, expected) in [(false, 3), (true, 4)] {
+        if restart {
+            gateway.shutdown().await.unwrap();
+            gateway = launch(home.path(), &provider).await;
+        }
+        let barrier = send(
+            post(&gateway, "/v1/responses")
+                .header(SESSION_HEADER, session)
+                .json(&json!({"input":"queued second"})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(barrier["status"], "completed", "{barrier}");
+        assert_eq!(barrier["mercury"]["session_id"], session);
+        assert_eq!(
+            barrier["output"][0]["content"][0]["text"],
+            "answer to queued second"
+        );
+        assert_eq!(send(get(&gateway, &path), StatusCode::OK).await, result);
+        assert_eq!(send(start(&gateway), StatusCode::OK).await, result);
+        assert_eq!(
+            send(get(&gateway, &queued_path), StatusCode::OK).await,
+            stopped
+        );
+        assert_eq!(send(queued(&gateway), StatusCode::OK).await, stopped);
+        assert_eq!(provider.requests.load(Ordering::Relaxed), expected);
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_response_replays_one_terminal_error_after_restart() {
+    check_failed_replay("declined by fixture", "").await;
+    check_failed_replay("fail after delta", FIRST).await;
+}
+
+async fn check_failed_replay(input: &str, partial: &str) {
+    let home = TempDir::new().unwrap();
+    let release = Arc::new(AtomicBool::new(false));
+    let provider = Provider::start_gated(release.clone()).await;
+    let gateway = launch(home.path(), &provider).await;
+    let request = |gateway: &RunningGateway, stream: bool| {
+        post(gateway, "/v1/responses")
+            .header("Idempotency-Key", "failed-turn")
+            .json(&json!({"input":input,"stream":stream}))
+    };
+    let mut stream = FixtureStream::open(request(&gateway, true)).await;
+    if !partial.is_empty() {
+        stream.expect_text(partial).await;
+        release.store(true, Ordering::Relaxed);
+    }
+    let live = stream.finish().await;
+    let events = data(&live);
+    let path = format!(
+        "/v1/responses/{}",
+        events[0]["response"]["id"].as_str().unwrap()
+    );
+    let stored = send(get(&gateway, &path), StatusCode::OK).await;
+    assert_eq!(stored["status"], "failed", "{events:?}");
+    assert_eq!(stored["error"]["code"], "server_error");
+    assert_eq!(stored["output"], json!([]));
+    assert_terminal(&live, "response.failed", &stored, partial);
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+    gateway.shutdown().await.unwrap();
+
+    let gateway = launch(home.path(), &provider).await;
+    assert_eq!(send(get(&gateway, &path), StatusCode::OK).await, stored);
+    assert_eq!(send(request(&gateway, false), StatusCode::OK).await, stored);
+    let replay = FixtureStream::open(request(&gateway, true))
+        .await
+        .finish()
+        .await;
+    assert_terminal(&replay, "response.failed", &stored, "");
     assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
     gateway.shutdown().await.unwrap();
 }

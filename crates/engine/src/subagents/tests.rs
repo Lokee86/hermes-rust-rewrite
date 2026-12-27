@@ -58,6 +58,7 @@ impl NoRoom {
 struct Server {
     seen: Arc<Mutex<Vec<Value>>>,
     committed: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
 }
 
 fn tool(id: &str, name: &str, arguments: Value) -> Value {
@@ -87,6 +88,8 @@ async fn respond(
     } else if in_child && prompt.starts_with("You are a subagent") {
         tool("read-1", "read_file", json!({"path":"evidence.txt"}))
     } else if in_child {
+        server.committed.notify_one();
+        server.resume.notified().await;
         json!({"delta":{"content":"Recovered from the saved step"},"finish_reason":"stop"})
     } else if prompt == "start" {
         tool(
@@ -195,6 +198,31 @@ async fn blocked_reopens(root: &std::path::Path, config: &Config, original: &Pro
     fs::rename(root.join("saved"), &folder).unwrap();
 }
 
+// Wait until the parent returned and the detached child is on its provider request.
+// Inject the same event a managed refusal emits, without changing loopback's credentials.
+async fn detached_limit(session: &mut Session, config: &Config, prompt: &str, server: &Server) {
+    use crate::accounts::plan_allowance::TurnLimit;
+
+    let (events, _rx) = async_channel::unbounded();
+    let (tx, notices) = async_channel::unbounded();
+    let controls = crate::TurnControls {
+        on_background_plan_limit: Some(Arc::new(move |limit| tx.try_send(limit).unwrap())),
+        ..Default::default()
+    };
+    timeout(Duration::from_secs(15), session.execute(
+        config.clone(), Default::default(), prompt.into(), vec![], events,
+        CancellationToken::new(), true, controls,
+    )).await.unwrap().unwrap();
+    timeout(Duration::from_secs(10), server.committed.notified()).await.unwrap();
+    let ledger = session.delegation_controls();
+    let child = ledger.child_events().lock().unwrap().take().unwrap().upgrade().unwrap();
+    child.try_send(Event::PlanLimit(TurnLimit::new("child-sign-in"))).unwrap();
+    drop(child);
+    let limit = timeout(Duration::from_secs(5), notices.recv()).await.unwrap().unwrap();
+    assert!(limit.matches("child-sign-in") && !limit.matches("other-account"));
+    assert!(notices.is_empty());
+}
+
 async fn reopen(automatic: bool) {
     let server = Server::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -218,10 +246,7 @@ async fn reopen(automatic: bool) {
     settings(root, automatic);
     let mut first = open();
     let controls = first.delegation_controls();
-    turn(&mut first, &config, "start").await;
-    timeout(Duration::from_secs(10), server.committed.notified())
-        .await
-        .unwrap_or_else(|_| panic!("no saved step: {:?}", controls.list(None)));
+    detached_limit(&mut first, &config, "start", &server).await;
     controls.interrupt_all();
     timeout(Duration::from_secs(10), controls.wait_idle())
         .await
@@ -245,11 +270,14 @@ async fn reopen(automatic: bool) {
     let mut next = open();
     let controls = next.delegation_controls();
     let before = controls.list(None);
-    turn(&mut next, &config, "inspect").await;
-    if !automatic {
+    if automatic {
+        detached_limit(&mut next, &config, "inspect", &server).await;
+    } else {
+        turn(&mut next, &config, "inspect").await;
         assert_eq!(controls.list(None), before);
-        turn(&mut next, &config, &format!("continue {}", original.id)).await;
+        detached_limit(&mut next, &config, &format!("continue {}", original.id), &server).await;
     }
+    server.resume.notify_one();
     timeout(Duration::from_secs(10), controls.wait_idle())
         .await
         .unwrap();
@@ -639,6 +667,105 @@ fn interrupted() -> (tempfile::TempDir, DelegationControls, Progress) {
     (root, controls, candidates.pop().unwrap())
 }
 
+#[test]
+fn reopening_an_old_ledger_only_corrects_failed_continuations() {
+    let (root, ledger, mut row) = interrupted();
+    drop(ledger);
+    let saved = row.recovery.as_mut().unwrap();
+    saved.attempts = 1;
+    saved.recovered = true;
+    let path = root.path().join("delegations.json");
+    for status in ["failed", "completed", "interrupted"] {
+        row.status = status.into();
+        fs::write(&path, json!({"child": row}).to_string()).unwrap();
+        let ledger = DelegationControls::open(root.path()).unwrap();
+        let result = outcome(&ledger.list(None)[0]);
+        assert_eq!(result["status"], status);
+        assert_eq!(result["recovered"], status != "failed", "{status}");
+        assert_eq!(result["resume_attempts"], 1);
+        assert!(ledger.candidates().is_empty());
+    }
+}
+
+#[test]
+fn losing_a_background_save_keeps_the_pending_recovery_warning() {
+    let (root, ledger, mut job) = interrupted();
+    let cancel = CancellationToken::new();
+    ledger.resume(&mut job, true, &cancel).unwrap();
+    assert_eq!(outcome(&job)["recovered"], false);
+    drop(ledger);
+
+    // open synchronously rewrites the queued attempt as interrupted. Its warning
+    // names the recovery rewrite, unlike the later ordinary save error.
+    let blocked = no_room(root.path());
+    let ledger = DelegationControls::open(root.path()).unwrap();
+    blocked.release();
+    let mut retry = ledger.list(None).pop().unwrap();
+    assert_eq!(retry.status, "interrupted");
+    assert_eq!(outcome(&retry)["recovered"], false);
+    assert!(ledger.candidates().is_empty());
+
+    ledger.resume(&mut retry, false, &cancel).unwrap();
+    retry.status = "completed".into();
+    let blocked = no_room(root.path());
+    let failure = ledger.finish(retry);
+    blocked.release();
+    assert_eq!(failure.unwrap_err().to_string(), "Could not save conversation delegations");
+    let warning = ledger.take_storage_warning().unwrap();
+    assert!(warning.starts_with("Could not save the recovered conversation delegations."));
+    assert!(ledger.take_storage_warning().is_none());
+}
+
+#[tokio::test]
+async fn a_failed_continuation_checkpoint_stays_failed_when_its_sibling_settles() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let batch = [0, 1].map(|index| Progress {
+        id: format!("batch-{index}"),
+        delegation_id: "batch".into(),
+        task_index: index,
+        task_count: 2,
+        status: "queued".into(),
+        background: true,
+        recovery: Some(Recovery::new([42; 32])),
+        ..Default::default()
+    });
+    let open = || DelegationControls::open(root.path()).unwrap();
+    open().enqueue(&batch, &cancel).unwrap();
+    let ledger = open();
+    let mut jobs = ledger.candidates().into_iter();
+    let mut first = jobs.next().unwrap();
+    let mut second = jobs.next().unwrap();
+    for job in [&mut first, &mut second] {
+        let token = ledger.resume(job, true, &cancel).unwrap();
+        assert!(ledger.start(job, 2, &token).await.unwrap());
+        job.status = "completed".into();
+    }
+
+    let blocked = no_room(root.path());
+    let failure = ledger.finish(first);
+    blocked.release();
+    assert!(failure.is_err());
+    let failed = outcome(&ledger.list(Some("batch-0"))[0]);
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["recovered"], false);
+    assert_eq!(failed["resume_attempts"], 1);
+    ledger.finish(second).unwrap();
+    assert!(!ledger.has_running_jobs());
+    let warning = ledger.take_storage_warning().unwrap();
+    assert!(warning.contains("Could not save conversation delegations"));
+    assert!(ledger.take_storage_warning().is_none());
+    drop(ledger);
+
+    let reopened = open();
+    let rows = reopened.list(Some("batch"));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(outcome(&rows[0]), failed);
+    assert_eq!(rows[1].status, "completed");
+    assert_eq!(outcome(&rows[1])["recovered"], true);
+    assert!(reopened.candidates().is_empty());
+}
+
 #[tokio::test]
 async fn parent_stop_fences_both_sides_of_a_claim_and_retains_late_results() {
     for late in ["completed", "failed"] {
@@ -818,6 +945,53 @@ fn plain_assistant_text_does_not_spend_another_round_of_tool_budget() {
 }
 
 #[tokio::test]
+async fn plan_allowance_forwards_the_childs_limit_without_forwarding_its_reply() {
+    let (tx, child) = async_channel::unbounded();
+    let (updates, parent) = async_channel::unbounded();
+    tx.send(Event::PlanLimit(crate::accounts::plan_allowance::TurnLimit::new("child-account"))).await.unwrap();
+    tx.send(Event::Text("fallback reply".into())).await.unwrap();
+    drop(tx);
+    let unexpected = std::sync::Arc::new(|_| panic!("foreground limit emitted twice"));
+    forward_child_events(child, Some(updates), Progress::default(), 0, Some(unexpected)).await;
+    let Event::PlanLimit(limit) = parent.try_recv().unwrap() else { panic!("expected a limit") };
+    assert!(limit.matches("child-account") && !limit.matches("different-account"));
+    assert!(parent.is_empty());
+}
+
+#[tokio::test]
+async fn plan_allowance_reports_only_the_limit_after_the_parent_turn_ends() {
+    use crate::accounts::plan_allowance::TurnLimit;
+
+    let (closed, receiver) = async_channel::unbounded();
+    drop(receiver);
+    // Gateway cancellation closes the channel before draining, while its receiver still lives.
+    let (late, draining) = async_channel::unbounded();
+    late.try_send(Event::Text("queued".into())).unwrap();
+    draining.close();
+    assert!(matches!(draining.try_recv(), Ok(Event::Text(text)) if text == "queued"));
+    for events in [None, Some(closed), Some(late)] {
+        let (tx, child) = async_channel::unbounded();
+        let (notices, parent) = async_channel::unbounded();
+        let report: crate::PlanLimitHandler = std::sync::Arc::new(move |limit| notices.try_send(limit).unwrap());
+        tx.send(Event::PlanLimit(TurnLimit::new("background-account"))).await.unwrap();
+        tx.send(Event::Text("fallback reply".into())).await.unwrap();
+        tx.send(Event::Warning("child warning".into())).await.unwrap();
+        let (answer, decision) = async_channel::bounded(1);
+        let call = ToolCall { id: "child".into(), name: "read_file".into(), arguments: "{}".into() };
+        tx.send(Event::Approval { call, answer, expires_ms: 0 }).await.unwrap();
+        drop(tx);
+        let background = events.is_none();
+        let live = Progress { background, ..Default::default() };
+        forward_child_events(child, events, live, 0, Some(report)).await;
+        let limit = parent.try_recv().expect("missing background plan limit");
+        assert!(limit.matches("background-account") && !limit.matches("different-account"));
+        assert!(parent.is_empty());
+        assert_eq!(decision.try_recv().ok(), background.then_some(false));
+    }
+    assert!(draining.is_empty());
+}
+
+#[tokio::test]
 async fn progress_adds_current_calls_to_the_prior_count_without_double_counting_snapshots() {
     let (tx, snapshots) = async_channel::unbounded();
     let (updates, rx) = async_channel::unbounded();
@@ -827,7 +1001,7 @@ async fn progress_adds_current_calls_to_the_prior_count_without_double_counting_
             .unwrap();
     }
     drop(tx);
-    forward_child_events(snapshots, Some(updates), Progress::default(), 3).await;
+    forward_child_events(snapshots, Some(updates), Progress::default(), 3, None).await;
     for pending in [Some("read_file"), None] {
         let Event::Subagent(progress) = rx.try_recv().unwrap() else {
             panic!("expected progress")

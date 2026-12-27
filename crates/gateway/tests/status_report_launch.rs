@@ -25,6 +25,8 @@ async fn launch(state: &Path, profile: &Path, stamp: Option<&str>) -> (Process, 
     cmd.args([
         "gateway",
         "run",
+        "--supervised",
+        "launchd",
         "--ephemeral-token",
         "--port",
         "0",
@@ -76,6 +78,10 @@ async fn only_the_launch_stamped_default_owner_reports_and_a_stalled_receiver_ca
         .await
         .unwrap()
         .unwrap();
+    let health = owner.readiness().await.unwrap();
+    assert_eq!(health["supervisor"], "launchd");
+    assert_eq!(health["pid"], _child.0.id());
+    assert_eq!(health["accepting_work"], true);
     // Stop's own worst case: the rust.stop request is bounded by the 3s
     // control timeout, then wait_stopped polls the profile flock for up
     // to 15s (serve teardown is itself bounded at 10s, after which the

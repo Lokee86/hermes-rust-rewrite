@@ -69,7 +69,7 @@ fn media_type(data: &[u8]) -> Result<&'static str> {
     );
     Ok("text/plain")
 }
-fn tool_type(data: &[u8]) -> Result<&'static str> {
+pub(crate) fn tool_type(data: &[u8]) -> Result<&'static str> {
     if data.starts_with(b"%PDF-") { return Ok("application/pdf"); }
     if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE") { return Ok("audio/wav"); }
     if data.starts_with(b"ID3") || (data.first() == Some(&0xff) && data.get(1).is_some_and(|b| b & 0xe0 == 0xe0 && b & 6 != 0)) {
@@ -248,6 +248,11 @@ impl Attachment {
         // A clip's length is read from its bytes, never taken from the reference.
         ensure!(clip_seconds(&self.media_type, &data) == self.seconds, "The saved attachment has changed");
         Ok(data)
+    }
+
+    /// The verified bytes of a tool result this turn stored, for delivery to a client.
+    pub fn tool_media(&self, session: &Path) -> Result<Vec<u8>> {
+        self.tool_data(session)
     }
 
     pub(crate) fn tool_data(&self, session: &Path) -> Result<Vec<u8>> {
