@@ -1517,6 +1517,7 @@
   ["Paste the code the sign-in page shows", "粘贴登录页面显示的验证码", "貼上登入頁面顯示的驗證碼"],
   ["Paste your Command Code API key", "粘贴 Command Code API 密钥", "貼上 Command Code API 金鑰"],
   ["Paste your Command Code API key, then discover models. Zero Data Retention is on by default; billing is in Command Code Studio.", "粘贴 Command Code API 密钥后查找模型。默认启用零数据保留，可在 Command Code Studio 查看账单。", "貼上 Command Code API 金鑰後尋找模型。預設啟用零資料保留，可在 Command Code Studio 檢視帳單。"],
+  ["Paste your HaryAI API key", "粘贴 HaryAI API 密钥", "貼上 HaryAI API 金鑰"],
   ["Path", "路径", "路徑"],
   ["Path exceeds the supported length", "路径超出长度上限", "路徑超出長度上限"],
   ["Path is outside the selected workspace", "路径不在所选工作区内", "路徑不在所選工作區內"],

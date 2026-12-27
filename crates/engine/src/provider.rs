@@ -19,6 +19,7 @@ pub const OPENAI: &str = "https://api.openai.com/v1";
 pub const ANTHROPIC: &str = "https://api.anthropic.com/v1";
 pub const GOOGLE_AI_STUDIO: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 pub const MARTLLM: &str = "https://api.martllm.com/v1";
+pub const HARYAI: &str = "https://api.haryai.com/v1";
 pub const CLIPROXYAPI: &str = "http://127.0.0.1:8317/v1";
 pub const OPENCODE_GO: &str = "https://opencode.ai/inference/go";
 pub const COMMANDCODE: &str = "https://api.commandcode.ai/provider/v1";
@@ -203,6 +204,7 @@ impl Config {
                     | "api.anthropic.com"
                     | "generativelanguage.googleapis.com"
                     | "api.martllm.com"
+                    | "api.haryai.com"
             )
         ) {
             ensure!(
@@ -500,6 +502,7 @@ fn official_key_env(base_url: &str) -> Option<&'static str> {
             "/v1beta/openai" | "/v1beta/openai/chat/completions",
         ) => Some("GEMINI_API_KEY"),
         ("api.martllm.com", "/v1" | "/v1/chat/completions") => Some("MARTLLM_API_KEY"),
+        ("api.haryai.com", "/v1" | "/v1/chat/completions") => Some("HARYAI_API_KEY"),
         ("opencode.ai", "/inference/go" | "/zen/go" | "/zen/go/v1") => Some("OPENCODE_GO_API_KEY"),
         ("api.commandcode.ai", "/provider/v1" | "/provider") => Some("COMMAND_CODE_API_KEY"),
         _ => None,
