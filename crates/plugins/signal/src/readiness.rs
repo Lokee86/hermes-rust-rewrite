@@ -22,6 +22,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+pub(crate) mod profile;
 mod receive;
 pub use receive::Incoming;
 
@@ -160,38 +161,20 @@ impl Link {
     }
 
     fn with_timing(device: Device, sink: mpsc::Sender<Received>, timing: Timing) -> Result<Self> {
-        Self::start(device, sink, timing, watch::channel(None).1)
+        Ok(Self::spawn(Worker::new(
+            device,
+            sink,
+            timing,
+            watch::channel(None).1,
+        )?))
     }
 
-    fn start(
-        device: Device,
-        sink: mpsc::Sender<Received>,
-        timing: Timing,
-        committed: watch::Receiver<Option<String>>,
-    ) -> Result<Self> {
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(redirect::Policy::none())
-            .connect_timeout(timing.request)
-            .build()?;
-        let (state, reader) = watch::channel(Readiness::Checking);
-        let repair = Arc::new(Notify::new());
-        let worker = Worker {
-            daemon: Daemon {
-                device,
-                committed,
-                client,
-                timing,
-            },
-            sink,
-            state,
-            repair: repair.clone(),
-        };
-        Ok(Self {
-            state: reader,
-            repair,
+    fn spawn(worker: Worker) -> Self {
+        Self {
+            state: worker.state.subscribe(),
+            repair: worker.repair.clone(),
             task: tokio::spawn(worker.run()),
-        })
+        }
     }
 
     pub fn state(&self) -> Readiness {
@@ -230,6 +213,20 @@ struct Worker {
 }
 
 impl Worker {
+    fn new(
+        device: Device,
+        sink: mpsc::Sender<Received>,
+        timing: Timing,
+        committed: watch::Receiver<Option<String>>,
+    ) -> Result<Self> {
+        Ok(Self {
+            daemon: Daemon::new(device, timing, committed)?,
+            sink,
+            state: watch::channel(Readiness::Checking).0,
+            repair: Arc::new(Notify::new()),
+        })
+    }
+
     async fn run(self) {
         let (first, longest) = self.daemon.timing.retry;
         let mut delay = first;
@@ -357,7 +354,11 @@ impl Daemon {
     }
 
     async fn version(&self) -> Result<String, Readiness> {
-        let reply = self.rpc("version").await?;
+        let reply = self.rpc("version", None).await?;
+        Self::checked_version(&reply)
+    }
+
+    fn checked_version(reply: &Value) -> Result<String, Readiness> {
         let found = reply["result"]["version"].as_str().ok_or(Readiness::DaemonUnavailable)?;
         if supported(found) {
             Ok(found.to_owned())
@@ -369,39 +370,69 @@ impl Daemon {
     }
 
     async fn lists_account(&self) -> Result<bool, Readiness> {
-        let reply = self.rpc("listAccounts").await?;
+        Ok(self.account().await?.is_some())
+    }
+
+    async fn account(&self) -> Result<Option<Value>, Readiness> {
+        let reply = self.rpc("listAccounts", None).await?;
         if reply["error"]["code"] == -32601 {
             return Err(Readiness::SingleAccountDaemon);
         }
         let accounts = reply["result"].as_array();
         let accounts = accounts.ok_or(Readiness::DaemonUnavailable)?;
-        Ok(accounts.iter().any(|account| {
-            account["aci"]
-                .as_str()
-                .and_then(|aci| Uuid::parse_str(aci).ok())
-                == Some(self.device.aci)
-        }))
+        Ok(accounts
+            .iter()
+            .find(|account| {
+                account["aci"]
+                    .as_str()
+                    .and_then(|aci| Uuid::parse_str(aci).ok())
+                    == Some(self.device.aci)
+            })
+            .cloned())
     }
 
-    async fn rpc(&self, method: &str) -> Result<Value, Readiness> {
+    fn new(
+        device: Device,
+        timing: Timing,
+        committed: watch::Receiver<Option<String>>,
+    ) -> Result<Self> {
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(redirect::Policy::none())
+            .connect_timeout(timing.request)
+            .build()?;
+        Ok(Self {
+            device,
+            committed,
+            client,
+            timing,
+        })
+    }
+
+    async fn rpc(&self, method: &str, account: Option<Uuid>) -> Result<Value, Readiness> {
         let id = Uuid::from_u64_pair(RandomState::new().build_hasher().finish(), 0).to_string();
-        let request = self
-            .client
-            .post(self.device.url("/api/v1/rpc"))
-            .json(&json!({"jsonrpc":"2.0","id":id,"method":method}));
-        let reply = timeout(self.timing.request, async {
+        let mut request = json!({"jsonrpc":"2.0","id":id,"method":method});
+        if let Some(aci) = account {
+            request["params"] = json!({"account":aci.to_string()});
+        }
+        self.exchange(&request)
+            .await
+            .filter(|reply| reply["id"] == id.as_str())
+            .ok_or(Readiness::DaemonUnavailable)
+    }
+
+    async fn exchange(&self, body: &Value) -> Option<Value> {
+        let request = self.client.post(self.device.url("/api/v1/rpc")).json(body);
+        timeout(self.timing.request, async {
             let response = request.send().await.ok()?;
             if response.status() != StatusCode::OK {
                 return None;
             }
             read(response).await
-        });
-        reply
-            .await
-            .ok()
-            .flatten()
-            .filter(|reply| reply["id"] == id.as_str())
-            .ok_or(Readiness::DaemonUnavailable)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn receive(&self) -> Result<Response, Readiness> {

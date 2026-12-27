@@ -1,5 +1,4 @@
-//! Interpret signal-cli group send results for Mercury's existing recipient outbox.
-//! The caller owns account selection, membership, timestamps and the send lease.
+//! Optional Signal profile connections and recipient-level group send evidence.
 use mercury_gateway_core::messaging::{
     DeliveryResult, RecipientOutcome, RecipientReceipt, RecipientResults, RetryScope, RoomKind,
     SendAttempt,
@@ -9,6 +8,7 @@ use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
 
 pub mod readiness;
+pub use readiness::profile::STOCK_ADAPTER;
 
 /// The caller supplies the response from the same verified daemon account as the attempt.
 /// Recipients must be canonical `aci:<uuid>` identities and room.chat the exact group ID.

@@ -21,6 +21,18 @@ impl Link {
         local: LinkedDevice<'a>,
         ingress: Ingress,
     ) -> Result<(Self, Incoming<'a>)> {
+        let (worker, incoming) = Incoming::prepare(device, local, ingress, TIMING).await?;
+        Ok((Self::spawn(worker), incoming))
+    }
+}
+
+impl<'a> Incoming<'a> {
+    pub(super) async fn prepare(
+        device: Device,
+        local: LinkedDevice<'a>,
+        ingress: Ingress,
+        timing: Timing,
+    ) -> Result<(Worker, Self)> {
         ensure!(
             device.aci == local.aci && local.device != 0,
             "Signal device mismatch"
@@ -29,9 +41,8 @@ impl Link {
         let previous = ingress.checkpoint(stream.clone()).await?;
         let (committed, cursor) = watch::channel(previous);
         let (sink, chunks) = mpsc::channel(1);
-        let link = Self::start(device, sink, TIMING, cursor)?;
         Ok((
-            link,
+            Worker::new(device, sink, timing, cursor)?,
             Incoming {
                 local,
                 ingress,
@@ -47,7 +58,17 @@ impl Incoming<'_> {
     /// Use the current outbox timestamps for echo suppression. The caller stages attachments
     /// through the existing gateway media grant for this exact event.
     pub async fn run(
+        self,
+        echoes: impl Fn() -> HashSet<i64>,
+        stage: impl AsyncFnMut(&SignalIntakeEvent) -> Result<Vec<(String, AttachmentRef)>>,
+    ) -> Result<()> {
+        self.run_matching(None, |_| true, echoes, stage).await
+    }
+
+    pub(super) async fn run_matching(
         mut self,
+        daemon: Option<&Daemon>,
+        include: impl Fn(&SignalIntakeEvent) -> bool,
         echoes: impl Fn() -> HashSet<i64>,
         mut stage: impl AsyncFnMut(&SignalIntakeEvent) -> Result<Vec<(String, AttachmentRef)>>,
     ) -> Result<()> {
@@ -60,7 +81,10 @@ impl Incoming<'_> {
                         let Some((id, data)) = frame.push(byte)? else {
                             continue;
                         };
-                        let event = self.event(&data, &echoes())?;
+                        let event = self
+                            .event(&id, &data, &echoes(), daemon)
+                            .await?
+                            .filter(&include);
                         let advance = self.position(&id).await?;
                         let committed = advance.checkpoint.clone();
                         if let Some(event) = event {
@@ -118,14 +142,41 @@ impl Incoming<'_> {
         })
     }
 
-    fn event(&self, data: &str, echoes: &HashSet<i64>) -> Result<Option<SignalIntakeEvent>> {
+    async fn event(
+        &self,
+        id: &str,
+        data: &str,
+        echoes: &HashSet<i64>,
+        daemon: Option<&Daemon>,
+    ) -> Result<Option<SignalIntakeEvent>> {
         let value: Value = serde_json::from_str(data).context("Malformed Signal event")?;
         let account = value["account"]
             .as_str()
             .context("Missing Signal account")?;
+        // The number may change even on an open stream. Never authenticate a
+        // phone-labelled event with a previously observed number.
+        let local = if let Some(daemon) = daemon
+            && account.starts_with('+')
+        {
+            let Ok(current) = daemon.current_number().await else {
+                // Keep this frame replayable if the first account check failed.
+                self.position(id).await?;
+                anyhow::bail!("Signal account unavailable");
+            };
+            if current != account {
+                self.ingress.report_gap()?;
+                return Ok(None);
+            }
+            LinkedDevice {
+                number: Some(account),
+                ..self.local
+            }
+        } else {
+            self.local
+        };
         ensure!(
-            Uuid::parse_str(account).ok() == Some(self.local.aci)
-                || (account.starts_with('+') && self.local.number == Some(account)),
+            Uuid::parse_str(account).ok() == Some(local.aci)
+                || (account.starts_with('+') && local.number == Some(account)),
             "Signal account mismatch"
         );
         if !value["exception"].is_null() {
@@ -133,7 +184,7 @@ impl Incoming<'_> {
             return Ok(None);
         }
         ensure!(value["envelope"].is_object(), "Invalid Signal envelope");
-        Ok(parse_envelope(self.local, echoes, &value))
+        Ok(parse_envelope(local, echoes, &value))
     }
 }
 

@@ -275,6 +275,10 @@ async fn bundled_gateway_registers_discord_for_the_profile_owner() {
     let methods = discovery["methods"].as_array().unwrap();
     for method in ["list", "create", "update"] {
         assert!(methods.contains(&json!(format!("messaging.profile.discord.{method}"))));
+        assert_eq!(
+            methods.contains(&json!(format!("messaging.profile.signal.{method}"))),
+            cfg!(feature = "signal")
+        );
     }
     let connection = client
         .request("messaging.profile.discord.create", json!({"name":"discord","settings":{}}))
