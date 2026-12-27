@@ -14,6 +14,15 @@ use iced::{Point, advanced::widget::Id};
 use iced_runtime::{UserInterface, user_interface::Cache};
 
 fn project(app: &Mercury, view: Element<'_, Message>, focus: &'static str) -> Option<TreeUpdate> {
+    project_after(app, view, focus, None)
+}
+
+fn project_after(
+    app: &Mercury,
+    view: Element<'_, Message>,
+    focus: &'static str,
+    scroll: Option<&mut dyn iced_core::widget::Operation>,
+) -> Option<TreeUpdate> {
     let mut render = block_on(iced::Renderer::new(
         crate::appearance::UI_FONT,
         14.into(),
@@ -22,6 +31,9 @@ fn project(app: &Mercury, view: Element<'_, Message>, focus: &'static str) -> Op
     .unwrap();
     let mut ui = UserInterface::build(view, Size::new(1200., 850.), Cache::new(), &mut render);
     ui.operate(&render, &mut focusable::focus(Id::new(focus)));
+    if let Some(scroll) = scroll {
+        ui.operate(&render, scroll);
+    }
     let id = app.webview.window.unwrap();
     let mut read = Read::new(id, 1.5, Point::ORIGIN, app.reader_fields().into());
     ui.operate(&render, &mut read);
@@ -179,16 +191,28 @@ fn approval_and_error_are_live_but_the_tool_arguments_and_draft_are_not() {
             },
         });
         app.error("Fixture disconnected");
-        let tree = window(&app, COMPOSER_ID);
+        // The headless UI starts at the top. Apply the same follow operation
+        // that the live chat schedules after mounting the transcript.
+        use iced::futures::StreamExt;
+        app.follow_stream = true;
+        let follow = app.restore_chat_scroll(app.scroll_restore_epoch);
+        let mut tasks = iced_runtime::task::into_stream(follow).unwrap();
+        let Some(iced_runtime::Action::Widget(mut scroll)) = block_on(tasks.next()) else {
+            panic!("missing chat scroll operation")
+        };
+        let view = app.view_window(app.webview.window.unwrap());
+        let tree = project_after(&app, view, COMPOSER_ID, Some(scroll.as_mut())).unwrap();
         assert!(announced(&tree, tr("Approval required")));
         assert!(announced(&tree, "Fixture disconnected"));
         assert!(!format!("{tree:?}").contains("fixture-0-prompt"));
-        assert!(!announced(&tree, "sample arguments"));
-        assert!(
-            tree.nodes
-                .iter()
-                .any(|(_, n)| n.value() == Some("sample arguments"))
-        );
+        assert!(!announced(&tree, "深蓝色 draft"));
+        for label in ["sample arguments", tr("Deny"), tr("Allow once")] {
+            assert!(!announced(&tree, label));
+            assert!(
+                tree.nodes.iter().any(|(_, n)| n.value() == Some(label)),
+                "missing visible approval content {label:?}"
+            );
+        }
         assert_eq!(focused(&tree).value(), Some("深蓝色 draft"));
         assert_eq!(app.approvals.len(), 1);
     });
