@@ -120,7 +120,8 @@ fn window_line(window: &Window) -> String {
 fn limit_line(resets_at: Option<i64>, now: DateTime<Utc>) -> String {
     match resets_at {
         Some(at) if at <= now.timestamp() => tr("Limit reached. Its reset time has passed. Refresh to confirm.").into(),
-        _ => tr("Limit reached. ChatGPT refuses new requests until it resets.").into(),
+        Some(_) => tr("Limit reached. ChatGPT refuses new requests until it resets.").into(),
+        None => tr("Limit reached. Reset time unavailable. Refresh to check again.").into(),
     }
 }
 

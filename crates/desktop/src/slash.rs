@@ -448,6 +448,7 @@ fn slash_reasoning_persistent_needs_a_direct_codex_astra_route() {
         let (mut app, _) = Mercury::new();
         app.config.kind = ProviderKind::Auto;
         app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+        app.config.api_key.clear();
         app.config.model = "gpt-6.3-astra".into();
         let entry = |id: &str| Model {
             id: id.into(),
@@ -460,6 +461,12 @@ fn slash_reasoning_persistent_needs_a_direct_codex_astra_route() {
         assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("persistent"));
         assert!(!app.banner.take().unwrap().error);
         app.models.options.reasoning_effort = None;
+
+        app.config.api_key = "explicit-key".into();
+        let _ = run(&mut app, "/reasoning persistent").unwrap();
+        assert_eq!(app.models.options.reasoning_effort, None, "an explicit key bypasses sign-in");
+        assert!(app.banner.take().unwrap().error);
+        app.config.api_key.clear();
 
         app.config.base_url = "https://example.test/v1".into();
         let _ = run(&mut app, "/reasoning persistent").unwrap();

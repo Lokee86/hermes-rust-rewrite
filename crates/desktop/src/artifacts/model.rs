@@ -82,6 +82,8 @@ impl Artifact {
 #[derive(Debug, Default)]
 pub struct Index {
     pub artifacts: Vec<Artifact>,
+    pub(super) updated_images: HashSet<String>,
+    pub(super) applied: Option<(String, usize)>,
     pub failures: Vec<(String, String)>,
     pub sessions: usize,
 }
@@ -515,10 +517,17 @@ pub fn collect(
     found
 }
 
-fn native_messages(history: &History, base_dir: &Path) -> Vec<Message> {
-    history
-        .turns
-        .iter()
+pub(super) fn latest_settled(history: &History) -> Option<(usize, &mercury_engine::Turn)> {
+    history.turns.iter().enumerate().rev().find(|(_, turn)| turn.status != mercury_engine::Status::Running)
+}
+
+pub(super) fn settled_end(history: &History) -> usize {
+    latest_settled(history).map_or(0, |(index, _)| index + 1)
+}
+
+fn native_messages(turns: &[mercury_engine::Turn], base_dir: &Path) -> Vec<Message> {
+    turns.iter()
+        .filter(|turn| turn.status != mercury_engine::Status::Running)
         .flat_map(|turn| {
             turn.entries.iter().map(|entry| {
                 let (role, content, tool_name) = match entry {
@@ -615,7 +624,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     }
     serde_json::from_reader(file.take(SAFE_LOAD_BYTES + 1)).map_err(|error| error.to_string())
 }
-pub fn load(library: &Library, live: Option<(SessionSummary, History)>) -> Result<Index, String> {
+pub fn load(library: &Library, live: Option<(SessionSummary, History, usize)>) -> Result<Index, String> {
     let sessions = library
         .sessions(None)
         .map_err(|error| format!("{error:#}"))?;
@@ -632,10 +641,8 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History)>) -> Resul
                 .workspace_for_session(&summary.id)
                 .map_err(|error| format!("{error:#}"))?
                 .unwrap_or_else(|| directory.join("workspace"));
-            let history = if let Some((_, history)) = live
-                .as_ref()
-                .filter(|(session, _)| session.id == summary.id)
-            {
+            let active = live.as_ref().filter(|(session, _, _)| session.id == summary.id);
+            let history = if let Some((_, history, _)) = active {
                 history.clone()
             } else {
                 mercury_engine::read_history(&directory).map_err(|error| format!("{error:#}"))?
@@ -646,7 +653,7 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History)>) -> Resul
             } else {
                 vec![]
             };
-            messages.extend(native_messages(&history, &base));
+            messages.extend(native_messages(&history.turns, &base));
             let artifacts = collect(&summary, messages);
             if artifacts.len() > MAX_ARTIFACTS
                 || artifacts
@@ -656,6 +663,16 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History)>) -> Resul
                     > 16 * 1024 * 1024
             {
                 return Err(tr("Session artifact index exceeds the Desktop safe-load limit").to_owned());
+            }
+            // The index deduplicates paths, so an overwritten image need not be a new row.
+            if let Some((_, _, since)) = active {
+                let end = settled_end(&history);
+                index.applied = Some((summary.id.clone(), end));
+                let first = if *since < end { *since } else { end.saturating_sub(1) };
+                let recent = native_messages(&history.turns[first..end], &base);
+                index.updated_images = collect(&summary, recent).into_iter()
+                    .filter(|item| item.kind == Kind::Image && !item.value.starts_with("data:"))
+                    .map(|item| item.id).collect();
             }
             Ok(artifacts)
         })();

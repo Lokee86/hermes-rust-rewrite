@@ -18,6 +18,8 @@ fn options(effort: &str) -> crate::models::GenerationOptions {
 
 fn provider_at(base: &str, effort: &str) -> Provider {
     let mut provider = Provider::new_with_options(persistent_config(base, "fixture-key", "gpt-6.3-astra"), options(effort)).unwrap();
+    // Model the sign-in retained by renewing() without ever sending a request outside loopback.
+    provider.unresolved = Some(persistent_config("https://chatgpt.com/backend-api/codex", "", "gpt-6.3-astra"));
     provider.protocol = Protocol::Responses;
     provider.endpoint = format!("{base}/responses").parse().unwrap();
     provider
@@ -472,6 +474,7 @@ fn switching_effort_model_account_or_session_drops_timing_state() {
     assert!(body.get("include").is_none());
 
     let mut other_model = Provider::new_with_options(persistent_config(base, "fixture-key", "gpt-6.2-astra"), options("persistent")).unwrap();
+    other_model.unresolved = Some(persistent_config("https://chatgpt.com/backend-api/codex", "", "gpt-6.2-astra"));
     other_model.protocol = Protocol::Responses;
     other_model.endpoint = format!("{base}/responses").parse().unwrap();
     let other_route = other_model.continuation_route().unwrap();
@@ -486,6 +489,7 @@ fn switching_effort_model_account_or_session_drops_timing_state() {
     assert!(timing_types_in(&switched["input"]).is_empty());
 
     let mut other_account = Provider::new_with_options(persistent_config(base, "other-account-key", "gpt-6.3-astra"), options("persistent")).unwrap();
+    other_account.unresolved.clone_from(&persistent.unresolved);
     other_account.protocol = Protocol::Responses;
     other_account.endpoint = format!("{base}/responses").parse().unwrap();
     let account_route = other_account.continuation_route().unwrap();
@@ -567,6 +571,76 @@ fn persistent_effort_is_valid_and_falls_back_to_max_off_responses() {
     let mut responses = json!({});
     options.apply_responses(&mut responses).unwrap();
     assert_eq!(responses["reasoning"], json!({"effort":"max"}));
+}
+
+#[test]
+fn persistent_effort_on_a_typed_codex_route_uses_a_fixed_effort() {
+    let base = "https://chatgpt.com/backend-api/codex";
+    for model in ["gpt-6.3-astra", "gpt-6.3-astra-900k"] {
+        let config = persistent_config(base, "explicit-key", model);
+        let provider = Provider::new_with_options(config.clone(), options("persistent")).unwrap().renewing(&config);
+        let route = provider.continuation_route().unwrap();
+        let history = conversation(responses_reasoning::capture(&route, timing_output(DEADLINE)), true);
+        let messages = conversation_messages(&history, std::path::Path::new("."), Some(&route)).unwrap();
+        let mut body = provider.stream_body(&messages, &tools()).unwrap();
+        provider.prepare_generation(&mut body, &tools()).unwrap();
+        assert_eq!(body["reasoning"], json!({"effort":"max"}), "{model}");
+        assert!(timing_types_in(&body["input"]).is_empty());
+        assert!(body.get("include").is_none());
+        assert!(body["tools"].as_array().unwrap().iter().all(|tool| tool["type"] != "clock"));
+
+        // Same resolved endpoint and model, selected through a saved sign-in instead.
+        let signed = provider.renewing(&persistent_config(base, "", model));
+        let mut root = signed.stream_body(&user_messages(), &tools()).unwrap();
+        signed.prepare_generation(&mut root, &tools()).unwrap();
+        assert_eq!(root["reasoning"], persistent_reasoning());
+        assert!(root["tools"].as_array().unwrap().iter().any(|tool| tool["type"] == "clock"));
+    }
+}
+
+#[test]
+fn an_explicit_catalog_can_withdraw_persistent_on_the_same_signed_in_model() {
+    let original = persistent_config("https://chatgpt.com/backend-api/codex", "", "gpt-6.3-astra");
+    let resolved = Config { api_key: "resolved-fixture".into(), ..original.clone() };
+    for effort in ["persistent", "high"] {
+        let mut requested = options(effort);
+        requested.reasoning_efforts = vec!["high".into()];
+        let provider = Provider::new_with_options(resolved.clone(), requested).unwrap().renewing(&original);
+        let mut body = provider.stream_body(&user_messages(), &tools()).unwrap();
+        provider.prepare_generation(&mut body, &tools()).unwrap();
+        if effort == "persistent" {
+            assert!(body.get("reasoning").is_none(), "use the provider default");
+        } else {
+            assert_eq!(body["reasoning"], json!({"effort":"high"}));
+        }
+        assert!(body["tools"].as_array().unwrap().iter().all(|tool| tool["type"] != "clock"));
+    }
+}
+
+#[test]
+fn a_responses_wire_override_does_not_opt_a_custom_endpoint_into_persistent() {
+    let config = persistent_config("https://example.test/v1", "fixture-key", "gpt-6.3-astra");
+    let typed = persistent_config("https://chatgpt.com/backend-api/codex", "explicit-key", "gpt-6.3-astra");
+    // Renewal alone is insufficient: a non-Codex sign-in can also carry a Responses override.
+    let managed = persistent_config("https://portal.qwen.ai/v1", "", "gpt-6.3-astra");
+    for route in [config, typed, managed] {
+        let mut resolved = route.clone();
+        if route.api_key.is_empty() {
+            resolved.api_key = "resolved-fixture".into();
+        }
+        for efforts in [vec![], vec!["high".into()]] {
+            let mut requested = options("persistent");
+            requested.reasoning_efforts = efforts;
+            let provider = Provider::new_with_options(resolved.clone(), requested).unwrap().renewing(&route)
+                .override_wire(Some(crate::cliproxyapi::Wire::CodexResponses)).unwrap();
+            assert_eq!(provider.unresolved.is_some(), route.api_key.is_empty());
+            let mut body = provider.stream_body(&user_messages(), &tools()).unwrap();
+            provider.prepare_generation(&mut body, &tools()).unwrap();
+            assert_eq!(body["reasoning"], json!({"effort":"max"}));
+            assert!(body.get("include").is_none());
+            assert!(body["tools"].as_array().unwrap().iter().all(|tool| tool["type"] != "clock"));
+        }
+    }
 }
 
 #[test]

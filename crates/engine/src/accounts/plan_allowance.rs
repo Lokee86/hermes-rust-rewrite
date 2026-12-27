@@ -28,10 +28,11 @@ pub struct Window {
 }
 
 impl Allowance {
-    /// When every full window has reset. `None` if the backend gave no time.
+    /// Latest reset across full windows, if there is at least one and all report a time.
     pub fn resets_at(&self) -> Option<i64> {
-        let full = self.windows.iter().filter(|window| window.used >= 100.0);
-        full.filter_map(|window| window.resets_at).max()
+        let mut full = self.windows.iter().filter(|window| window.used >= 100.0);
+        let first = full.next()?.resets_at?;
+        full.try_fold(first, |latest, window| Some(latest.max(window.resets_at?)))
     }
 }
 
@@ -126,7 +127,7 @@ fn window(value: &Value) -> Option<Window> {
     Some(Window {
         minutes: value["limit_window_seconds"].as_u64().map(|seconds| seconds / 60).filter(|minutes| *minutes > 0),
         used: used.min(100.0),
-        resets_at: value["reset_at"].as_i64().filter(|at| *at > 0),
+        resets_at: value["reset_at"].as_i64().filter(|at| *at > 0 && chrono::DateTime::from_timestamp(*at, 0).is_some()),
     })
 }
 

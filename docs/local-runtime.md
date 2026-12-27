@@ -104,7 +104,7 @@ the original action.
 
 When using the [whole-profile importer](../crates/library/README.md#review-messaging-connections), check the platform entries in the returned `pending` list. Confirm the source account, channel and allowlist against the original profile. If package aliases appear in both the enabled and disabled lists, resolve the conflict in the source profile and preview again. Keep that profile until you have reviewed every destination. A paused routine with an old channel target needs a new destination before you resume it.
 
-Feishu and Lark share one package review. If the preview reports conflicting settings, compare the named fields in `config.yaml` and `gateway.json` against the intended account and conversation. Correct the source and repeat the preview. The report lists the field names and source locations without copying their values.
+The preview checks account and routing conflicts separately for Feishu/Lark, Weixin and QQ Bot. Feishu and Lark share one package review. If it flags a conflict, compare the named fields in `config.yaml` and `gateway.json` against the intended account and conversation. Correct the source and repeat the preview. The report lists the field names and source locations without copying their values.
 
 - **Feishu/Lark, Weixin and QQ Bot** use upstream catalog packages. Check the package in **Capabilities → Plugins** for the destination profile. If the report flags an unavailable, withdrawn or unverified package, leave it inactive. An enabled package alone cannot deliver messages through this gateway. Reauthorize only when a compatible transport is available and you have reviewed the account and routing.
 - **DingTalk, WeCom and Yuanbao** are unsupported upstream Labs integrations. Their settings stay in the source profile. No sign-in is required in Mercury.
@@ -274,6 +274,8 @@ An owner restart marks unfinished children as interrupted. Ask the parent chat t
 Set `delegation.auto_resume` to `true` in the profile to try an eligible child once on the next attended turn in the same parent chat. The default is off. Reopening a window by itself makes no model request. Pausing delegation blocks continuation. Stopping the parent cancels a pending or running automatic attempt and keeps it stopped through a settings change or restart. A later explicit continuation checks the current policy again.
 
 Continuation opens the original child conversation in its original worktree. It requires the same provider, role and permissions, at least one saved file read or search, and remaining tool rounds. A missing result, an external action with uncertain effects, a replaced folder or an older record without a workspace identity leaves the child interrupted. Inspect the result before deciding how to proceed. `delegation.list` reports attempts, successful recovery and any late result after a stop under the original ID.
+
+If Mercury cannot save a background result, the open chat marks that task as failed and reports a storage warning on the next turn. A later save by another child preserves the failure. If you restart before another save, Mercury reads the last saved checkpoint. Check the child conversation before retrying.
 
 ## Related docs
 
