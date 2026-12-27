@@ -35,6 +35,7 @@ const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
 
 mod audio;
 mod checkpoints;
+pub(crate) mod media;
 pub(crate) use checkpoints::RefitRequired;
 mod missing_model;
 mod inference;
@@ -1947,6 +1948,10 @@ impl Provider {
     pub(crate) fn with_pool_member(mut self, member: crate::fallback::Member) -> Self {
         self.pool_member = Some(member);
         self
+    }
+
+    pub(crate) fn is_fallback(&self) -> bool {
+        self.fallback_credentials.is_some()
     }
 
     pub(crate) fn protect_fallback(mut self, credentials: Vec<String>) -> Self {

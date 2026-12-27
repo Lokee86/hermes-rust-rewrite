@@ -270,6 +270,7 @@ pub struct GatewayConfig {
     pub worker_plugin: Option<stock_plugins::WorkerPlugin>,
     pub prompt_history: Option<stock_plugins::PromptHistoryPlugin>,
     pub document_plugin: Option<stock_plugins::DocumentPlugin>,
+    pub image_plugin: Option<mercury_engine::media_tools::ImagePlugin>,
     pub optimization_plugin: Option<OptimizationPlugin>,
     pub peer_adapter: Option<peer_adapter::Loader>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
@@ -304,6 +305,7 @@ impl GatewayConfig {
             worker_plugin: None,
             prompt_history: None,
             document_plugin: None,
+            image_plugin: None,
             optimization_plugin: None,
             peer_adapter: None,
             messaging_audio: None,
@@ -663,6 +665,7 @@ impl Gateway {
             forward: adapter.forward,
             prompt_history: config.prompt_history,
             document_plugin: config.document_plugin,
+            image_plugin: config.image_plugin,
             token: config.token,
             address,
             listen: bound,
@@ -903,6 +906,7 @@ struct Shared {
     worker_plugin: Option<stock_plugins::WorkerPlugin>,
     prompt_history: Option<stock_plugins::PromptHistoryPlugin>,
     document_plugin: Option<stock_plugins::DocumentPlugin>,
+    image_plugin: Option<mercury_engine::media_tools::ImagePlugin>,
     authority_epoch: u64,
     hosted_rooms: bool,
     profile_id: String,
@@ -1809,6 +1813,7 @@ impl Shared {
                 )
             })?;
         engine.set_optimization_plugin(self.optimization_plugin);
+        engine.set_image_plugin(self.image_plugin);
         // Opening the engine now holds the same conversation lock as workspace remapping.
         if matches!(&summary.source, mercury_library::SessionSource::Upstream { .. }) && settings.source != "scheduled" {
             settings.verify_import_workspace(&self.library, &summary, workspace.as_deref())?;
@@ -4051,6 +4056,7 @@ impl Shared {
             members.insert(member.name.clone(), variant);
         }
         let target = members.get_mut(&member.name).expect("prepared group member");
+        target.set_image_plugin(self.image_plugin);
         target.set_plugin_runtime(self.plugin_runtime(&profile).await);
         Ok(())
     }

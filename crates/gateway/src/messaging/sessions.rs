@@ -484,7 +484,14 @@ async fn advance_message(
                         .is_some_and(|(_, kind)| kind == super::ActorKind::Person)
                         && state.policy.room_policy(&work.event.room).is_some_and(|policy| policy.tools))
                 })?;
-                let message = outbound_message(scope, &session.dir, text, tools);
+                let turn = {
+                    let view = lock(&session.view);
+                    let admission = receipt["admission_id"].as_str().unwrap_or_default();
+                    view.authority.receipts.iter().rev()
+                        .find(|row| row.id == admission)
+                        .and_then(|row| row.turn_index)
+                };
+                let message = outbound_message(scope, &session.dir, text, tools, turn);
                 if !message.text.trim().is_empty() || !message.attachments.is_empty() {
                     let intent = DeliveryIntent {
                         id: db(store::key("reply", &native_id))?,
@@ -915,7 +922,7 @@ fn attachment_context(
     Ok(Some(mercury_engine::ChannelAttachments { files, recheck, read }))
 }
 
-fn outbound_message(scope: &Ingress, session: &Path, text: &str, tools: bool) -> Message {
+fn outbound_message(scope: &Ingress, session: &Path, text: &str, tools: bool, turn: Option<usize>) -> Message {
     let mut message = Message::text("");
     let mut refused = false;
     let mut requests = 0;
@@ -944,7 +951,48 @@ fn outbound_message(scope: &Ingress, session: &Path, text: &str, tools: bool) ->
         }
         message.text.push_str("One or more reply files could not be sent.");
     }
+    if tools && scope.capabilities().attachments {
+        deliver_tool_media(scope, session, turn, &mut message);
+    }
     message
+}
+
+/// Generated images and spoken audio from the originating turn's media-tool results join the
+/// reply as attachments, next to any `MEDIA:` file. Only the turn named by the receipt is read,
+/// never the newest turn, so a delayed or retried reply cannot deliver another turn's media.
+fn deliver_tool_media(scope: &Ingress, session: &Path, turn: Option<usize>, message: &mut Message) {
+    let room = mercury_engine::MAX_ATTACHMENTS.saturating_sub(message.attachments.len());
+    for (name, _mime, bytes) in turn_tool_media(session, turn, room) {
+        if let Ok(reference) = scope.store.put_attachment(&scope.connection, name, &bytes) {
+            message.attachments.push(reference);
+        }
+    }
+}
+
+/// The image and audio bytes the given turn's media tools produced, bounded by `limit`.
+fn turn_tool_media(session: &Path, turn: Option<usize>, limit: usize) -> Vec<(String, String, Vec<u8>)> {
+    let mut media = Vec::new();
+    let Some(index) = turn.filter(|_| limit > 0) else { return media };
+    let Ok(history) = mercury_engine::read_history(session) else { return media };
+    let Some(turn) = history.turns.get(index) else { return media };
+    for entry in &turn.entries {
+        let mercury_engine::Entry::Tool { name, content: Some(content), .. } = entry else { continue };
+        if !mercury_engine::media_tools::delivers_media(name) {
+            continue;
+        }
+        for attachment in content.attachments() {
+            if media.len() >= limit {
+                return media;
+            }
+            if !(attachment.media_type.starts_with("image/") || attachment.media_type.starts_with("audio/")) {
+                continue;
+            }
+            if let Ok(bytes) = attachment.tool_media(session) {
+                media.push((attachment.name.clone(), attachment.media_type.clone(), bytes));
+            }
+        }
+    }
+    media
 }
 
 fn reply_file(scope: &Ingress, workspace: &Path, path: &str) -> Option<AttachmentRef> {

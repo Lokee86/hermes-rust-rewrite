@@ -5808,6 +5808,7 @@ dependencies = [
  "mercury-discord-plugin",
  "mercury-engine",
  "mercury-gateway-core",
+ "mercury-image-plugin",
  "mercury-kanban-plugin",
  "mercury-library",
  "mercury-local-prompt-history-plugin",
@@ -5878,6 +5879,14 @@ dependencies = [
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "mercury-image-plugin"
+version = "0.5.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde_json",
 ]
 
 [[package]]

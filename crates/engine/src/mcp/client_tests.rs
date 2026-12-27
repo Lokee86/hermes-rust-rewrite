@@ -49,8 +49,13 @@ async fn a_client_grant_is_bound_to_one_native_turn_and_profile() -> Result<()> 
     );
     assert!(client.exchange("resources/read", json!({})).await.is_err());
     let mut servers = client_servers(&[client], home, true, true).await?;
-    let server = &mut servers[0];
     let name = "client_docs__read";
+    let owner = Some("client-mcp:docs:fixture");
+    assert!(matches!(crate::external_tool(&mut servers, owner, name), Ok(Some(_))));
+    assert!(crate::external_tool(&mut servers, owner, "unlisted").is_err());
+    assert!(crate::external_tool(&mut servers, Some("other"), name).is_err());
+    assert!(matches!(crate::external_tool(&mut servers, None, name), Ok(None)));
+    let server = &mut servers[0];
     assert_eq!(server.owner(), Some("client-mcp:docs:fixture"));
     let mut settings = ProfileSettings::default();
     settings.mcp_tools = true;

@@ -153,6 +153,7 @@ impl Session {
             native_enrolled: self.native_enrolled,
             processes: self.processes.as_ref().map(crate::processes::Registry::terminals),
             runtime: runtime.clone(),
+            image_plugin: self.image_plugin,
             controls: self.delegation.clone(),
             on_background_plan_limit: controls.on_background_plan_limit.clone(),
             writer: self.writer(),
@@ -381,6 +382,7 @@ fn open_child(
     )?;
     progress.model.clone_from(&config.model);
     child.set_plugin_runtime(parent.runtime.clone());
+    child.set_image_plugin(parent.image_plugin);
     child.child = true;
     if work.grant.limits.terminal_tools && let Some(terminals) = &parent.processes {
         child.enable_child_processes(terminals.clone());

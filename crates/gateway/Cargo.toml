@@ -19,12 +19,13 @@ acp = ["dep:mercury-acp-plugin"]
 codex-runtime = ["dep:mercury-codex-runtime-plugin"]
 signal-delivery = ["dep:mercury-signal-plugin"]
 warlock = ["mercury-gateway-core/warlock"]
-default = ["reliquary", "optimization", "kanban-github", "document"]
+default = ["reliquary", "optimization", "kanban-github", "document", "image-generation"]
 document = ["dep:mercury-pdf-plugin"]
+image-generation = ["dep:mercury-image-plugin"]
 kanban-github = ["mercury-kanban-plugin/github-checks"]
 optimization = ["dep:mercury-optimization-plugin"]
 reliquary = ["mercury-gateway-core/reliquary", "dep:mercury-reliquary-plugin"]
-timeline = ["dep:mercury-timeline-plugin", "dep:mercury-engine", "dep:serde_json"]
+timeline = ["dep:mercury-timeline-plugin", "dep:mercury-engine"]
 management = ["dep:mercury-management-plugin"]
 
 [dependencies]
@@ -34,6 +35,7 @@ mercury-a2a-plugin = { path = "../plugins/a2a", optional = true }
 mercury-acp-plugin = { path = "../plugins/acp", optional = true }
 mercury-codex-runtime-plugin = { path = "../plugins/codex-runtime", optional = true }
 mercury-pdf-plugin = { path = "../plugins/pdf", optional = true }
+mercury-image-plugin = { path = "../plugins/image", optional = true }
 mercury-optimization-plugin = { path = "../plugins/optimization", optional = true }
 mercury-management-plugin = { path = "../plugins/management", optional = true }
 anyhow.workspace = true
@@ -47,7 +49,7 @@ mercury-kanban-plugin = { path = "../plugins/kanban" }
 mercury-whatsapp-plugin = { path = "../plugins/whatsapp" }
 mercury-timeline-plugin = { path = "../plugins/timeline", optional = true }
 mercury-engine = { path = "../engine", optional = true }
-serde_json = { version = "1", optional = true }
+serde_json = "1"
 mercury-reliquary-plugin = { path = "../plugins/reliquary", optional = true }
 tokio.workspace = true
 

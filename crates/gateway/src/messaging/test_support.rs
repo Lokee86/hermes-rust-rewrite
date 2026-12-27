@@ -65,6 +65,15 @@ impl Model {
                     Json(json!({"data":[{"id":"fixture"},{"id":"second-model"}]}))
                 }),
             )
+            .route(
+                "/v1/audio/speech",
+                post(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "audio/wav")],
+                        b"RIFF\x24\0\0\0WAVEfmt ".to_vec(),
+                    )
+                }),
+            )
             .with_state(state.clone());
         let task = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
@@ -151,9 +160,10 @@ async fn model(State(state): State<ModelState>, Json(request): Json<Value>) -> H
             }
         });
         Body::from_stream(initial.chain(rest))
-    } else if matches!(text, "approval" | "clarify" | "ask an open question" | "write artifact") {
+    } else if matches!(text, "approval" | "clarify" | "ask an open question" | "write artifact" | "speak") {
         let (name, args) = match text {
             "approval" => ("get_current_time", json!({})),
+            "speak" => ("text_to_speech", json!({"text":"hello voice"})),
             "ask an open question" => ("clarify", json!({"question":"Which city?"})),
             "write artifact" => (
                 "write_file",
@@ -175,6 +185,8 @@ async fn model(State(state): State<ModelState>, Json(request): Json<Value>) -> H
             "first|second".into()
         } else if last["tool_call_id"] == "write_file-id" {
             "saved\nMEDIA:result.txt".into()
+        } else if request["messages"].as_array().unwrap().iter().any(|message| message["tool_call_id"] == "text_to_speech-id") {
+            "spoken audio ready".into()
         } else {
             format!("answer {text}")
         };

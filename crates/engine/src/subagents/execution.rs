@@ -16,6 +16,7 @@ pub(crate) struct Parent {
     pub native_enrolled: bool,
     pub processes: Option<crate::processes::Terminals>,
     pub runtime: Arc<crate::plugins::PluginRuntime>,
+    pub image_plugin: Option<crate::media_tools::ImagePlugin>,
     pub controls: DelegationControls,
     pub on_background_plan_limit: Option<crate::PlanLimitHandler>,
     /// Keep the conversation lock while its child ledger is being updated.
@@ -607,6 +608,7 @@ mod tests {
             native_enrolled: false,
             processes: None,
             runtime: crate::plugins::PluginRuntime::new(profile.into(), None),
+            image_plugin: None,
             controls: DelegationControls::open(&path).unwrap(),
             on_background_plan_limit: None,
             writer: Arc::new(writer),

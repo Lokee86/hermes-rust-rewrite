@@ -483,6 +483,7 @@ fn install_host_plugins(config: &mut GatewayConfig, plugins: &GatewayConfig) {
     config.optimization_plugin = plugins.optimization_plugin;
     config.peer_adapter = plugins.peer_adapter;
     config.document_plugin = plugins.document_plugin;
+    config.image_plugin = plugins.image_plugin;
 }
 
 #[test]
@@ -509,20 +510,33 @@ fn hosted_profiles_inherit_only_the_configured_stock_plugins() {
         available,
         render,
     });
+    fn image_request(_: &str, _: &str) -> serde_json::Value {
+        serde_json::json!({})
+    }
+    fn image_read(_: &serde_json::Value) -> Result<crate::stock_plugins::ImagePluginOutput, String> {
+        Err("fixture".into())
+    }
+    plugins.image_plugin = Some(crate::stock_plugins::ImageClient {
+        request: image_request,
+        read: image_read,
+    });
     for home in ["first", "second"] {
         let mut profile = GatewayConfig::new(home, Config::default());
         assert!(profile.optimization_plugin.is_none());
         assert!(profile.document_plugin.is_none());
+        assert!(profile.image_plugin.is_none());
         assert!(profile.peer_adapter.is_none());
         install_host_plugins(&mut profile, &plugins);
         assert!(profile.peer_adapter.is_some());
         assert_eq!((profile.optimization_plugin.unwrap().refresh)([0; 2], [0.0; 4], 0, 0).2, "fixture");
         assert!(profile.document_plugin.is_some_and(|plugin| (plugin.available)()));
+        assert!(profile.image_plugin.is_some());
         let bare = GatewayConfig::new(home, Config::default());
         install_host_plugins(&mut profile, &bare);
         assert!(profile.peer_adapter.is_none());
         assert!(profile.optimization_plugin.is_none());
         assert!(profile.document_plugin.is_none());
+        assert!(profile.image_plugin.is_none());
     }
 }
 
