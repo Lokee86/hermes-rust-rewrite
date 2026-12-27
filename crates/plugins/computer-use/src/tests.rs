@@ -580,6 +580,16 @@ fn the_plugin_registers_the_tool_and_admits_only_under_the_agents_lease() {
     let missing = tool.invoke(&json!({"action":"capture"}), profile, Some("s1")).unwrap_err();
     let text = format!("{missing:#}");
     assert!(text.contains("not running") || text.contains("Linux hosts"), "{text}");
+    // Valid input reaches the driver but must never report success on a stopped screen.
+    for action in [
+        json!({"action":"click", "x":1, "y":2}),
+        json!({"action":"type", "text":"hello"}),
+        json!({"action":"key", "key":"enter"}),
+    ] {
+        let failed = tool.invoke(&action, profile, Some("s1")).unwrap_err();
+        let reason = failed.to_string();
+        assert!(reason.contains("not running") || reason.contains("Linux hosts"), "{reason}");
+    }
     let unknown = tool.invoke(&json!({"action":"warp"}), profile, Some("s1")).unwrap_err();
     assert!(unknown.to_string().contains("Unknown computer_use action"));
     assert!(tool.invoke(&json!({"action":"click"}), profile, Some("s1")).is_err(), "click needs x and y");

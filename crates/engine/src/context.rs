@@ -693,6 +693,22 @@ mod tests {
     use axum::{Json, Router, response::sse::{Event, Sse}, routing::post};
     use std::{convert::Infallible, sync::Arc};
 
+    #[test]
+    fn turn_context_preserves_image_parts_and_later_tool_output() {
+        let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}});
+        let mut messages = [
+            json!({"role":"user","content":[image]}),
+            json!({"role":"assistant","content":"checking"}),
+            json!({"role":"tool","content":"done"}),
+        ];
+        let before = messages.clone();
+        append_turn_context(&mut messages, 2, "note").unwrap();
+        assert_eq!(messages[0]["content"], json!([image, {"type":"text","text":"note"}]));
+        assert_eq!(&messages[1..], &before[1..]);
+        assert!(append_turn_context(&mut messages, 0, "wrong role").is_err());
+        assert!(append_turn_context(&mut messages, 3, "missing input").is_err());
+    }
+
     fn turn(prompt: &str, reply: &str) -> Turn {
         Turn { message_times: vec![],
             attachments: vec![], prompt: prompt.into(), context: String::new(), model: "m".into(),
