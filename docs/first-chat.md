@@ -55,6 +55,8 @@ From the floating HUD, opening **Keyboard Shortcuts** or another settings page b
 
 A link to `mercury://launch` opens Mercury or brings its main window forward. It preserves the current chat and draft and ignores any path or query on the link. When another window changes the usage-sharing choice for this profile, returning to this window refreshes the consent prompt and Settings.
 
+To switch local profiles, select another profile under **Agents** and choose **Open in its window**. Your unsent text, attached files and any pending tool approval stay in the original chat. Return to that window to approve the tool or send the draft.
+
 ## Open a Hermes Cloud chat
 
 Open **Settings → Gateways → Hermes Cloud**. Choose **Account**, sign in, select a cloud agent, and choose **Connect**. If Mercury prompts for certificate trust, check the gateway and certificate before accepting.

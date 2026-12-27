@@ -1,5 +1,5 @@
 //! Run desktop fixtures in a child process with its own temporary profile.
-use super::isolated_command;
+use super::{Config, isolated_command};
 
 /// Desktop startup selects its profile from the process environment.
 /// Reruns the calling test alone in a child process with a new empty profile, because the desktop
@@ -63,4 +63,37 @@ pub(crate) async fn start_local_profile(
         .await
         .unwrap();
     (gateway, owner)
+}
+
+pub(super) async fn clock_provider(root: &std::path::Path) -> (Config, tokio::task::JoinHandle<()>) {
+    use axum::{Json, Router, http::header, routing::post};
+    use serde_json::{Value, json};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let provider = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/v1/chat/completions",post(|Json(body):Json<Value>| async move {
+            let message = body["messages"].as_array().unwrap().last().unwrap();
+            if message["content"] == "provider-error" {
+                return ([(header::CONTENT_TYPE,"text/event-stream")], "data: {\"error\":{\"message\":\"fixture rejected\"}}\n\n".to_owned());
+            }
+            let (delta, finish) = if message["role"] == "tool" { (json!({"content":"Clock read."}), "stop") }
+                else { (json!({"tool_calls":[{"index":0,"id":"clock","function":{"name":"get_current_time","arguments":"{}"}}]}), "tool_calls") };
+            let frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+            ([(header::CONTENT_TYPE,"text/event-stream")], format!("data: {frame}\n\ndata: [DONE]\n\n"))
+        }))).await.unwrap();
+    });
+    let mut changes = serde_json::Map::new();
+    changes.insert("approval_mode".into(), json!("manual"));
+    mercury_engine::settings::ProfileSettings::update(root, &changes).unwrap();
+    let config = Config {
+        kind: Default::default(),
+        commandcode_env_zdr: None,
+        cliproxyapi: None,
+        base_url: format!("http://{addr}/v1"),
+        model: "fixture-model".into(),
+        api_key: String::new(),
+    };
+    (config, provider)
 }
