@@ -64,11 +64,17 @@ impl Library {
         };
         let store = Store::new(self.root());
         if let Ok(existing) = store.read_snapshot(&name) {
+            let revision = existing.skill.revision;
+            let origin = existing.skill.origin;
+            let current = format!("managed skill {name} (revision {revision}, origin {origin})");
             return if existing.files == files {
-                Ok(Staged::Copied(item.clone()))
+                Ok(Staged::Copied(PreviewItem {
+                    reason: format!("The files match the existing {current}. Mercury kept it without a new review."),
+                    ..item.clone()
+                }))
             } else {
                 pending(format!(
-                    "Mercury already has a skill named {name}; compare the two and edit it by hand"
+                    "Mercury already has a {current}. The incoming files differ, so the existing skill is unchanged. To import a separate copy, give its folder and the name in SKILL.md the same new name."
                 ))
             };
         }

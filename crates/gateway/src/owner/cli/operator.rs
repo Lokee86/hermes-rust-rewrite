@@ -85,6 +85,22 @@ impl Target {
         Ok((target, command_args))
     }
 
+    // Only an authenticated local resume may collect this profile's
+    // operation result. Remote snapshots never consult local storage.
+    pub(super) fn write_resume(
+        &self, session: &str, snapshot: &mut Value, write: impl FnOnce(&mut Value) -> Result<()>,
+    ) -> Result<()> {
+        let Self::Local { data_dir, profile } = self else { return write(snapshot) };
+        let home = profile_home(data_dir.as_deref(), profile.as_deref())?;
+        let id = super::super::profile_id(&home)?;
+        super::restart::deliver(&home, &id, session, |result| {
+            if let Some(receipt) = result {
+                snapshot["restart"] = receipt;
+            }
+            write(snapshot)
+        })
+    }
+
     pub(super) async fn connect(&self) -> Result<GatewayClient> {
         match self {
             Self::Local { data_dir, profile } => {

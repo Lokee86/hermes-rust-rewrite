@@ -499,7 +499,7 @@ pub(crate) struct Chain {
     primary: Config,
     options: GenerationOptions,
     remaining: std::vec::IntoIter<FallbackProvider>,
-    pooled: bool,
+    pool_size: Option<usize>,
     routing: ProviderRoutingPolicy,
     required: RequiredCapabilities,
     skipped: Vec<String>,
@@ -515,7 +515,7 @@ impl Chain {
             primary,
             options,
             remaining: routes.into_iter(),
-            pooled: false,
+            pool_size: None,
             routing: ProviderRoutingPolicy::default(),
             required: RequiredCapabilities::default(),
             skipped: Vec::new(),
@@ -553,13 +553,24 @@ impl Chain {
     }
 
     pub(crate) fn exhaustion_error(&self, primary: anyhow::Error) -> anyhow::Error {
-        if self.skipped.is_empty() {
+        let skipped = self.skipped.join("; ");
+        if self.pool_size.is_some() {
+            // The turn history stores this error. A refusal can echo private
+            // request details even when every member was tried.
+            let status = crate::provider::error_status(&primary)
+                .map(|code| format!(" after HTTP {code}"))
+                .unwrap_or_default();
+            let summary = format!("No eligible saved credential for this model and profile{status}");
+            return if skipped.is_empty() {
+                anyhow::Error::msg(summary)
+            } else {
+                anyhow::anyhow!("{summary} ({skipped})")
+            };
+        }
+        if skipped.is_empty() {
             return primary;
         }
-        anyhow::anyhow!(
-            "{primary:#}. No eligible fallback route remained ({})",
-            self.skipped.join("; ")
-        )
+        anyhow::anyhow!("{primary:#}. No eligible fallback route remained ({skipped})")
     }
 
     /// Start the resolved primary route, walking this chain when its client cannot be
@@ -596,13 +607,33 @@ impl Chain {
         Ok(next.protect_fallback(self.primary.credential_values().map(str::to_owned).collect()))
     }
 
+    pub(crate) async fn after_cooldown(
+        &mut self,
+        primary: Provider,
+        profile: &Path,
+        tried: &mut HashSet<[u8; 32]>,
+        events: &async_channel::Sender<crate::Event>,
+    ) -> Provider {
+        tried.insert(primary.route_identity());
+        if self.has_next() && cooling(&primary.cooldown_identity())
+            && let Some(next) = self.next(profile, tried).await
+        {
+            let _ = events.try_send(crate::Event::Warning(format!(
+                "The primary provider is rate limited. Using fallback model {}.", next.config().model
+            )));
+            next.protect_fallback(primary.failed_credentials())
+        } else {
+            primary
+        }
+    }
+
     pub(crate) async fn next(
         &mut self,
         profile: &Path,
         seen: &mut HashSet<[u8; 32]>,
     ) -> Option<Provider> {
-        if self.pooled {
-            return self.next_member(profile, seen).await;
+        if let Some(size) = self.pool_size {
+            return self.next_member(profile, seen, size).await;
         }
         for route in self.remaining.by_ref() {
             let label = format!("{} ({})", route.model, route.provider);
@@ -1111,6 +1142,15 @@ mod route_selection_tests {
         let picked = chain.start_primary(
             profile.path(), &mut HashSet::new(), broken, GenerationOptions::default(), None, &events,
         ).await.expect("the second fallback starts");
+        let route = crate::media_tools::Route::for_turn(&picked, profile.path(), &primary);
+        assert_eq!(route.model, primary.model);
+        assert!(route.client.is_none());
+        let settings = crate::settings::ProfileSettings {
+            image_model: "image".into(), speech_model: "voice".into(), ..Default::default()
+        };
+        for name in ["vision_analyze", "image_generate", "text_to_speech"] {
+            assert!(!crate::media_tools::available(name, &settings, &route, true), "{name}");
+        }
         assert_eq!(picked.config().model, "secondary");
         assert!(
             picked.failed_credentials().iter().any(|key| key == "primary-key"),

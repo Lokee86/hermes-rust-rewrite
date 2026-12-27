@@ -230,7 +230,7 @@ async fn dispatch(
                 .send(&message.message_id, &text)
                 .await
                 .map_err(refusal)?;
-            let task = observe(owner, &route, receipt, !immediate).await?;
+            let task = sent_task(owner, &route, receipt, immediate).await?;
             Ok(json!(SendMessageResponse::Task(task)))
         }
         methods::GET_TASK => {
@@ -244,7 +244,14 @@ async fn dispatch(
         methods::CANCEL_TASK => {
             let cancel: CancelTaskRequest = parse(params)?;
             let receipt = route.task(&cancel.id, true).await.map_err(refusal)?;
-            cancel_response(observe(owner, &route, receipt, true).await?)
+            let task = observe(
+                owner,
+                &route,
+                receipt,
+                "Cancellation pending. Poll GetTask with the same task ID.",
+            )
+            .await?;
+            cancel_response(task)
         }
         _ => Err(A2AError::method_not_found("Unsupported A2A method")),
     }
@@ -261,20 +268,38 @@ fn next_poll_delay(interval: Duration) -> Duration {
     (interval * 2).min(Duration::from_millis(500))
 }
 
+async fn sent_task(
+    owner: &PeerOwner,
+    route: &Route<'_>,
+    receipt: Value,
+    immediate: bool,
+) -> Result<Task, A2AError> {
+    if immediate {
+        return project(receipt, &route.identity().context_id);
+    }
+    observe(
+        owner,
+        route,
+        receipt,
+        "Task still running. Retry with the same messageId.",
+    )
+    .await
+}
+
 // Wait on the existing admission. A transport disconnect drops only this observer.
 async fn observe(
     owner: &PeerOwner,
     route: &Route<'_>,
     mut receipt: Value,
-    wait: bool,
+    timeout_message: &'static str,
 ) -> Result<Task, A2AError> {
     let deadline = tokio::time::sleep(Duration::from_secs(12));
     tokio::pin!(deadline);
     let mut interval = Duration::from_millis(20);
-    while wait && matches!(receipt["status"].as_str(), Some("queued" | "started")) {
+    while matches!(receipt["status"].as_str(), Some("queued" | "started")) {
         tokio::select! {
             _ = owner.stopped() => return Err(refusal(Refusal::Unavailable)),
-            _ = &mut deadline => return Err(A2AError::internal("Task still running; retry with the same messageId")),
+            _ = &mut deadline => return Err(A2AError::internal(timeout_message)),
             _ = tokio::time::sleep(interval) => {}
         }
         interval = next_poll_delay(interval);

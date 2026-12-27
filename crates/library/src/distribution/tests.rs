@@ -159,6 +159,78 @@ fn a_declared_root_cannot_leave_the_profile() {
 }
 
 #[test]
+fn a_saved_distribution_source_cannot_expose_embedded_credentials() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    let home = library.create_profile("legacy").unwrap().path;
+    let manifest = format!("name: legacy\nsource: https://user:{SECRET}@example.invalid/team/repo.git\n");
+    write_files(&home, &[(MANIFEST_FILE, &manifest)]);
+
+    // Profile listings and the CLI both read the installed manifest.
+    assert!(Manifest::read(&home).is_err(), "an old record must not expose its source");
+    let error = library.distribution("legacy").unwrap_err();
+    assert!(!format!("{error:#}").contains(SECRET));
+    let error = library.update_distribution("legacy", true).unwrap_err();
+    assert!(!format!("{error:#}").contains(SECRET));
+    assert_eq!(fs::read_to_string(home.join(MANIFEST_FILE)).unwrap(), manifest);
+}
+
+#[test]
+fn distribution_urls_keep_git_credentials_out_of_the_source() {
+    for source in [
+        "user:fixture@example.invalid:team/repo.git",
+        "deploy@example.invalid:team/repo.git",
+        "git@example.invalid:team?fixture/repo.git",
+        "example.invalid:team#fixture/repo.git",
+        "example.invalid:team\nfixture/repo.git",
+        "https://fixture@example.invalid/team.git",
+        "HTTPS://user:fixture@example.invalid/team.git",
+        "http://:fixture@example.invalid/team",
+        "ssh://git:fixture@example.invalid/team",
+        "git://fixture@example.invalid/team",
+        "https://example.invalid/team?token=fixture",
+        "github.com/team/repo#fixture",
+        "git@example.invalid:team/repo.git?token=fixture",
+        "ssh://git@example.invalid/team\nfixture",
+        "https://[fixture",
+    ] {
+        let error = validate_source(source).unwrap_err();
+        assert!(!format!("{error:#}").contains("fixture"));
+    }
+    for source in [
+        "https://example.invalid/team@work/repo.git",
+        "file:///srv/bot.git",
+        "ssh://deploy@example.invalid:2222/team",
+        "git@example.invalid:team/repo.git",
+        "github.com/team/repo",
+        "./local #1",
+        "./local@work/repo.git",
+        "./local #1.git",
+        "example.invalid:team/repo.git",
+    ] {
+        validate_source(source).unwrap();
+    }
+}
+
+#[test]
+fn an_unsafe_install_fails_before_clone_and_git_errors_do_not_echo_the_source() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    let unsafe_source = format!("file:///missing.git?token={SECRET}");
+    let error = library.install_distribution(&unsafe_source, Some("test")).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("query strings"), "{message}");
+    assert!(!message.contains(SECRET));
+    assert!(!library.profile_path("test").unwrap().exists());
+
+    // No server or credentials. Git includes the missing path in its diagnostic.
+    let missing = temporary.path().join(format!("{SECRET}.git"));
+    let error = library.install_distribution(&missing.to_string_lossy(), Some("test")).unwrap_err();
+    assert!(!format!("{error:#}").contains(SECRET));
+    assert!(!library.profile_path("test").unwrap().exists());
+}
+
+#[test]
 fn a_source_is_a_repository_or_a_directory() {
     for repository in [
         "github.com/acme/bot",
@@ -779,6 +851,45 @@ fn authored_second(root: &Path) {
         ],
     );
     fs::remove_file(root.join("skills/arxiv/references/guide.md")).unwrap();
+}
+
+#[test]
+fn an_upgrade_before_scheduler_migration_preserves_only_local_history() {
+    use serde_json::json;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    let path = home.join("cron/jobs.json");
+    let mut local: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let at = "2026-01-02T09:00:00Z";
+    local["runs"] = json!([{
+        "id":"run-1","job_id":"daily","status":"completed","claimed_at":at,"finished_at":at,
+        "manual":false,"repeat_counted":true,"owner":"local","definition_revision":1,
+        "session_dir":"run-1","output":"saved answer"
+    }]);
+    local["inbox"] = json!([{
+        "id":"item","run_id":"run-1","job_id":"daily","job_name":"Daily","delivered_at":at,
+        "preview":"saved","output":"saved answer","unread":false,"read_at":at
+    }]);
+    fs::write(&path, local.to_string()).unwrap();
+    authored_second(&source);
+    let shipped = source.join("cron/jobs.json");
+    let mut update: serde_json::Value = serde_json::from_slice(&fs::read(&shipped).unwrap()).unwrap();
+    update["inbox"] = json!([{"id":"author-only"}]);
+    fs::write(shipped, update.to_string()).unwrap();
+    library.update_distribution("research-agent", false).unwrap();
+
+    let store = mercury_engine::cron::Store::open(&home).unwrap();
+    assert_eq!(store.jobs().unwrap().len(), 2);
+    assert_eq!(store.runs("daily").unwrap()[0].output, "saved answer");
+    let (items, unread) = store.inbox_items(10).unwrap();
+    assert_eq!((items.len(), unread), (1, 0));
+    assert_eq!(items[0].run_id, "run-1");
+    assert_eq!(items[0].read_at.as_deref(), Some(at));
 }
 
 #[test]

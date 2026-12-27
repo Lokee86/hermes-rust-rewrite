@@ -36,6 +36,13 @@ const FIELDS:&[Field]=&[
     field(View::Advanced,"skill_tools","Skills","Allow Mercury to discover and read workspace skills.",Kind::Check),
     field(View::Advanced,"memory_tool","Memory tools","Allow Mercury to call the selected provider’s memory tools.",Kind::Check),
     field(View::Advanced,"mcp_tools","MCP tools","Connect to the configured MCP server and offer its tools to Mercury.",Kind::Check),
+    field(View::Advanced,"web_tools","Web research tools","Allow Mercury to search the web and read public pages.",Kind::Check),
+    field(View::Advanced,"web_search_url","Search instance","SearXNG base URL the web research tools use. Leave blank to leave them unconfigured.",Kind::Text),
+    field(View::Advanced,"media_tools","Media tools","Allow Mercury to ask about images and PDFs, generate images and speak text.",Kind::Check),
+    field(View::Advanced,"image_generation","Image generation","Allow the image plugin to generate images when media tools are enabled.",Kind::Check),
+    field(View::Advanced,"image_model","Image model","Image-capable model on the selected provider route. Leave blank to use the selected model when it advertises image output.",Kind::Text),
+    field(View::Advanced,"speech_model","Speech model","OpenAI-compatible speech model. Leave blank to leave speech unconfigured.",Kind::Text),
+    field(View::Advanced,"speech_voice","Speech voice","Voice the speech model speaks with.",Kind::Text),
     field(View::Advanced,"plugin_auto_update","Update plugins automatically","Each time Mercury starts and once a day, refresh the plugin catalog, show newly published plugins and move installed plugins to the newest versions in the catalog. Plugins you switched off stay off.",Kind::Check),
     field(View::Advanced,"max_turns","Maximum iterations","Maximum tool-call rounds per agent turn.",Kind::Count),
     field(View::Advanced,"prompt_cache_ttl","Prompt cache lifetime","auto, 5m or 1h. Auto keeps routines on 5 minutes and moves a chat to 1 hour after its first pause longer than 5 minutes.",Kind::Text),
@@ -155,6 +162,18 @@ impl State {
                 if !saved { self.inventory_request = None; }
                 self.feedback = Some(Err(error));
             }
+        }
+    }
+
+    fn automatic_memory_description(&self, stock: bool) -> &'static str {
+        let effective = self.memory_inventory.as_ref()
+            .filter(|reply| reply["selected"] == "auto")
+            .and_then(|reply| reply["effective"].as_str());
+        match effective {
+            Some("reliquary") => tr("Automatic last selected Reliquary for this profile."),
+            Some("notes") => tr("Automatic last selected this profile’s Markdown notes."),
+            _ if stock => tr("Use Reliquary if this profile is already enrolled. Otherwise use its Markdown notes."),
+            _ => tr("Use this profile’s Markdown notes."),
         }
     }
 
@@ -752,8 +771,7 @@ pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
             .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(id.as_ref())));
         let unavailable = entry.is_some_and(|row| row["status"] == "unavailable");
         let description = match &saved.memory_provider {
-            Auto if stock => tr("Use Reliquary if this profile is already enrolled. Otherwise use its Markdown notes."),
-            Auto => tr("Use this profile’s Markdown notes."),
+            Auto => state.automatic_memory_description(stock),
             Reliquary if stock => tr("Enroll this profile with the Reliquary stock plugin. New chats can capture turns and query their assigned memory."),
             Reliquary => tr("This build does not include the Reliquary stock plugin."),
             Notes => tr("Store agent and user notes in this profile’s Markdown files."),
@@ -1147,6 +1165,38 @@ mod memory_picker_tests {
             complete(&mut app, &root, Ok(inventory("available")));
             assert_eq!(app.profile_settings.feedback, Some(Ok(tr("Memory provider saved.").into())));
             assert_eq!(app.profile_settings.memory_choices(false).0.len(), 2);
+        });
+    }
+
+    #[test]
+    fn automatic_shows_the_reported_provider_without_changing_the_selection() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            for (effective, expected) in [
+                ("reliquary", "Automatic last selected Reliquary for this profile."),
+                ("notes", "Automatic last selected this profile’s Markdown notes."),
+            ] {
+                let request = uuid::Uuid::new_v4();
+                app.profile_settings.inventory_request = Some(request);
+                let reply = json!({"selected":"auto","effective":effective,"providers":[{"id":"auto"}]});
+                let _ = update(&mut app, Action::MemoryProvidersLoaded(root.clone(), request, Ok(reply)));
+                let labels = element_texts(view(&app, View::Memory));
+                assert!(labels.iter().any(|s| s == expected), "{labels:?}");
+                assert_eq!(app.profile_settings.saved.memory_provider, MemoryProvider::Auto);
+            }
+        });
+    }
+
+    #[test]
+    fn an_older_automatic_reply_uses_the_build_fallback() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let state = &mut app.profile_settings;
+            state.memory_inventory = Some(json!({"selected":"auto"}));
+            assert_eq!(state.automatic_memory_description(false), "Use this profile’s Markdown notes.");
+            assert_eq!(state.automatic_memory_description(true),
+                "Use Reliquary if this profile is already enrolled. Otherwise use its Markdown notes.");
         });
     }
 

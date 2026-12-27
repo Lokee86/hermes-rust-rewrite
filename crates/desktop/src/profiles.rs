@@ -64,7 +64,7 @@ impl Section {
             Self::Instructions => tr("The persona this agent always uses (SOUL.md)"),
             Self::Model => tr("Context window, subagents and multi-model setups"),
             Self::Chat => tr("Attachments and timezone"),
-            Self::Memory => tr("Budgets and compression tuning"),
+            Self::Memory => tr("Memory provider and note limits"),
             Self::Voice => tr("Speech in and out"),
             Self::Tools => tr("Toolsets this agent can call"),
             Self::Skills => tr("Skills installed for this agent"),

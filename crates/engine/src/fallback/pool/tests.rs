@@ -241,6 +241,109 @@ async fn long_lived_chat_reclaims_the_preferred_key_and_never_reuses_a_rejected_
 }
 
 #[tokio::test]
+async fn pool_recovery_keeps_the_status_but_not_private_provider_details() {
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { Json(json!({"data":[{"id":"selected","owned_by":"fixture"}]})) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error":{"message":"invalid key for private-team.example"}})),
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for has_backup in [false, true] {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        enable(root, &base);
+        let original = save(root, &base, "first", "fixture-primary");
+        if has_backup {
+            save(root, &base, "second", "fixture-backup");
+        }
+        let mut session = Session::open_channel(&root.join("session"), root).unwrap();
+        let (events, _rx) = async_channel::unbounded();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            session.turn(original, "Continue".into(), events, CancellationToken::new()),
+        )
+        .await
+        .expect("an exhausted pool must stop")
+        .unwrap();
+        let crate::Status::Failed(message) = &session.history().turns.last().unwrap().status else {
+            panic!("an exhausted pool must leave a failed turn");
+        };
+        assert_eq!(message.contains("entry 2: saved endpoint missing"), !has_backup, "{message}");
+        assert!(message.contains("HTTP 401"), "{message}");
+        assert!(!message.contains("private-team.example"), "{message}");
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn pool_recovery_names_positions_without_disclosing_credentials_or_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path();
+    let base = "http://127.0.0.1:1/private-provider/v1";
+    enable(profile, base);
+    let pool = ProfileSettings::load(profile)
+        .unwrap()
+        .credential_pool
+        .unwrap();
+    let config = save(profile, base, "first", "fixture-revoked-key");
+    let other = save(profile, base, "second", "fixture-cooling-key");
+    let store = EndpointStore::open(&profile.join("providers")).unwrap();
+    store.reject_pool_key(&config).unwrap();
+    let identity = Provider::new(other).unwrap().cooldown_identity();
+    COOLDOWNS.lock().unwrap().insert(
+        identity,
+        Instant::now() + std::time::Duration::from_secs(60),
+    );
+    let mut chain = Chain::new(config.clone(), GenerationOptions::default(), vec![]);
+    chain.use_pool(&pool);
+    let result = chain.next(profile, &mut HashSet::new()).await;
+    COOLDOWNS.lock().unwrap().remove(&identity);
+    assert!(result.is_none());
+    let message = chain
+        .exhaustion_error(anyhow::anyhow!("Credential pool unavailable"))
+        .to_string();
+    assert!(message.contains("entry 1: saved key rejected"), "{message}");
+    assert!(message.contains("entry 2: rate limited"), "{message}");
+    for private in [
+        "fixture-",
+        "first",
+        "second",
+        "private-provider",
+        "127.0.0.1",
+        "sign in",
+    ] {
+        assert!(!message.contains(private), "{message}");
+    }
+
+    store.remove("first").unwrap();
+    store.remove("second").unwrap();
+    save(profile, base, "second", "");
+    let mut cleared = Chain::new(config, GenerationOptions::default(), vec![]);
+    cleared.use_pool(&pool);
+    assert!(cleared.next(profile, &mut HashSet::new()).await.is_none());
+    let message = cleared
+        .exhaustion_error(anyhow::anyhow!("Credential pool unavailable"))
+        .to_string();
+    assert!(
+        message.contains("entry 1: saved endpoint missing"),
+        "{message}"
+    );
+    assert!(message.contains("entry 2: no saved key"), "{message}");
+    assert!(!message.contains("rejected"));
+}
+
+#[tokio::test]
 async fn a_pool_cannot_substitute_a_different_destination_or_drop_required_capabilities() {
     let app = Router::new().route(
         "/v1/models",
@@ -271,19 +374,39 @@ async fn a_pool_cannot_substitute_a_different_destination_or_drop_required_capab
     );
     chain.use_pool(&pool);
     assert!(chain.next(dir.path(), &mut HashSet::new()).await.is_none());
+    let message = chain
+        .exhaustion_error(anyhow::anyhow!("unavailable"))
+        .to_string();
+    assert!(
+        message.contains("entry 1: model does not advertise"),
+        "{message}"
+    );
     // The same catalog satisfies a text-only request, but supplies no free pricing.
     let mut cost = Chain::new(config.clone(), GenerationOptions::default(), vec![]);
     cost.routing.defaults.free_only = Some(true);
     cost.use_pool(&pool);
     assert!(cost.next(dir.path(), &mut HashSet::new()).await.is_none());
+    let message = cost
+        .exhaustion_error(anyhow::anyhow!("unavailable"))
+        .to_string();
+    assert!(
+        message.contains("entry 1: blocked by profile cost policy"),
+        "{message}"
+    );
     let mut allowed = Chain::new(config, GenerationOptions::default(), vec![]);
     allowed.use_pool(&pool);
+    let mut seen = HashSet::new();
+    assert!(allowed.next(dir.path(), &mut seen).await.is_some());
+    // A later failure resumes at the second entry, without renumbering it.
+    assert!(allowed.next(dir.path(), &mut seen).await.is_none());
+    let message = allowed
+        .exhaustion_error(anyhow::anyhow!("retry"))
+        .to_string();
     assert!(
-        allowed
-            .next(dir.path(), &mut HashSet::new())
-            .await
-            .is_some()
+        message.contains("entry 2: saved endpoint or model does not match"),
+        "{message}"
     );
+    assert!(!message.contains("entry 1:"));
     task.abort();
 }
 
@@ -368,9 +491,15 @@ async fn out_of_scope_seen_and_cooling_members_make_no_catalog_requests() {
         cooling_id,
         Instant::now() + std::time::Duration::from_secs(60),
     );
-    let none = new_chain().next(profile, &mut seen).await;
+    let mut blocked = new_chain();
+    let none = blocked.next(profile, &mut seen).await;
     COOLDOWNS.lock().unwrap().remove(&cooling_id);
     assert!(none.is_none());
+    let message = blocked
+        .exhaustion_error(anyhow::anyhow!("unavailable"))
+        .to_string();
+    assert!(message.contains("entry 1: key already tried"), "{message}");
+    assert!(message.contains("entry 2: rate limited"), "{message}");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(seen.len(), 1);
     let selected = new_chain().next(profile, &mut seen).await.unwrap();

@@ -210,6 +210,57 @@ async fn exercise(prefix: &str) {
 
 #[tokio::test]
 #[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn more_conversations_keeps_keyboard_focus_across_retries_and_overlapping_pages() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for prefix in ["", "/mercury"] {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let routes = Router::new().route("/api/sessions", get(move |OriginalUri(uri): OriginalUri| {
+            let attempt = seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let offset = uri.query().unwrap_or_default().split('&').find_map(|p| p.strip_prefix("offset="));
+                let ids: &[&str] = match (attempt, offset) {
+                    (0, Some("0")) => &["a", "b"],
+                    (1, Some("2")) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    (2, Some("2")) => &["b", "c", "d"],
+                    (3, Some("5")) => &["e"],
+                    (4, Some("6")) => &[],
+                    _ => return StatusCode::BAD_REQUEST.into_response(),
+                };
+                let sessions: Vec<_> = ids.iter().map(|id| json!({"id":id,"title":id})).collect();
+                Json(json!({"sessions":sessions,"total":7})).into_response()
+            }
+        }));
+        browser::run(prefix, routes, r#"
+          const more = el('more');
+          const ready = () => !more.hasAttribute('aria-disabled');
+          await wait('first page', () => known.has('b') && ready());
+          more.focus();
+          more.click();
+          more.click();
+          if (ready() || document.activeElement !== more) throw Error('focus during lookup');
+          await wait('retry available', () => ready() && el('notice').textContent.includes('Could not load'));
+          if (document.activeElement !== more) throw Error('lost retry focus');
+          more.click();
+          await wait('overlap', () => known.has('d') && ready());
+          if (document.activeElement !== known.get('c') || known.size !== 4) throw Error('first new chat');
+          more.focus();
+          more.click();
+          el('refresh').focus();
+          await wait('moved away', () => known.has('e') && ready());
+          if (document.activeElement !== el('refresh')) throw Error('stole focus');
+          more.focus();
+          more.click();
+          await wait('end', () => more.hidden && ready());
+          if (document.activeElement !== known.get('e') || selected) throw Error('empty final page');
+        "#).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 5);
+    }
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
 async fn browser_chat_reconciles_a_missed_stream_without_repeating_work() {
     exercise("").await;
     exercise("/mercury").await;

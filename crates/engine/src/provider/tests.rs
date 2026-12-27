@@ -451,6 +451,11 @@ fn endpoint_detection_preserves_explicit_paths_and_supports_ipv6_loopback() {
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         ),
         (
+            MARTLLM,
+            Protocol::OpenAi,
+            "https://api.martllm.com/v1/chat/completions",
+        ),
+        (
             "https://api.anthropic.com",
             Protocol::Anthropic,
             "https://api.anthropic.com/v1/messages",
@@ -502,6 +507,11 @@ fn credential_fallback_is_limited_to_exact_official_origins_and_paths() {
     assert_eq!(
         official_key_env("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
         Some("GEMINI_API_KEY")
+    );
+    assert_eq!(official_key_env(MARTLLM), Some("MARTLLM_API_KEY"));
+    assert_eq!(
+        official_key_env("https://api.martllm.com/v1/chat/completions"),
+        Some("MARTLLM_API_KEY")
     );
     assert_eq!(official_key_env(OPENCODE_GO), Some("OPENCODE_GO_API_KEY"));
     assert_eq!(official_key_env("https://opencode.ai/zen/go/v1/"), Some("OPENCODE_GO_API_KEY"));
@@ -1348,6 +1358,42 @@ fn a_responses_refusal_is_shown_as_the_answer() {
 }
 
 #[tokio::test]
+async fn plan_allowance_notifies_only_for_a_saved_codex_refusal() {
+    let (tx, rx) = async_channel::unbounded();
+    let mut notices = Vec::new();
+    for status in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::TOO_MANY_REQUESTS, StatusCode::PAYMENT_REQUIRED] {
+        let (base, server) = serve(Router::new().route("/v1/chat/completions", post(move || async move {
+            (status, [("retry-after", "60")])
+        }))).await;
+        let credential = || RequestCredential::managed("rotated".into(), "saved-grant".into(), |_| unreachable!());
+        let mut provider = Provider::new(Config {
+            model: format!("plan-limit-{}", status.as_u16()), api_key: "initial".into(), ..config(format!("{base}/v1"))
+        }).unwrap();
+        assert!(provider.plan_limit(FailureKind::Quota, &credential()).is_none(), "typed key");
+        // Keep inference on loopback while simulating the sign-in selected by renewing().
+        provider.unresolved = Some(config("https://chatgpt.com/backend-api/codex"));
+        provider.renew = Some(Arc::new(move || Box::pin(async move { Ok(credential()) })));
+        let error = provider.stream(user_messages(), |_| Ok(())).await.unwrap_err();
+        server.abort();
+        report_plan_limit(Some(&error), &tx);
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert!(rx.is_empty(), "an outage is not a plan limit");
+        } else {
+            let crate::Event::PlanLimit(limit) = rx.try_recv().unwrap() else { panic!("expected a limit") };
+            assert!(limit.matches(&credential().identity()) && !limit.matches("another-account"));
+            let wire = serde_json::to_string(&limit).unwrap();
+            assert!(!wire.contains("rotated") && !wire.contains("saved-grant"));
+            notices.push(wire);
+        }
+        let cooldown = provider.stream(user_messages(), |_| Ok(())).await.unwrap_err();
+        assert_eq!(cooldown.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::RateLimit);
+        report_plan_limit(Some(&cooldown), &tx);
+        assert!(rx.is_empty(), "a local cooldown must not signal a new plan limit");
+    }
+    assert_ne!(notices[0], notices[1], "a session event must not contain a stable identifier");
+}
+
+#[tokio::test]
 async fn a_managed_sign_in_is_renewed_before_every_model_request() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = seen.clone();
@@ -2095,6 +2141,7 @@ async fn a_tool_screenshot_survives_hooks_storage_and_provider_replay() {
     let (base, server) = serve(app).await;
     let scratch = tempfile::tempdir().unwrap();
     std::fs::write(scratch.path().join("agent-settings.json"),json!({"mcp_tools":true,"memory_enabled":false,"approval_mode":"off"}).to_string()).unwrap();
+    assert_eq!(crate::settings::ProfileSettings::load(scratch.path()).unwrap().approval_mode, "off");
     std::fs::write(scratch.path().join("mcp-endpoint.json"),json!({"url":format!("{base}/mcp")}).to_string()).unwrap();
     let (tx, _rx) = async_channel::unbounded();
     let mut session = crate::Session::open(scratch.path()).unwrap();
@@ -2855,6 +2902,7 @@ mod commandcode_tests {
                 status,
                 retry_until: None,
                 cooldown_route: None,
+                plan_limit: None,
                 committed: false,
                 usage: None,
             }.into()

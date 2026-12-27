@@ -24,6 +24,8 @@ struct Ledger {
     path: PathBuf,
     state: Mutex<State>,
     changed: Notify,
+    #[cfg(test)]
+    child_events: Mutex<Option<async_channel::WeakSender<crate::Event>>>,
 }
 
 #[derive(Default)]
@@ -94,7 +96,15 @@ impl DelegationControls {
                 ..State::default()
             }),
             changed: Notify::new(),
+            #[cfg(test)]
+            child_events: Mutex::default(),
         })))
+    }
+
+    /// Exercise the live child channel without keeping it open or using a real account.
+    #[cfg(test)]
+    pub(super) fn child_events(&self) -> &Mutex<Option<async_channel::WeakSender<crate::Event>>> {
+        &self.0.child_events
     }
 
     /// The one report of a failed durable delegation save, taken once by the next turn.
