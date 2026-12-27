@@ -189,6 +189,8 @@ If a file has both staged and unstaged edits, open **Review**, select the file, 
 
 Open **Connections → Messaging**. **Catalog package only** marks Feishu/Lark, Weixin and QQ Bot. **Unsupported Labs integration** marks DingTalk, WeCom and Yuanbao. These entries show migration guidance and have no credential form or Enable action. If you used one in a previous profile, [review the connection before switching](local-runtime.md#review-imported-messaging-settings).
 
+Select Feishu/Lark, Weixin or QQ Bot to check the package in this profile. The result distinguishes a missing package from an installed package that is disabled or needs review. Even an enabled package leaves messaging inactive. After making changes in **Capabilities › Plugins**, choose **Check package again**. The check reads local files without installing anything or contacting the service.
+
 ## Find webhook subscriptions
 
 Open **Connections → Webhooks** to see the profile’s subscriptions or create a new one. Choose the route's pinned signature scheme (**Generic V2** by default, or **GitHub**, **GitLab**, or **Linear**) and use **Rotate secret** whenever you replace a sender's signing key. Choose **Messaging** on the same page to return to the messaging connections.
