@@ -60,7 +60,7 @@
     "crates/engine/src/environment.rs#legacy": 26,
     "crates/engine/src/lib.rs#execute": 66,
     "crates/engine/src/lib.rs#handle_tool": 45,
-    "crates/engine/src/lib.rs#run_model": 285,
+    "crates/engine/src/lib.rs#run_model": 284,
     "crates/engine/src/mcp.rs#exchange": 30,
     "crates/engine/src/mcp_oauth.rs#authorization": 29,
     "crates/engine/src/mcp_oauth.rs#discover_until": 29,

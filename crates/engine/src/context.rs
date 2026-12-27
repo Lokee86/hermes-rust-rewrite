@@ -11,7 +11,7 @@ use crate::{
     models, privacy,
     provider::Provider,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -19,6 +19,31 @@ use std::{
     time::Duration,
     path::Path,
 };
+
+pub(super) fn append_turn_context(messages: &mut [Value], entries: usize, text: &str) -> Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let start = messages.len().checked_sub(entries + 1).context("Missing current turn input")?;
+    let input = &mut messages[start];
+    ensure!(input["role"] == "user", "Invalid current turn input");
+    match &mut input["content"] {
+        Value::String(content) => content.push_str(text),
+        Value::Array(parts) => parts.push(json!({"type":"text","text":text})),
+        _ => bail!("Invalid current turn content"),
+    }
+    Ok(())
+}
+
+pub(super) fn messages_have_images(messages: &[Value]) -> bool {
+    messages.iter().any(|msg| {
+        msg["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image" | "image")))
+        }) || msg["tool_media"]["parts"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| part["mime"].as_str().is_some_and(|m| m.starts_with("image/")))
+        })
+    })
+}
 
 /// Used when neither the provider nor the model's name says otherwise.
 const DEFAULT_WINDOW: usize = 128_000;

@@ -56,6 +56,7 @@ pub mod native_ego;
 mod python_memory;
 pub mod plugin_tools;
 pub use python_memory::RecallStatus;
+use context::{append_turn_context, messages_have_images};
 pub use context::prepared::{SummaryPreparation, discard_prepared_summary};
 pub use context::{
     compress_history, compress_history_in, compress_history_with_group, compress_history_with_options, compress_history_with_plugin,
@@ -175,21 +176,6 @@ pub struct ChannelTurnPolicy {
     pub selected_skill: Option<String>,
     pub context: Option<ChannelContextSource>,
     pub attachments: Option<ChannelAttachments>,
-}
-
-fn append_turn_context(messages: &mut [Value], entries: usize, text: &str) -> Result<()> {
-    if text.is_empty() {
-        return Ok(());
-    }
-    let start = messages.len().checked_sub(entries + 1).context("Missing current turn input")?;
-    let input = &mut messages[start];
-    ensure!(input["role"] == "user", "Invalid current turn input");
-    match &mut input["content"] {
-        Value::String(content) => content.push_str(text),
-        Value::Array(parts) => parts.push(json!({"type":"text","text":text})),
-        _ => bail!("Invalid current turn content"),
-    }
-    Ok(())
 }
 
 fn needs_saved_native_route(options: &models::GenerationOptions, config: &Config) -> bool {
@@ -1966,16 +1952,6 @@ fn skill_use(value: &mut Value) -> Option<managed_skills::SkillUse> {
 
 #[cfg(test)]
 mod skill_usage_tests;
-
-fn messages_have_images(messages: &[Value]) -> bool {
-    messages.iter().any(|msg| {
-        msg["content"].as_array().is_some_and(|parts| {
-            parts.iter().any(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image" | "image")))
-        }) || msg["tool_media"]["parts"].as_array().is_some_and(|parts| {
-            parts.iter().any(|part| part["mime"].as_str().is_some_and(|m| m.starts_with("image/")))
-        })
-    })
-}
 
 fn tool_review(
     call: &ToolCall,
