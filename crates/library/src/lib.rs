@@ -308,7 +308,7 @@ impl Library {
 
     /// `held` is the registry lock when the caller already holds it: an export opens the profile it is
     /// archiving, and the open-time recovery reuses that lock instead of waiting for one it owns.
-    pub(crate) fn open_holding(root: impl AsRef<Path>, held: Option<&std::fs::File>) -> Result<Self> {
+    pub(crate) fn open_holding(root: impl AsRef<Path>, held: Option<&mercury_engine::profile_home::RegistryLock>) -> Result<Self> {
         let root = Self::resolved_for_check(&std::path::absolute(root.as_ref())?)?;
         if held.is_none()
             && mercury_engine::profile_home::is_named_home(&root)
