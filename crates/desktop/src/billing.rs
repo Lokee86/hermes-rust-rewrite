@@ -114,6 +114,19 @@ mod portal {
         Some(state.request)
     }
 
+    #[test]
+    fn a_queued_read_must_match_the_current_billing_revision() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let old = crate::billing_plugin::revision(root).unwrap();
+            crate::billing_plugin::set(root, false).unwrap();
+            crate::billing_plugin::set(root, true).unwrap();
+            let result = iced::futures::executor::block_on(fetch(root.to_owned(), old));
+            assert_eq!(result.err().as_deref(), Some("Portal billing request canceled."));
+        });
+    }
+
     async fn fetch(root: std::path::PathBuf, revision: u64) -> Reply {
         let reply = mercury_engine::portal::billing_state_if(|| {
             crate::billing_plugin::revision(&root) == Some(revision)

@@ -187,6 +187,10 @@ mod plugin {
             assert_eq!(app.settings_view, View::Models);
             assert!(!app.billing.enabled() && !app.billing.loading);
             assert!(app.billing.account.is_none() && app.billing.overview.is_none());
+            let disabled = app.billing.request;
+            let _ = update(&mut app, Action::Loaded(disabled, Ok((account.clone(), balance("9.00")))));
+            assert!(app.billing.account.is_none(), "a disabled page cannot cache the signed-in account");
+            assert!(app.billing.overview.is_none());
             crate::sync::tick(&mut other);
             assert!(other_request.is_aborted());
             assert_eq!(other.settings_view, View::Models);
@@ -239,6 +243,25 @@ mod plugin {
         set(root, true).unwrap();
         assert!(!take_offer(root, 0, || panic!("stale offer")));
         assert!(take_offer(root, 2, || true));
+    }
+
+    #[test]
+    fn two_windows_show_a_pending_guest_offer_only_once() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let (mut other, _) = Mercury::new();
+            let path = session_path().with_file_name("portal-guest.json");
+            std::fs::write(path, br#"{"token":"fixture","welcome_claim":true}"#).unwrap();
+            let mut pending = app.free_tier.status.clone().unwrap();
+            pending.notice_pending = true;
+            for window in [&mut app, &mut other] {
+                window.free_tier.status = Some(pending.clone());
+                crate::free_tier::sync_offer(window);
+                assert!(!window.free_tier.status.as_ref().unwrap().notice_pending);
+            }
+            assert_eq!(app.free_tier.shown_offer, Some(tr(OFFER.unwrap())));
+            assert!(other.free_tier.shown_offer.is_none());
+        });
     }
 
     #[test]
