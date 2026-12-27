@@ -222,15 +222,21 @@ pub fn distributions(raw_source: &str, fetch: &dyn Fetch) -> Result<Vec<Distribu
 
 /// Install the distribution a fleet feed names into the profile store at `store`.
 pub fn install(store: &Path, raw_source: &str, name: &str, fetch: &dyn Fetch) -> Result<mercury_library::distribution::Report> {
+    install_from_feed(Some(store), raw_source, name, fetch)
+}
+
+fn install_from_feed(store: Option<&Path>, raw_source: &str, name: &str, fetch: &dyn Fetch) -> Result<mercury_library::distribution::Report> {
     let source = feed_source(raw_source)?;
     let feed = read_feed(&source, fetch)?;
-    let entry = feed
-        .distributions
-        .iter()
-        .find(|entry| entry.name == name)
+    let mut matches = feed.distributions.iter().filter(|entry| entry.name == name);
+    let entry = matches.next()
         .with_context(|| format!("The feed does not offer a distribution named {name}"))?;
-    let registry = mercury_library::Library::open(store)?.registry()?;
-    registry.install_distribution(&entry.source, Some(&entry.name))
+    ensure!(matches.next().is_none(), "The feed offers multiple distributions named {name}");
+    let library = match store {
+        Some(path) => mercury_library::Library::open(path)?,
+        None => mercury_library::Library::open_default()?,
+    };
+    library.registry()?.install_distribution(&entry.source, Some(&entry.name))
 }
 
 fn profile_home(store: Option<&Path>, profile: &str) -> Result<PathBuf> {
@@ -311,11 +317,7 @@ pub fn execute(args: &[String], fetch: &dyn Fetch) -> Result<String> {
             Ok(text(&set_enabled(&home, &profile, true)?))
         }
         ["install", source, name] => {
-            let store = match store {
-                Some(path) => path,
-                None => mercury_library::Library::open_default()?.root().to_owned(),
-            };
-            let report = install(&store, source, name, fetch)?;
+            let report = install_from_feed(store.as_deref(), source, name, fetch)?;
             Ok(format!("Installed {} {} from {}\n", report.name, report.version, managed::source_label(&report.source)))
         }
         ["feed" | "refresh" | "install" | "disable" | "enable", ..] => {
