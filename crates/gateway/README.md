@@ -646,6 +646,8 @@ claim.
 
 The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin and document plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
 
+The optional `relay` feature adds a [separately enrolled Relay connector](../plugins/relay/README.md) for Telegram direct text. The experimental v1 connector has local fixture coverage only. Leave the feature off to keep the default registrations.
+
 See the [messaging plan](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) for live acceptance and future adapters. [WhatsApp Business Cloud routing and delivery status](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/305) precede Signal. Microsoft Teams messaging is planned separately from [Teams access control](#teams-member-profiles).
 
 [Package migration and Labs](ADAPTER_CONTRACT.md#package-migration-and-labs) covers installed Feishu/Lark, Weixin and QQ Bot packages and unsupported DingTalk, WeCom and Yuanbao entries. None has a bundled messaging adapter.

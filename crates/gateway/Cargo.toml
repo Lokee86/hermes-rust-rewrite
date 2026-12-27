@@ -18,6 +18,7 @@ a2a = ["dep:mercury-a2a-plugin"]
 acp = ["dep:mercury-acp-plugin"]
 codex-runtime = ["dep:mercury-codex-runtime-plugin"]
 signal-delivery = ["dep:mercury-signal-plugin"]
+relay = ["dep:mercury-relay-plugin"]
 warlock = ["mercury-gateway-core/warlock"]
 default = ["reliquary", "optimization", "kanban-github", "document", "image-generation"]
 document = ["dep:mercury-pdf-plugin"]
@@ -43,6 +44,7 @@ mercury-gateway-core = { path = "core" }
 mercury-discord-plugin = { path = "../plugins/discord" }
 mercury-telegram-plugin = { path = "../plugins/telegram" }
 mercury-signal-plugin = { path = "../plugins/signal", optional = true }
+mercury-relay-plugin = { path = "../plugins/relay", optional = true }
 mercury-slack-plugin = { path = "../plugins/slack" }
 mercury-teams-plugin = { path = "../plugins/teams" }
 mercury-kanban-plugin = { path = "../plugins/kanban" }
