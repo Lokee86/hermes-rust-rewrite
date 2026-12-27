@@ -26,6 +26,8 @@ pub(super) mod fallbacks;
 
 #[cfg(test)]
 mod image_tests;
+#[cfg(test)]
+mod persistent_tests;
 
 #[derive(Clone)]
 pub(super) enum Action {
@@ -547,9 +549,9 @@ impl State {
     }
     /// A saved `persistent` effort only survives on a direct Codex Astra route;
     /// any other model, provider kind, or endpoint resets it to the default.
-    fn drop_ineligible_persistent_effort(&mut self, config: &Config) {
+    fn drop_ineligible_persistent_effort(&mut self, config: &Config) -> bool {
         if self.options.reasoning_effort.as_deref() != Some("persistent") {
-            return;
+            return false;
         }
         let model = self
             .catalog
@@ -557,9 +559,14 @@ impl State {
             .find(|model| model.id == config.model)
             .cloned()
             .unwrap_or_else(|| Model { id: config.model.clone(), ..Default::default() });
-        if !mercury_engine::models::supports_persistent_reasoning(config, &model) {
-            self.options.reasoning_effort = None;
+        if mercury_engine::models::supports_persistent_reasoning(config, &model) {
+            return false;
         }
+        self.options.reasoning_effort = None;
+        if self.reasoning == "persistent" {
+            self.reasoning.clear();
+        }
+        true
     }
     /// Fills the option fields from the options in use.
     fn show_options(&mut self) {
@@ -1042,6 +1049,35 @@ impl Mercury {
         }
     }
 
+    fn take_catalog_route(&mut self, coalesced: bool) -> bool {
+        let gateway = self.models.catalog_apply_route.take();
+        let remote = matches!(self.connections.config.mode, connections::Mode::Remote | connections::Mode::Ssh);
+        // A passive refresh cannot establish ownership of a remote route, and testing a
+        // draft must leave the saved selection alone.
+        let draft = std::mem::take(&mut self.models.catalog_draft);
+        !draft && (!remote || (!coalesced && gateway.is_some() && gateway == self.catalog_gateway()))
+    }
+
+    fn recheck_catalog_effort(&mut self, owner: u64) {
+        // Direct Codex has no cached catalog to reapply this withdrawal on restart.
+        if self.models.drop_ineligible_persistent_effort(&self.config)
+            && let Err(error) = self.models.save_options(&self.config)
+        {
+            self.models.error = Some(error);
+        }
+        // A refresh can finish while the endpoint form holds the provider to restore on cancel.
+        // Retire its unsupported effort too, without adopting any of the draft's fields.
+        if let Some(active) = &mut self.models.held
+            && active.options.reasoning_effort.as_deref() == Some("persistent")
+            && catalog_key(self.library.as_ref().map(|library| library.root()),
+                active.selected_endpoint.as_deref(), &active.config) == owner
+            && let Some(model) = self.models.catalog.iter().find(|model| model.id == active.config.model)
+            && !mercury_engine::models::supports_persistent_reasoning(&active.config, model)
+        {
+            active.options.reasoning_effort = None;
+        }
+    }
+
     pub(super) fn models_update(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Open => {
@@ -1121,14 +1157,7 @@ impl Mercury {
                 }
                 self.models.loading = false;
                 let coalesced = std::mem::take(&mut self.models.catalog_pending);
-                let gateway = self.models.catalog_apply_route.take();
-                let remote = matches!(self.connections.config.mode, connections::Mode::Remote | connections::Mode::Ssh);
-                // A passive refresh reads the desktop's provider. It cannot establish ownership
-                // of the remote route, especially after a different client changed the gateway.
-                // Nor can a test of the endpoint form: that route is not saved yet.
-                let draft = std::mem::take(&mut self.models.catalog_draft);
-                let apply_route = !draft && (!remote || (!coalesced && gateway.is_some()
-                    && gateway == self.catalog_gateway()));
+                let apply_route = self.take_catalog_route(coalesced);
                 let mut next = Task::none();
                 match result {
                     Ok((endpoint, catalog)) => {
@@ -1139,6 +1168,9 @@ impl Mercury {
                         self.models.catalog_retry_at = None;
                         self.models.error = None;
                         self.portal_connected = portal::is_available();
+                        if apply_route {
+                            self.recheck_catalog_effort(request.owner);
+                        }
                         if apply_route && self.config.kind.uses_catalog_route() {
                             let mut route_changed = false;
                             if let Some(model) = self.models.catalog.iter().find(|model| model.id == self.config.model) {
@@ -1499,6 +1531,7 @@ impl Mercury {
             self.models.reload_endpoints();
         }
         Preferences::save(&self.config, self.models.selected_endpoint.as_deref())?;
+        self.models.drop_ineligible_persistent_effort(&self.config);
         self.commit_endpoint_draft();
         if close {
             self.screen = Screen::Chat;
@@ -2387,91 +2420,6 @@ mod tests {
         assert_eq!(state.options.api_protocol.as_deref(), Some("responses"));
         assert_eq!(state.options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
         assert_eq!(state.options.reasoning_field.as_deref(), Some("reasoning_content"));
-    }
-
-    #[test]
-    fn persistent_options_follow_the_selected_catalog_entry_on_save_and_reload() {
-        crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Mercury::new();
-            let directory = tempfile::tempdir().unwrap();
-            app.models.dir = Some(directory.path().to_owned());
-            app.models.options_readable = true;
-            app.config.kind = ProviderKind::Auto;
-            app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
-            app.config.model = "gpt-6.3-astra".into();
-            let model = |id: &str, effort: &str| Model {
-                id: id.into(),
-                supported_parameters: vec!["reasoning_effort".into()],
-                reasoning_efforts: vec![effort.into()],
-                ..Default::default()
-            };
-            app.models.catalog = vec![
-                model("gpt-6.3-astra-900k", "low"),
-                model(&app.config.model, "persistent"),
-            ];
-            app.models.reasoning = "persistent".into();
-            let _ = app.update(Message::Models(Action::SaveOptions));
-            assert_eq!(app.models.error, None);
-            assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("persistent"));
-            app.models.load_options(&app.config);
-            assert_eq!(app.models.reasoning, "persistent");
-
-            app.models.catalog[1].reasoning_efforts = vec!["high".into()];
-            app.models.load_options(&app.config);
-            assert_eq!(app.models.options.reasoning_effort, None);
-            for (choice, expected) in [("persistent", None), ("high", Some("high")), ("", None)] {
-                app.models.reasoning = choice.into();
-                let _ = app.update(Message::Models(Action::SaveOptions));
-                assert_eq!(app.models.error, None);
-                assert_eq!(app.models.options.reasoning_effort.as_deref(), expected);
-            }
-        });
-    }
-
-    #[test]
-    fn loading_options_drops_a_saved_persistent_effort_off_the_astra_route() {
-        const CODEX: &str = "https://chatgpt.com/backend-api/codex";
-        let seeded = |base_url: &str, kind: ProviderKind, model: &str, effort: &str, endpoint: Option<String>| State {
-            saved: SavedOptions {
-                entries: vec![OptionEntry {
-                    scope: scope_for(base_url, kind).unwrap(),
-                    model: model.into(),
-                    kind,
-                    options: GenerationOptions { reasoning_effort: Some(effort.into()), ..Default::default() },
-                    endpoint,
-                }],
-            },
-            ..Default::default()
-        };
-        let config = |base_url: &str, kind: ProviderKind, model: &str| Config {
-            base_url: base_url.into(), kind, model: model.into(), ..Config::default()
-        };
-        // Direct Codex Astra routes keep the opt-in even before a catalog loads.
-        for model in ["gpt-6.3-astra", "gpt-6.3-astra-900k"] {
-            let mut state = seeded(CODEX, ProviderKind::Auto, model, "persistent", None);
-            state.load_options(&config(CODEX, ProviderKind::Auto, model));
-            assert_eq!(state.options.reasoning_effort.as_deref(), Some("persistent"), "{model}");
-        }
-        // Any other model, provider kind, or endpoint clears it.
-        for (base_url, kind, model, endpoint) in [
-            (CODEX, ProviderKind::Auto, "gpt-5.4", None),
-            (CODEX, ProviderKind::CliProxyApi, "gpt-6.3-astra", Some(String::new())),
-            ("https://example.test/v1", ProviderKind::Auto, "gpt-6.3-astra", None),
-        ] {
-            let mut state = seeded(base_url, kind, model, "persistent", endpoint);
-            state.load_options(&config(base_url, kind, model));
-            assert_eq!(state.options.reasoning_effort, None, "{kind:?} {model} at {base_url}");
-            assert!(state.reasoning.is_empty(), "{kind:?} {model} at {base_url}");
-        }
-        // Ordinary efforts survive the same switches.
-        for (base_url, kind, model) in [
-            (CODEX, ProviderKind::Auto, "gpt-5.4"),
-            ("https://example.test/v1", ProviderKind::Auto, "gpt-6.3-astra"),
-        ] {
-            let mut state = seeded(base_url, kind, model, "high", None);
-            state.load_options(&config(base_url, kind, model));
-            assert_eq!(state.options.reasoning_effort.as_deref(), Some("high"), "{kind:?} {model}");
-        }
     }
 
     #[test]

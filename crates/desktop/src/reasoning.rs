@@ -349,6 +349,7 @@ mod tests {
             let (mut app, _boot) = Mercury::new();
             app.config.kind = ProviderKind::Auto;
             app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+            app.config.api_key.clear();
             let astra = |id: &str, efforts: &[&str]| Model {
                 id: id.into(),
                 supported_parameters: vec!["reasoning_effort".into()],
@@ -367,6 +368,13 @@ mod tests {
                 app.models.options.reasoning_effort = None;
                 app.reasoning.anchor = None;
             }
+
+            app.reasoning.anchor = Some(Rectangle::default());
+            app.config.api_key = "explicit-key".into();
+            assert_eq!(levels(&app), [("low", "Low"), ("medium", "Medium"), ("high", "High")]);
+            let _ = update(&mut app, Action::Pick("persistent"));
+            assert!(app.models.options.reasoning_effort.is_none());
+            app.config.api_key.clear();
 
             app.config.model = "gpt-6.3-astra".into();
             app.models.catalog = vec![astra("gpt-6.3-astra", &["low", "medium", "high"])];
