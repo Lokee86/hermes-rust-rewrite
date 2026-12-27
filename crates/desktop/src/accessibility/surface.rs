@@ -279,6 +279,8 @@ impl Operation for Read {
             }
             let field = &self.fields.entries[index];
             let mut node = Node::new(field.role);
+            // AT-SPI must refuse SetTextContents. Keyboard edits still go through iced.
+            node.set_read_only();
             node.set_label(field.label);
             if let Some(value) = &field.value {
                 node.set_value(value.as_str());
@@ -299,6 +301,7 @@ impl Operation for Read {
         } else if focused {
             // Unknown inputs never expose their value. Keep focus identity separate from labels.
             let mut node = Node::new(Role::TextInput);
+            node.set_read_only();
             let label = self
                 .nodes
                 .last()

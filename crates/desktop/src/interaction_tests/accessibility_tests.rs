@@ -84,6 +84,7 @@ fn the_reader_can_navigate_only_the_visible_plain_text_field_values() {
             let reader = accesskit_consumer::Tree::new(tree, true);
             let field = reader.state().focus().unwrap();
             assert!(field.supports_text_ranges());
+            assert!(field.is_read_only());
             field.document_range().text()
         };
         assert_eq!(read(window(&app, COMPOSER_ID)), draft);
@@ -151,15 +152,24 @@ fn onboarding_hides_chat_and_a_later_modal_replaces_its_keyboard_surface() {
 fn approval_and_error_are_live_but_the_tool_arguments_and_draft_are_not() {
     isolated_ui_test(|| {
         let mut app = chat();
-        app.history.turns.push(mercury_engine::Turn {
-            message_times: vec![],
-            attachments: vec![],
-            prompt: "test".into(),
-            context: String::new(),
-            model: "stub".into(),
-            entries: vec![],
-            status: mercury_engine::Status::Interrupted,
-        });
+        app.history.turns = (0..512)
+            .map(|index| mercury_engine::Turn {
+                message_times: vec![],
+                attachments: vec![],
+                prompt: format!("fixture-{index}-prompt"),
+                context: String::new(),
+                model: "stub".into(),
+                entries: vec![],
+                status: if index == 511 {
+                    mercury_engine::Status::Running
+                } else {
+                    mercury_engine::Status::Complete
+                },
+            })
+            .collect();
+        app.running = true;
+        app.rebuild_markdown();
+        assert!(app.visible_turns().start > 0);
         app.approvals.push(Approval {
             generation: 1,
             call: ToolCall {
@@ -172,6 +182,7 @@ fn approval_and_error_are_live_but_the_tool_arguments_and_draft_are_not() {
         let tree = window(&app, COMPOSER_ID);
         assert!(announced(&tree, tr("Approval required")));
         assert!(announced(&tree, "Fixture disconnected"));
+        assert!(!format!("{tree:?}").contains("fixture-0-prompt"));
         assert!(!announced(&tree, "sample arguments"));
         assert!(
             tree.nodes
@@ -199,6 +210,7 @@ fn unnamed_and_password_values_and_other_windows_are_never_copied() {
         let tree = project(&app, container(form).id(MAIN).into(), "key").unwrap();
         assert_eq!(focused(&tree).role(), Role::TextInput);
         assert!(focused(&tree).value().is_none());
+        assert!(focused(&tree).is_read_only());
         assert_eq!(focused(&tree).labelled_by().len(), 1);
         let contents = format!("{tree:?}");
         for secret in ["sensitive endpoint", "fixture-password", "深蓝色 draft"] {
@@ -316,7 +328,9 @@ fn keyboard_focus_distinguishes_endpoint_fields_without_exposing_keys() {
             assert!(!format!("{tree:?}").contains("fixture-secret"));
             assert!(focused(&tree).children().is_empty());
             let reader = accesskit_consumer::Tree::new(tree, true);
-            assert!(!reader.state().focus().unwrap().supports_text_ranges());
+            let input = reader.state().focus().unwrap();
+            assert!(input.is_read_only());
+            assert!(!input.supports_text_ranges());
             let mut tasks =
                 iced_runtime::task::into_stream(focus_order::step::<Message>(true)).unwrap();
             let Some(iced_runtime::Action::Widget(mut op)) = block_on(tasks.next()) else {
