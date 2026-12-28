@@ -1,8 +1,7 @@
 use super::{
     ConnectionFailure as Failure, DEADLINE, EnrollmentCredential, Identity, MAX_FRAME,
-    VerifiedAdapter,
 };
-use crate::{session::Session, wire};
+use crate::wire;
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Url, header::HeaderValue};
@@ -11,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fmt::Write,
-    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio_tungstenite::{
@@ -35,6 +33,12 @@ struct Issued {
 struct Grant {
     identity: Identity,
     secret: String,
+}
+
+pub(super) struct Opened {
+    pub socket: wire::Socket,
+    pub origin: String,
+    pub limits: wire::Limits,
 }
 
 fn identifier(value: &str) -> bool {
@@ -144,39 +148,41 @@ impl Identity {
     pub(super) async fn open(
         &self,
         credential: EnrollmentCredential,
-    ) -> Result<VerifiedAdapter, Failure> {
-        let mut url = self.endpoint().map_err(|_| Failure::Configuration)?;
+    ) -> Result<Opened, wire::Closed> {
+        let mut url = self
+            .endpoint()
+            .map_err(|_| wire::Closed::from(Failure::Configuration))?;
         let origin = url.origin().ascii_serialization();
         url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
-            .map_err(|_| Failure::Configuration)?;
-        let grant: Grant =
-            serde_json::from_str(credential.secret()).map_err(|_| Failure::Credentials)?;
+            .map_err(|_| wire::Closed::from(Failure::Configuration))?;
+        let grant: Grant = serde_json::from_str(credential.secret())
+            .map_err(|_| wire::Closed::from(Failure::Credentials))?;
         if grant.identity != *self || !token(&grant.secret) {
-            return Err(Failure::Credentials);
+            return Err(Failure::Credentials.into());
         }
-        tokio::time::sleep(self.dial_delay()).await;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| Failure::Configuration)?
+            .map_err(|_| wire::Closed::from(Failure::Configuration))?
             .as_secs();
         let mut request = url
             .as_str()
             .into_client_request()
-            .map_err(|_| Failure::Configuration)?;
-        request
-            .headers_mut()
-            .insert(reqwest::header::AUTHORIZATION, authorization(&grant, now)?);
+            .map_err(|_| wire::Closed::from(Failure::Configuration))?;
+        request.headers_mut().insert(
+            reqwest::header::AUTHORIZATION,
+            authorization(&grant, now).map_err(wire::Closed::from)?,
+        );
         let limits = WebSocketConfig::default()
             .max_frame_size(Some(MAX_FRAME))
             .max_message_size(Some(MAX_FRAME));
         let (mut socket, _) = connect_async_with_config(request, Some(limits), false)
             .await
-            .map_err(connect_error)?;
-        let limits = wire::handshake(&mut socket, self).await?;
-        let adapter = Session::new(socket, self, origin, limits);
-        Ok(VerifiedAdapter {
-            account: self.bot_id.clone(),
-            adapter: Arc::new(adapter),
+            .map_err(|error| wire::Closed::from(connect_error(error)))?;
+        let limits = wire::handshake_ended(&mut socket, self).await?;
+        Ok(Opened {
+            socket,
+            origin,
+            limits,
         })
     }
 }

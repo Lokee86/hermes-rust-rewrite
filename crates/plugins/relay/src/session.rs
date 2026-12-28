@@ -1,11 +1,15 @@
 use super::{ConnectionFailure as Failure, DEADLINE, Identity, wire};
+use crate::redial::Dial;
 use mercury_gateway_core::messaging::{
     Adapter, AdapterFuture, DeliveryIntent, DeliveryPart, DeliveryResult, Disposition,
     GatewayError, Ingress, PreparationFailure, RetryScope, SendAttempt, VerifiedInstallation,
     runtime::valid_id,
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex as StateMutex},
+    time::Duration,
+};
 use tokio::{
     sync::{Mutex, mpsc, oneshot},
     time::Instant,
@@ -33,6 +37,8 @@ pub(super) struct Session {
     limits: wire::Limits,
     tx: mpsc::Sender<Dispatch>,
     transport: Mutex<Option<(wire::Socket, mpsc::Receiver<Dispatch>)>>,
+    dial: Arc<StateMutex<Dial>>,
+    generation: u64,
 }
 
 fn retry() -> DeliveryResult {
@@ -66,6 +72,8 @@ impl Session {
         identity: &Identity,
         origin: String,
         limits: wire::Limits,
+        dial: Arc<StateMutex<Dial>>,
+        generation: u64,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1);
         Self {
@@ -74,10 +82,12 @@ impl Session {
             limits,
             tx,
             transport: Mutex::new(Some((socket, rx))),
+            dial,
+            generation,
         }
     }
 
-    async fn run(&self, ingress: Ingress) -> Result<(), Failure> {
+    async fn run(&self, ingress: Ingress) -> Result<(), wire::Closed> {
         let (mut socket, mut rx) = self.transport.lock().await.take().ok_or(Failure::Stopped)?;
         let mut pending: Option<Pending> = None;
         loop {
@@ -87,16 +97,16 @@ impl Session {
             tokio::select! {
                 biased;
                 _ = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await } },
-                    if deadline.is_some() => return Err(Failure::Retryable),
+                    if deadline.is_some() => return Err(Failure::Retryable.into()),
                 dispatch = rx.recv(), if pending.is_none() => {
                     pending = self.dispatch(&ingress, &mut socket, dispatch.ok_or(Failure::Stopped)?).await?;
                 }
-                result = wire::next(&mut socket) => {
+                result = wire::next_ended(&mut socket) => {
                     let frame = result?;
                     match frame["type"].as_str() {
                         Some("inbound") => self.receive(&ingress, &mut socket, &frame).await?,
                         Some("outbound_result") => self.complete(&mut pending, &frame),
-                        Some("descriptor") => return Err(Failure::Configuration),
+                        Some("descriptor") => return Err(Failure::Configuration.into()),
                         _ => {}
                     }
                 }
@@ -109,7 +119,7 @@ impl Session {
         ingress: &Ingress,
         socket: &mut wire::Socket,
         frame: &Value,
-    ) -> Result<(), Failure> {
+    ) -> Result<(), wire::Closed> {
         let Some(event) = wire::inbound(frame, &self.identity) else {
             return Ok(());
         };
@@ -120,7 +130,7 @@ impl Session {
         let result = ingress
             .submit(vec![event], None)
             .await
-            .map_err(admission_failure)?;
+            .map_err(|error| wire::Closed::from(admission_failure(error)))?;
         // A repeat still has a durable receipt. A conflicting payload with
         // the same ID must not advance the connector's buffer.
         if let (Some(buffer), [receipt]) = (buffer, result.receipts.as_slice())
@@ -139,7 +149,7 @@ impl Session {
         ingress: &Ingress,
         socket: &mut wire::Socket,
         dispatch: Dispatch,
-    ) -> Result<Option<Pending>, Failure> {
+    ) -> Result<Option<Pending>, wire::Closed> {
         let Dispatch {
             attempt,
             cancel,
@@ -201,11 +211,25 @@ impl Adapter for Session {
 
     fn listen(&self, ingress: Ingress, cancel: CancellationToken) -> AdapterFuture<'_, Failure> {
         Box::pin(async move {
-            tokio::select! {
+            self.dial
+                .lock()
+                .expect("relay dial state")
+                .listened();
+            let ended = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Failure::Stopped,
-                result = self.run(ingress) => result.err().unwrap_or(Failure::Stopped),
-            }
+                _ = cancel.cancelled() => wire::Closed::from(Failure::Stopped),
+                result = self.run(ingress) => match result {
+                    Ok(()) => wire::Closed::from(Failure::Stopped),
+                    Err(ended) => ended,
+                },
+            };
+            self.dial.lock().expect("relay dial state").finished(
+                self.generation,
+                ended.failure,
+                ended.close,
+                std::time::Instant::now(),
+            );
+            ended.failure
         })
     }
 
