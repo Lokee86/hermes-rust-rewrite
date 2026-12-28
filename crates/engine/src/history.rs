@@ -21,6 +21,8 @@ pub struct ProviderContinuation {
     pub(crate) reasoning_content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) parts: Vec<crate::provider::ResponsePart>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) call_extra_content: BTreeMap<String, Value>,
 }
 
 impl ProviderContinuation {
@@ -28,12 +30,13 @@ impl ProviderContinuation {
         use crate::provider::ResponsePart;
         if let Some(saved) = continuation {
             saved.reasoning_content.clear();
+            saved.call_extra_content.clear();
             saved.parts.retain(|part| match part {
                 ResponsePart::Reasoning { .. } | ResponsePart::Checkpoint { .. } => false,
                 ResponsePart::Timing { .. } => keep_timing,
                 _ => true,
             });
-            if saved.parts.is_empty() { *continuation = None; }
+            if saved.parts.is_empty() && saved.call_extra_content.is_empty() { *continuation = None; }
         }
     }
 }
@@ -778,6 +781,7 @@ mod storage_tests {
                 route: "test".into(),
                 reasoning_content: "provider state".into(),
                 parts: Vec::new(),
+                call_extra_content: BTreeMap::new(),
             }),
         });
         let mut history = History {

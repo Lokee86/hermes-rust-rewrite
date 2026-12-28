@@ -556,15 +556,25 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                         batch.begin(calls);
                     }
                     let mut value = json!({"role":"assistant","content":text});
+                    let same_route = continuation.as_ref().is_some_and(|saved| route == Some(saved.route.as_str()));
                     if let Some(saved) = continuation {
-                        let same_route = route == Some(saved.route.as_str());
                         if same_route && !saved.reasoning_content.is_empty() {
                             value["reasoning_content"] = Value::String(saved.reasoning_content.clone());
                         }
                         responses_reasoning::attach(&mut value, &saved.parts, same_route, current_turn);
                     }
                     if !calls.is_empty() {
-                        value["tool_calls"] = calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect();
+                        let extra_map = continuation
+                            .as_ref()
+                            .filter(|_| same_route)
+                            .map(|saved| &saved.call_extra_content);
+                        value["tool_calls"] = calls.iter().map(|call| {
+                            let mut entry = json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}});
+                            if let Some(extra) = extra_map.and_then(|map| map.get(&call.id)) {
+                                entry["extra_content"] = extra.clone();
+                            }
+                            entry
+                        }).collect();
                     }
                     messages.push(value);
                 }
@@ -747,9 +757,10 @@ struct Delta {
 }
 #[derive(Deserialize)]
 struct CallDelta {
-    index: usize,
+    index: Option<usize>,
     id: Option<String>,
     function: Option<FunctionDelta>,
+    extra_content: Option<Value>,
 }
 #[derive(Deserialize)]
 struct FunctionDelta {
@@ -771,6 +782,7 @@ struct OpenAiStream {
     reasoning_content: Option<String>,
     reasoning_field: String,
     calls: BTreeMap<usize, ToolCall>,
+    call_extra_content: BTreeMap<usize, Value>,
     finish: Option<String>,
     content_bytes: usize,
     usage: Option<crate::usage::Usage>,
@@ -820,12 +832,24 @@ impl OpenAiStream {
                 emit_text(&mut self.content_bytes, &text, emit)?;
             }
             for part in choice.delta.tool_calls.unwrap_or_default() {
+                let index = match part.index {
+                    Some(index) => index,
+                    None => match part.id.as_deref().filter(|id| !id.is_empty()) {
+                        Some(id) => self
+                            .calls
+                            .iter()
+                            .find(|(_, existing)| existing.id == id)
+                            .map(|(idx, _)| *idx)
+                            .unwrap_or_else(|| self.calls.keys().next_back().map_or(0, |last| last + 1)),
+                        None => self.calls.keys().next_back().copied().unwrap_or(0),
+                    },
+                };
                 ensure!(
-                    part.index < MAX_TOOL_CALLS,
+                    index < MAX_TOOL_CALLS,
                     "Too many tool calls in one response"
                 );
-                let call = self.calls.entry(part.index).or_insert_with(empty_call);
-                if let Some(id) = part.id {
+                let call = self.calls.entry(index).or_insert_with(empty_call);
+                if let Some(id) = part.id && call.id != id {
                     call.id.push_str(&id);
                 }
                 if let Some(function) = part.function {
@@ -835,6 +859,14 @@ impl OpenAiStream {
                     if let Some(arguments) = function.arguments {
                         call.arguments.push_str(&arguments);
                     }
+                }
+                if let Some(extra) = part.extra_content {
+                    let encoded = serde_json::to_string(&extra).unwrap_or_default();
+                    ensure!(
+                        encoded.len() <= MAX_ARGUMENT_BYTES,
+                        "Tool request exceeded the maximum size"
+                    );
+                    self.call_extra_content.insert(index, extra);
                 }
                 check_call_size(call)?;
             }
@@ -848,7 +880,7 @@ impl OpenAiStream {
     fn finish(self) -> Result<Vec<ToolCall>> {
         match self.finish.as_deref() {
             Some("stop") if self.calls.is_empty() && self.content_bytes > 0 => Ok(Vec::new()),
-            Some("tool_calls") if !self.calls.is_empty() => {
+            Some("tool_calls") | Some("stop") if !self.calls.is_empty() => {
                 valid_calls(self.calls.into_values().collect())
             }
             Some("length") if self.cache_refresh => Ok(Vec::new()),
@@ -2939,9 +2971,20 @@ impl Provider {
             }
             let reasoning_summary = std::mem::take(&mut responses.reasoning_summary);
             let response_items = std::mem::take(&mut responses.items);
-            let continuation = openai.reasoning_content.take().map(|reasoning_content| {
+            let call_extra_content: BTreeMap<String, Value> = std::mem::take(&mut openai.call_extra_content)
+                .into_iter()
+                .filter_map(|(idx, extra)| {
+                    let id = openai.calls.get(&idx)?.id.clone();
+                    (!id.is_empty()).then_some((id, extra))
+                })
+                .collect();
+            let reasoning_content = openai.reasoning_content.take();
+            let continuation = (reasoning_content.is_some() || !call_extra_content.is_empty()).then(|| {
                 crate::history::ProviderContinuation {
-                    route: scope.to_owned(), reasoning_content, parts: Vec::new(),
+                    route: scope.to_owned(),
+                    reasoning_content: reasoning_content.unwrap_or_default(),
+                    parts: Vec::new(),
+                    call_extra_content,
                 }
             });
             let truncated = openai.finish.as_deref() == Some("length");
