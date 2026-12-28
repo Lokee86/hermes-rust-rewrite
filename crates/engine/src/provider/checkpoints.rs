@@ -337,7 +337,7 @@ fn accept(history: &mut History, reply: Option<ProviderContinuation>) -> bool {
         parts.push(ResponsePart::Message { bytes: text.len() - shown, phase: None });
     }
     parts.push(ResponsePart::Checkpoint { item });
-    *continuation = Some(ProviderContinuation { route: reply.route, reasoning_content: String::new(), parts });
+    *continuation = Some(ProviderContinuation { route: reply.route, reasoning_content: String::new(), parts, call_extra_content: Default::default() });
     true
 }
 
