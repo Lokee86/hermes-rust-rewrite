@@ -19,15 +19,21 @@ pub enum Overview {
     Unavailable,
 }
 
-const FIELDS: [(&str, &str); 8] = [
-    ("Organization", "/org/name"),
-    ("Role", "/org/role"),
-    ("Credit balance (USD)", "/balanceUsd"),
-    ("Monthly spending cap (USD)", "/monthlyCap/limitUsd"),
-    ("Auto-reload", "/autoReload/enabled"),
-    ("Reload threshold (USD)", "/autoReload/thresholdUsd"),
-    ("Reload to (USD)", "/autoReload/reloadToUsd"),
-    ("Keep going on credits", "/keepGoingOnCredits/enabled"),
+enum Field {
+    Text,
+    Money,
+    Switch,
+}
+
+const FIELDS: [(&str, &str, Field); 8] = [
+    ("Organization", "/org/name", Field::Text),
+    ("Role", "/org/role", Field::Text),
+    ("Credit balance (USD)", "/balanceUsd", Field::Money),
+    ("Monthly spending cap (USD)", "/monthlyCap/limitUsd", Field::Money),
+    ("Auto-reload", "/autoReload/enabled", Field::Switch),
+    ("Reload threshold (USD)", "/autoReload/thresholdUsd", Field::Money),
+    ("Reload to (USD)", "/autoReload/reloadToUsd", Field::Money),
+    ("Keep going on credits", "/keepGoingOnCredits/enabled", Field::Switch),
 ];
 
 /// Read the reply to `GET /api/billing/state`.
@@ -44,11 +50,18 @@ fn details(body: &[u8]) -> Overview {
     let Ok(data @ Value::Object(_)) = serde_json::from_slice::<Value>(body) else {
         return Overview::Unavailable;
     };
-    let rows: Vec<_> = FIELDS
-        .iter()
-        .filter_map(|(label, path)| Some((*label, shown(data.pointer(path)?)?)))
-        .chain(card(&data).map(|card| ("Payment method", card)))
-        .collect();
+    let mut rows = Vec::new();
+    for (label, path, field) in FIELDS {
+        let Some(value) = data.pointer(path) else { continue };
+        match shown(field, value) {
+            Ok(Some(value)) => rows.push((label, value)),
+            Ok(None) => {}
+            Err(()) => return Overview::Unavailable,
+        }
+    }
+    if let Some(card) = card(&data) {
+        rows.push(("Payment method", card));
+    }
     if rows.is_empty() {
         Overview::Empty
     } else {
@@ -56,13 +69,36 @@ fn details(body: &[u8]) -> Overview {
     }
 }
 
-fn shown(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) if !text.trim().is_empty() => Some(text.chars().take(120).collect()),
-        Value::Number(number) => Some(number.to_string()),
-        Value::Bool(on) => Some(if *on { "On" } else { "Off" }.into()),
-        _ => None,
+fn shown(field: Field, value: &Value) -> Result<Option<String>, ()> {
+    match (field, value) {
+        (_, Value::Null) => Ok(None),
+        (Field::Text, Value::String(text)) => {
+            Ok((!text.trim().is_empty()).then(|| text.chars().take(120).collect()))
+        }
+        (Field::Money, Value::Number(number)) => Ok(Some(number.to_string())),
+        (Field::Money, Value::String(text)) => {
+            let text = text.trim();
+            if text.len() > 120 || !decimal(text) {
+                return Err(());
+            }
+            Ok(Some(text.into()))
+        }
+        (Field::Switch, Value::Bool(on)) => Ok(Some(if *on { "On" } else { "Off" }.into())),
+        _ => Err(()),
     }
+}
+
+/// Validate decimal strings without rounding them through a floating-point number.
+fn decimal(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    (!whole.is_empty() || !fraction.is_empty())
+        && whole.bytes().all(|byte| byte.is_ascii_digit())
+        && fraction.bytes().all(|byte| byte.is_ascii_digit())
+        && !exponent.is_empty()
+        && exponent.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Brand and last four digits, only when they are exactly that.
@@ -130,4 +166,78 @@ mod tests {
         assert_eq!(rows[0].1.len(), 120);
         assert_eq!(rows[1].1, format!("{} •••• 0001", "x".repeat(30)));
     }
+
+    #[test]
+    fn malformed_money_never_looks_like_a_balance_or_spending_limit() {
+        let account = json!({
+            "balanceUsd": "12.50",
+            "monthlyCap": {"limitUsd": "40"},
+            "autoReload": {"thresholdUsd": "5", "reloadToUsd": "20"}
+        });
+        let mut invalid = vec![
+            json!(false), json!(true), json!([]), json!({}), json!(""),
+            json!(" "), json!("unknown"), json!("NaN"), json!("Infinity"),
+            json!("1,234.50"), json!("12 USD"), json!("12.3.4"), json!("1e"),
+            json!("1e+"), json!("1eX"), json!("1e2e3"),
+        ];
+        invalid.push(json!("1".repeat(121)));
+        for path in ["/balanceUsd", "/monthlyCap/limitUsd", "/autoReload/thresholdUsd", "/autoReload/reloadToUsd"] {
+            for value in &invalid {
+                let mut reply = account.clone();
+                *reply.pointer_mut(path).unwrap() = value.clone();
+                assert_eq!(read(200, reply), Overview::Unavailable, "{path}: {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn decimal_money_stays_exact_and_zero_is_still_an_answer() {
+        for (value, expected) in [
+            (json!("142.5"), "142.5"), (json!(" -0.500 "), "-0.500"),
+            (json!("+.5"), "+.5"), (json!("5."), "5."),
+            (json!("1E+3"), "1E+3"), (json!("1e-7"), "1e-7"),
+            (json!("12345678901234567890.123456789"), "12345678901234567890.123456789"),
+            (json!(0), "0"), (json!(12.5), "12.5"), (json!(-5), "-5"),
+        ] {
+            assert_eq!(
+                read(200, json!({"balanceUsd": value})),
+                Overview::Details(vec![("Credit balance (USD)", expected.into())])
+            );
+        }
+        let longest = "0".repeat(120);
+        assert_eq!(
+            read(200, json!({"balanceUsd": longest})),
+            Overview::Details(vec![("Credit balance (USD)", longest)])
+        );
+    }
+
+    #[test]
+    fn billing_switches_need_a_boolean_and_absent_values_stay_empty() {
+        for key in ["autoReload", "keepGoingOnCredits"] {
+            for value in [json!("false"), json!("true"), json!(0), json!(1), json!([]), json!({})] {
+                let mut reply = json!({});
+                reply[key] = json!({"enabled": value});
+                assert_eq!(read(200, reply), Overview::Unavailable, "{key}: {value}");
+            }
+        }
+        assert_eq!(
+            read(200, json!({"autoReload": {"enabled": false}, "keepGoingOnCredits": {"enabled": true}})),
+            Overview::Details(vec![("Auto-reload", "Off".into()), ("Keep going on credits", "On".into())])
+        );
+        assert_eq!(
+            read(200, json!({"org": {"name": " ", "role": null}, "balanceUsd": null,
+                "monthlyCap": {"limitUsd": null}, "autoReload": {"enabled": null},
+                "keepGoingOnCredits": null})),
+            Overview::Empty
+        );
+    }
+
+
+    #[test]
+    fn organization_labels_need_text() {
+        for org in [json!({"name": true}), json!({"role": 0}), json!({"name": []}), json!({"role": {}})] {
+            assert_eq!(read(200, json!({"org": org, "balanceUsd": "0"})), Overview::Unavailable);
+        }
+    }
+
 }
