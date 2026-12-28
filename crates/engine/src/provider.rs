@@ -69,6 +69,11 @@ pub enum ProviderKind {
     OpenCodeGo,
     #[serde(rename = "commandcode")]
     CommandCode,
+    /// Invalid environment choice. Keep it distinct from Auto even without startup validation.
+    #[serde(skip_deserializing)]
+    Unavailable,
+    #[serde(untagged)]
+    Plugin(crate::model_provider::PluginId),
 }
 
 impl ProviderKind {
@@ -78,7 +83,13 @@ impl ProviderKind {
             Self::CliProxyApi => "cliproxyapi",
             Self::OpenCodeGo => "opencode_go",
             Self::CommandCode => "commandcode",
+            Self::Plugin(id) => id.as_str(),
+            Self::Unavailable => "unavailable",
         }
+    }
+
+    pub fn is_plugin(self) -> bool {
+        matches!(self, Self::Plugin(_) | Self::Unavailable)
     }
 
     pub fn is_auto(&self) -> bool {
@@ -134,13 +145,18 @@ impl Config {
             }
             return config;
         }
-        let kind = match crate::environment::var("MERCURY_PROVIDER_KIND").ok().flatten().as_deref() {
+        let Ok(requested) = crate::environment::var("MERCURY_PROVIDER_KIND") else {
+            return Self { kind: ProviderKind::Unavailable, ..Self::default() };
+        };
+        let kind = match requested.as_deref() {
             Some("cliproxyapi") => ProviderKind::CliProxyApi,
             Some("opencode_go") => ProviderKind::OpenCodeGo,
             Some("commandcode") => ProviderKind::CommandCode,
-            _ => ProviderKind::Auto,
+            None | Some("auto") => ProviderKind::Auto,
+            Some(id) => return Self::from_plugin_env(id),
         };
         let base_url = crate::environment::var("MERCURY_BASE_URL").ok().flatten().unwrap_or_else(|| match kind {
+            ProviderKind::Plugin(_) | ProviderKind::Unavailable => unreachable!(),
             ProviderKind::Auto => crate::portal::INFERENCE.into(),
             ProviderKind::CliProxyApi => CLIPROXYAPI.into(),
             ProviderKind::OpenCodeGo => OPENCODE_GO.into(),
@@ -164,6 +180,7 @@ impl Config {
                 });
         }
         let default_model = match kind {
+            ProviderKind::Plugin(_) | ProviderKind::Unavailable => unreachable!(),
             ProviderKind::CliProxyApi | ProviderKind::OpenCodeGo => "",
             ProviderKind::CommandCode => COMMANDCODE_DEFAULT_MODEL,
             ProviderKind::Auto if base_url.trim_end_matches('/') == OPENROUTER => DEFAULT_MODEL,
@@ -180,7 +197,31 @@ impl Config {
         }
     }
 
+    fn from_plugin_env(id: &str) -> Self {
+        let Ok(id) = crate::model_provider::PluginId::lookup(id) else {
+            return Self { kind: ProviderKind::Unavailable, ..Self::default() };
+        };
+        let plugin = id.provider();
+        let base_url = crate::environment::var("MERCURY_BASE_URL").unwrap_or(Some(String::new()))
+            .unwrap_or_else(|| plugin.base_url.into());
+        let key = if base_url == plugin.base_url {
+            crate::environment::var("MERCURY_API_KEY").unwrap_or(Some(String::new()))
+                .or_else(|| std::env::var(plugin.key_env).ok())
+        } else { None };
+        Self {
+            kind: ProviderKind::Plugin(id),
+            base_url,
+            model: crate::environment::var("MERCURY_MODEL").ok().flatten().unwrap_or_default(),
+            api_key: key.unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if let ProviderKind::Plugin(id) = self.kind {
+            let key = self.api_key.trim();
+            ensure!(!key.is_empty() && (id.provider().accepts_key)(key), "Enter a valid API key for {}. Subscription tokens are unsupported.", id.provider().name);
+        }
         if self.kind == ProviderKind::CliProxyApi && let Some(settings) = &self.cliproxyapi {
             settings.validate(&self.api_key)?;
         }
@@ -217,6 +258,11 @@ impl Config {
 
     pub(crate) fn validated_base_url(&self) -> Result<Url> {
         match self.kind {
+            ProviderKind::Plugin(id) => {
+                ensure!(self.base_url == id.provider().base_url, "Model provider endpoint is fixed");
+                validate_url(&self.base_url)
+            }
+            ProviderKind::Unavailable => bail!("Unavailable model provider. Check MERCURY_PROVIDER_KIND"),
             ProviderKind::Auto => validate_url(&self.base_url),
             ProviderKind::CliProxyApi => cliproxyapi::validate_url(&self.base_url),
             ProviderKind::OpenCodeGo => self.opencode_go_base(),
@@ -415,6 +461,14 @@ impl Config {
         if self.kind.is_commandcode() {
             // Native protocol routing is chosen per selected model in `Provider::build`.
             return self.commandcode_native_endpoint(None);
+        }
+        if let ProviderKind::Plugin(id) = self.kind {
+            let protocol = match id.provider().wire {
+                crate::model_provider::Wire::Messages => Protocol::Anthropic,
+                crate::model_provider::Wire::ChatCompletions => Protocol::OpenAi,
+            };
+            url.set_path(&format!("{path}{}", protocol.path()));
+            return Ok((protocol, url));
         }
         if is_codex_subscription_url(&url) {
             let path = if path.ends_with("/responses") { path } else { format!("{path}/responses") };
@@ -1775,7 +1829,7 @@ pub(crate) fn test_clock(now: Arc<std::sync::atomic::AtomicI64>) -> Clock {
 }
 
 fn skips_provider_resolution(kind: ProviderKind) -> bool {
-    kind == ProviderKind::CliProxyApi || kind.is_opencode_go() || kind.is_commandcode()
+    !kind.is_auto()
 }
 
 impl Provider {
@@ -1932,6 +1986,7 @@ impl Provider {
 
     pub(crate) fn override_wire(mut self, wire: Option<cliproxyapi::Wire>) -> Result<Self> {
         if let Some(wire) = wire {
+            ensure!(!self.config.kind.is_plugin(), "Cannot override model provider protocol");
             self.set_protocol(wire.into())?;
         }
         Ok(self)

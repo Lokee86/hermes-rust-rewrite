@@ -12,6 +12,11 @@ pub use mercury_gateway_core::capture_report_environment;
 #[cfg(feature = "signal-delivery")]
 pub use mercury_signal_plugin as signal_delivery;
 
+/// Install native providers before reading the first saved route or validating environment.
+pub fn register_model_providers() -> anyhow::Result<()> {
+    mercury_claude_api_plugin::register()
+}
+
 pub struct Gateway;
 
 const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
@@ -145,6 +150,13 @@ fn stock_document_plugin_errors_when_the_renderer_cannot_render() {
 }
 
 #[test]
+fn bundled_provider_registration_exposes_the_paid_claude_adapter() {
+    register_model_providers().unwrap();
+    let id = mercury_engine::model_provider::PluginId::lookup("claude-api").unwrap();
+    assert_eq!(id.provider().base_url, mercury_engine::ANTHROPIC);
+}
+
+#[test]
 fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     let mut config = GatewayConfig::new("fixture", Default::default());
     assert!(config.plugin_tools.is_empty());
@@ -172,6 +184,7 @@ fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
 
 impl Gateway {
     pub async fn start(mut config: GatewayConfig) -> anyhow::Result<RunningGateway> {
+        register_model_providers()?;
         configure_stock_plugins(&mut config);
         mercury_gateway_core::Gateway::start(config).await
     }
@@ -182,6 +195,7 @@ pub struct GatewayHost(mercury_gateway_core::GatewayHost);
 
 impl GatewayHost {
     pub async fn bind(bind: SocketAddr) -> anyhow::Result<Self> {
+        register_model_providers()?;
         Ok(Self(mercury_gateway_core::GatewayHost::bind(bind).await?))
     }
 
@@ -242,6 +256,7 @@ pub mod owner {
     }
 
     pub async fn serve(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
+        super::register_model_providers()?;
         #[cfg(feature = "openai-server")]
         let mut args = args.into_iter().peekable();
         #[cfg(feature = "openai-server")]
@@ -274,6 +289,7 @@ pub mod owner {
 
 /// Run a packaged gateway, reporting operator failures as JSON on stderr.
 pub fn run() -> anyhow::Result<ExitCode> {
+    register_model_providers()?;
     if let Some(code) = owner::dispatch_role() {
         std::process::exit(code);
     }

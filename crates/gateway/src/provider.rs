@@ -223,7 +223,7 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
     if body.base_url.trim().len() > MAX_URL {
         return Err(invalid("Enter a provider base URL up to 2048 characters"));
     }
-    if !matches!(body.kind, ProviderKind::Auto | ProviderKind::OpenCodeGo | ProviderKind::CommandCode) {
+    if !matches!(body.kind, ProviderKind::Auto | ProviderKind::OpenCodeGo | ProviderKind::CommandCode | ProviderKind::Plugin(_)) {
         return Err(invalid("This provider kind cannot be configured remotely"));
     }
     let base_url = scope_for(body.base_url.trim(), body.kind).map_err(invalid)?;
@@ -448,6 +448,36 @@ mod tests {
         assert_eq!(provider.base_url, "https://api.openai.com/v1");
         assert_eq!(provider.model, "second-model");
         assert_eq!(provider.api_key, "second-key");
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_provider_persists_the_registered_route_without_echoing_the_key() {
+        use mercury_engine::model_provider::{ModelProvider, Wire, register};
+        static FIXTURE: ModelProvider = ModelProvider {
+            id: "gateway-model-fixture",
+            name: "Gateway fixture",
+            base_url: "http://127.0.0.1:1/v1",
+            key_env: "GATEWAY_FIXTURE_API_KEY",
+            wire: Wire::Messages,
+            accepts_key: |key| key == "plugin-private-key",
+        };
+        let kind = register(&FIXTURE).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
+        let request = |url, key| Configure { kind, ..body(url, "chosen", key) };
+        assert!(apply(&gateway.shared, request(FIXTURE.base_url, None)).await.is_err());
+        assert!(apply(&gateway.shared, request("https://example.test/v1", Some("plugin-private-key"))).await.is_err());
+        apply(&gateway.shared, request(FIXTURE.base_url, Some("plugin-private-key"))).await.unwrap();
+        let shown = value(&gateway.shared);
+        assert_eq!(shown["kind"], FIXTURE.id);
+        assert!(!shown.to_string().contains("plugin-private-key"));
+        gateway.shutdown().await.unwrap();
+        let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
+        let provider = gateway.shared.provider();
+        assert_eq!(provider.kind, kind);
+        assert_eq!(provider.model, "chosen");
+        assert_eq!(provider.api_key, "plugin-private-key");
         gateway.shutdown().await.unwrap();
     }
 

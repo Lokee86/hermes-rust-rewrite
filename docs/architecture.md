@@ -34,6 +34,8 @@ The engine saves the system instructions and ordered tool definitions before a c
 
 Plugin prompt text joins this snapshot before the first model request. A fresh snapshot collects the current prompt sections and context reference registrations. A saved reference resolver can run only while its registered plugin generation is still active.
 
+The [gateway assembly](../crates/gateway/src/bundled.rs) registers native [model providers](../crates/engine/src/model_provider.rs) before desktop or gateway configuration loads. Each compiled adapter supplies a stable ID, a fixed API base, a key validator and the Messages or Chat Completions protocol. The registry rejects duplicate IDs and stores no credentials. The selected profile owns the key. The [Claude API adapter](../crates/providers/claude-api/src/lib.rs) uses the same streaming, cancellation, approval and replay paths as other native routes. A v2 package manifest can identify a provider for setup guidance but cannot load code, supply a route or authorize a charge.
+
 The [engine route resolver](../crates/engine/src/inference.rs) keeps endpoint, model, group, and transport together for native and nested inference. The [gateway](../crates/gateway/src/provider_catalog.rs) supplies the saved profile or session choice and fences queued work against changed endpoint authority. Each provider request shares classified recovery for a rejected managed credential or a short transient failure. The conversation driver checks a fallback's context window before sending and retains partial output in the terminal receipt when a turn stops.
 
 ## Reconnect and recover
