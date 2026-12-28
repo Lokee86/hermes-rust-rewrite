@@ -467,28 +467,26 @@ impl Library {
                         let (store, mut native_history) = mercury_engine::ConversationWriter::open(&directory)
                             .context("Close the imported chat before updating it with new upstream messages")?;
                         let mut delta_history = History::default();
-                        let updated_last = merge_upstream_delta(
+                        let has_changes = merge_upstream_delta(
                             &prev,
                             &history,
                             &mut native_history,
                             &mut delta_history,
                         )?;
-                        if updated_last || !delta_history.turns.is_empty() {
+                        if has_changes {
                             let mut copied = match attachment_plan {
                                 Some(plan) => attachments::already_captured(&directory, plan)?,
                                 None => HashSet::new(),
                             };
                             if let Some(plan) = attachment_plan {
                                 let root = source.database.parent().context("upstream database has no profile folder")?;
-                                if !delta_history.turns.is_empty() {
-                                    copied.extend(attachments::capture(root, &directory, &mut delta_history, plan, &mut warnings)?);
-                                }
+                                copied.extend(attachments::capture(root, &directory, &mut delta_history, plan, &mut warnings)?);
                             }
                             native_history.turns.extend(delta_history.turns);
                             store.save(&native_history)?;
                             let target_archive = directory.join(ARCHIVE);
                             atomic_json(&target_archive, &archive)?;
-                            if remap_existing && existing.project_id.as_deref() != project_id {
+                            if remap_existing {
                                 existing.project_id = project_id.map(str::to_owned);
                             }
                             existing.source = SessionSource::Upstream {
@@ -1152,8 +1150,14 @@ fn count_new_visible_messages(previous: &UpstreamArchive, current: &UpstreamArch
     let seen: HashSet<_> = old.iter().map(|message| message.id).collect();
     let added = new.iter().filter(|message| !seen.contains(&message.id)).count();
     if added > 0 {
-        ensure!(new.iter().take(old.len()).map(|m| m.id).eq(old.iter().map(|m| m.id)),
-            "Upstream history changed before the new messages; the native chat was left intact");
+        let prefix = new.get(..old.len()).context("Upstream history was shortened before the new messages")?;
+        for (a, b) in old.iter().zip(prefix) {
+            ensure!(
+                (a.id, &a.role, &a.content, a.timestamp, &a.tool_call_id, &a.tool_calls, &a.tool_name, message_uid(a))
+                    == (b.id, &b.role, &b.content, b.timestamp, &b.tool_call_id, &b.tool_calls, &b.tool_name, message_uid(b)),
+                "Upstream history changed before the new messages; the native chat was left intact"
+            );
+        }
     }
     Ok(added)
 }
@@ -1182,7 +1186,7 @@ fn merge_upstream_delta(
         if let Some((index, _)) = matches.next() {
             ensure!(matches.next().is_none(), "Cannot identify the imported turn unambiguously");
             start = index + 1;
-            if next.entries.len() > old.entries.len() {
+            if next.entries != old.entries {
                 ensure!(next.prompt == old.prompt && next.entries.starts_with(&old.entries)
                     && next.message_times.starts_with(&old.message_times), "Upstream rewrote the last imported turn");
                 let target = &mut native_history.turns[index];
@@ -1192,8 +1196,8 @@ fn merge_upstream_delta(
                 updated = true;
             }
         } else {
-            ensure!(next.entries.len() <= old.entries.len(), "The imported turn was edited; the native chat was left intact");
-            start = native_history.turns.len();
+            ensure!(next.entries == old.entries, "The imported turn was edited; the native chat was left intact");
+            start = count.min(native_history.turns.len());
         }
     }
     let extra = &current_history.turns[count..];
@@ -1201,19 +1205,15 @@ fn merge_upstream_delta(
     let mut remaining = native_history.turns[start..].iter();
     let saved = extra.iter().take_while(|imported| remaining.any(|native| same_imported_turn(native, imported))).count();
     delta_history.turns.extend_from_slice(&extra[saved..]);
-    Ok(updated || saved > 0)
+    Ok(updated || !extra.is_empty())
 }
 
 fn advance_recency(record: &mut SessionRecord, archive: &UpstreamArchive) {
     let mut probe = record.clone();
     lineage::preserve_recency(&mut probe, archive);
     if let Some(last) = probe.last_active {
-        if record.last_active.as_deref().is_none_or(|current| last.as_str() > current) {
-            record.last_active = Some(last.clone());
-        }
-        if last.as_str() > record.updated_at.as_str() {
-            record.updated_at = last;
-        }
+        record.updated_at = std::mem::take(&mut record.updated_at).max(last.clone());
+        record.last_active = record.last_active.take().max(Some(last));
     }
 }
 

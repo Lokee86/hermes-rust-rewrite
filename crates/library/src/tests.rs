@@ -1294,6 +1294,7 @@ fn reimporting_an_upstream_session_appends_new_messages_and_preserves_native_tur
     assert!(!updated.already_imported);
     assert_eq!(updated.session.id, first.session.id);
     assert_eq!(updated.imported_messages, 3);
+    assert!(updated.session.last_active > first.session.last_active);
     assert_eq!(library.sessions(None).unwrap().len(), 1);
 
     let merged = mercury_engine::read_history(&first.session.directory).unwrap();
@@ -1350,4 +1351,75 @@ fn reimporting_an_upstream_session_appends_new_messages_and_preserves_native_tur
     assert!(library.import_upstream(&conflict, "s1", None).is_err());
     assert_eq!(fs::read(&first.archive_path).unwrap(), archive);
     assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap(), edited);
+
+    // An independent new turn is safe after a local edit, including during recovery.
+    conn.execute("DELETE FROM messages WHERE content = 'More details'", []).unwrap();
+    add_message(&conn, "s1", "user", "Independent", 1_700_000_043.0);
+    let independent = UpstreamHistory::open(&db_path).unwrap();
+    library.import_upstream(&independent, "s1", None).unwrap();
+    let appended = mercury_engine::read_history(&first.session.directory).unwrap();
+    assert_eq!(appended.turns.len(), 7);
+    fs::write(&first.archive_path, archive).unwrap();
+    library.import_upstream(&independent, "s1", None).unwrap();
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap(), appended);
+}
+
+#[test]
+fn an_upstream_retry_preserves_newer_activity_and_rejects_a_divergent_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("state.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(SCHEMA).unwrap();
+    add_session(&conn, "s", "Reimport", None, None, None);
+    add_message(&conn, "s", "user", "Original", 1_700_000_001.0);
+    add_message(&conn, "s", "assistant", "Reply", 1_700_000_002.0);
+    let library = Library::open(temp.path().join("library")).unwrap();
+    let refresh = || library.import_upstream(&UpstreamHistory::open(&db).unwrap(), "s", None);
+    let first = refresh().unwrap();
+    let before = fs::read(&first.archive_path).unwrap();
+    add_message(&conn, "s", "user", "Later", 2_100_000_000.0);
+    let second = refresh().unwrap();
+    assert!(second.session.updated_at > first.session.updated_at);
+    assert_eq!(second.session.last_active.as_ref(), Some(&second.session.updated_at));
+    let saved = mercury_engine::read_history(&first.session.directory).unwrap();
+    // A failed archive publication after a one-turn import must not append it twice.
+    fs::write(&first.archive_path, before).unwrap();
+    refresh().unwrap();
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap(), saved);
+
+    // A rewrite can keep the same SQLite row id.
+    let committed = fs::read(&first.archive_path).unwrap();
+    conn.execute("UPDATE messages SET content = 'Edited' WHERE content = 'Original'", []).unwrap();
+    add_message(&conn, "s", "user", "Continuation", 2_100_000_001.0);
+    assert!(refresh().is_err());
+    assert_eq!(fs::read(&first.archive_path).unwrap(), committed);
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap(), saved);
+    conn.execute("UPDATE messages SET content = 'Original' WHERE content = 'Edited'", []).unwrap();
+    conn.execute("DELETE FROM messages WHERE content = 'Continuation'", []).unwrap();
+
+    // Replaying an older subset is a no-op. A divergent continuation is a conflict.
+    conn.execute("DELETE FROM messages WHERE content = 'Reply'", []).unwrap();
+    assert!(refresh().unwrap().already_imported);
+    add_message(&conn, "s", "user", "Fork", 2_100_000_001.0);
+    assert!(refresh().is_err());
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap(), saved);
+}
+
+#[test]
+fn distinct_upstream_ids_can_repeat_a_prompt_at_the_same_instant() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("state.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(SCHEMA).unwrap();
+    add_session(&conn, "s", "Repeat", None, None, None);
+    let library = Library::open(temp.path().join("library")).unwrap();
+    for (index, uid) in ["first", "second"].into_iter().enumerate() {
+        conn.execute("INSERT INTO messages(session_id, role, content, timestamp, message_uid) VALUES ('s', 'user', 'Again', 1700000001, ?1)", [uid]).unwrap();
+        let source = UpstreamHistory::open(&db).unwrap();
+        let report = library.import_upstream(&source, "s", None).unwrap();
+        assert_eq!(report.imported_messages, 1);
+        let history = mercury_engine::read_history(&report.session.directory).unwrap();
+        assert_eq!(history.turns.len(), index + 1);
+        assert!(library.import_upstream(&source, "s", None).unwrap().already_imported);
+    }
 }
