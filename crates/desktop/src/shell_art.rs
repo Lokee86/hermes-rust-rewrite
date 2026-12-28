@@ -9,10 +9,13 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Artwork { Ascend, Cathedral, Forest, Angel, Sword, Throne, Lattice, Wing, Karborn, Vanilla }
+pub(super) enum Artwork { Ascend, Cathedral, Forest, Angel, Sword, Throne, Wing, Karborn, Vanilla, None }
 
 pub(super) const ARTWORKS: [Artwork; 10] = [Artwork::Ascend, Artwork::Cathedral, Artwork::Forest, Artwork::Angel, Artwork::Sword,
-    Artwork::Throne, Artwork::Lattice, Artwork::Wing, Artwork::Karborn, Artwork::Vanilla];
+    Artwork::Throne, Artwork::Wing, Artwork::Karborn, Artwork::Vanilla, Artwork::None];
+/// Launch rotation covers only visual artworks, skipping `Artwork::None`.
+const LAUNCH_ARTWORKS: [Artwork; 9] = [Artwork::Ascend, Artwork::Cathedral, Artwork::Forest, Artwork::Angel, Artwork::Sword,
+    Artwork::Throne, Artwork::Wing, Artwork::Karborn, Artwork::Vanilla];
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color { Color::from_rgb8(r, g, b) }
 /// The artworks' grounds (--portal-artwork-ground-*), flattened.
@@ -27,7 +30,11 @@ struct Placement { x: f32, y: f32, w: f32, h: f32, shift: f32, over: f32, ground
 impl Artwork {
     pub fn id(self) -> &'static str {
         match self { Self::Ascend => "ascend", Self::Cathedral => "cathedral", Self::Forest => "forest", Self::Angel => "angel", Self::Sword => "sword",
-            Self::Throne => "throne", Self::Lattice => "lattice", Self::Wing => "wing", Self::Karborn => "karborn", Self::Vanilla => "vanilla" }
+            Self::Throne => "throne", Self::Wing => "wing", Self::Karborn => "karborn", Self::Vanilla => "vanilla", Self::None => "none" }
+    }
+    pub fn label(self) -> &'static str {
+        match self { Self::Ascend => "Ascend", Self::Cathedral => "Cathedral", Self::Forest => "Forest", Self::Angel => "Angel", Self::Sword => "Sword",
+            Self::Throne => "Throne", Self::Wing => "Wing", Self::Karborn => "Karborn", Self::Vanilla => "Vanilla", Self::None => "No artwork" }
     }
     fn placement(self) -> Placement {
         let square = |y: f32| Placement { x: -5.0, y, w: 1280.0, h: 1280.0, shift: 0.0, over: 0.0, ground: GROUND_PHOTO };
@@ -38,7 +45,8 @@ impl Artwork {
             Self::Ascend => Placement { x: 10.21, y: -60.02, w: 1296.33, h: 990.11, shift: 151.73, over: 0.0, ground: GROUND_PHOTO },
             Self::Karborn => Placement { x: 45.02, y: -6.0, w: 1179.95, h: 882.0, shift: 0.0, over: 0.0, ground: GROUND_KARBORN },
             Self::Throne => square(-165.0),
-            Self::Cathedral | Self::Forest | Self::Sword | Self::Lattice => square(-205.0),
+            Self::Cathedral | Self::Forest | Self::Sword => square(-205.0),
+            Self::None => Placement { x: 0.0, y: 0.0, w: 0.0, h: 0.0, shift: 0.0, over: 0.0, ground: roles::NAVY_STAGE },
         }
     }
     pub fn ground(self) -> Color { self.placement().ground }
@@ -50,8 +58,8 @@ impl Artwork {
             Self::Ascend => include_bytes!("../assets/artwork/ascend.jpg"), Self::Cathedral => include_bytes!("../assets/artwork/cathedral.jpg"),
             Self::Forest => include_bytes!("../assets/artwork/forest.jpg"), Self::Angel => include_bytes!("../assets/artwork/angel.jpg"),
             Self::Sword => include_bytes!("../assets/artwork/sword.jpg"), Self::Throne => include_bytes!("../assets/artwork/throne.jpg"),
-            Self::Lattice => include_bytes!("../assets/artwork/lattice.jpg"), Self::Karborn => include_bytes!("../assets/artwork/karborn.jpg"),
-            Self::Wing | Self::Vanilla => return None,
+            Self::Karborn => include_bytes!("../assets/artwork/karborn.jpg"),
+            Self::Wing | Self::Vanilla | Self::None => return None,
         };
         Some(HANDLES[self as usize].get_or_init(|| image::Handle::from_bytes(bytes)).clone())
     }
@@ -66,27 +74,31 @@ impl Artwork {
     }
 }
 
-/// artworkForMode: light mode draws only Vanilla and Ascend (artwork.ts MODE_ARTWORKS).
+/// artworkForMode: light mode draws only Vanilla, Ascend, and No artwork.
 pub(super) fn for_mode(artwork: Artwork, dark: bool) -> Artwork {
-    if dark || matches!(artwork, Artwork::Vanilla | Artwork::Ascend) { artwork } else { Artwork::Vanilla }
+    if dark || matches!(artwork, Artwork::Vanilla | Artwork::Ascend | Artwork::None) { artwork } else { Artwork::Vanilla }
 }
 
 /// artworkForLaunch: the artwork after the previous launch's, remembered in the library.
+/// Skips `Artwork::None` so default launches always rotate through visual artworks.
 pub(super) fn for_launch(root: &Path) -> Artwork {
     let path = root.join("artwork.json");
     let previous = std::fs::read_to_string(&path).ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| v["artwork"].as_str().map(str::to_owned))
-        .and_then(|id| ARTWORKS.iter().position(|a| a.id() == id));
-    let next = ARTWORKS[previous.map_or(0, |i| (i + 1) % ARTWORKS.len())];
+        .and_then(|id| LAUNCH_ARTWORKS.iter().position(|a| a.id() == id));
+    let next = LAUNCH_ARTWORKS[previous.map_or(0, |i| (i + 1) % LAUNCH_ARTWORKS.len())];
     let _ = std::fs::write(&path, serde_json::json!({ "artwork": next.id() }).to_string());
     next
 }
 
 /// The ground and veil the layer paints for an artwork in a mode. Light always paints the canvas;
 /// dark keeps each artwork's own ground for the stock look and repaints it only once the user
-/// picks a background.
+/// picks a background. `Artwork::None` always paints the flat canvas with no veil.
 fn layer_fill(artwork: Artwork, dark: bool) -> (Color, f32) {
+    if artwork == Artwork::None {
+        return (ground(dark).canvas, 0.0);
+    }
     let mut place = artwork.placement();
     if !dark {
         place.ground = ground(false).canvas;
@@ -149,8 +161,8 @@ mod tests {
         let second = for_launch(dir.path());
         assert_eq!(first, Artwork::Ascend);
         assert_eq!(second, Artwork::Cathedral);
-        for _ in 0..8 { for_launch(dir.path()); }
-        assert_eq!(for_launch(dir.path()), Artwork::Ascend, "wraps after Vanilla");
+        for _ in 0..7 { assert_ne!(for_launch(dir.path()), Artwork::None); }
+        assert_eq!(for_launch(dir.path()), Artwork::Ascend, "wraps after Vanilla, skipping None");
     }
 }
 
@@ -394,11 +406,11 @@ pub(super) fn choose(root: &Path, choice: Choice) -> Result<(), String> {
     if let Some(classic) = choice.classic { choices.classic = classic; }
     std::fs::write(choices_path(root), serde_json::to_vec(&choices).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
-/// artworksFor(mode): light offers only Vanilla and Ascend.
-pub(super) fn artworks_for(dark: bool) -> Vec<Artwork> { ARTWORKS.into_iter().filter(|a| dark || matches!(a, Artwork::Vanilla | Artwork::Ascend)).collect() }
+/// artworksFor(mode): light offers Vanilla, Ascend, and No artwork.
+pub(super) fn artworks_for(dark: bool) -> Vec<Artwork> { ARTWORKS.into_iter().filter(|a| dark || matches!(a, Artwork::Vanilla | Artwork::Ascend | Artwork::None)).collect() }
 /// A small tile of the artwork for the chooser.
 pub(super) fn thumbnail<'a, M: 'a>(artwork: Artwork, dark: bool) -> Element<'a, M> {
-    let ground = if dark { artwork.ground() } else { ground(false).canvas };
+    let ground = if artwork == Artwork::None || !dark { ground(dark).canvas } else { artwork.ground() };
     let picture: Element<'a, M> = match (artwork.image(), artwork.vector()) {
         (Some(handle), _) => image(handle).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Cover).into(),
         (None, Some(handle)) => svg(handle).width(Length::Fill).height(Length::Fill).into(),
@@ -544,6 +556,16 @@ mod ground_tests {
         assert_eq!(saved.artwork.as_deref(), Some("ascend"), "the artwork is kept for the way back");
         choose(old.path(), Choice { classic: Some(false), ..Default::default() }).unwrap();
         assert_eq!(shell_artwork(old.path(), &load_choices(old.path())), Some(Artwork::Ascend));
+
+        // No artwork keeps the Current layout active and paints only the flat ground canvas.
+        choose(old.path(), Choice { artwork: Some(Artwork::None), classic: Some(false), ..Default::default() }).unwrap();
+        let saved = load_choices(old.path());
+        assert!(!saved.classic);
+        assert_eq!(saved.artwork.as_deref(), Some("none"));
+        assert_eq!(shell_artwork(old.path(), &saved), Some(Artwork::None));
+        assert_eq!(layer_fill(Artwork::None, true), (ground(true).canvas, 0.0));
+        assert_eq!(layer_fill(Artwork::None, false), (ground(false).canvas, 0.0));
+        assert_eq!(Artwork::None.label(), "No artwork");
 
         // A live preview overrides the shell accent until a saved choice replaces it.
         let preview = Color::from_rgb8(0xae, 0x77, 0xff);
@@ -805,10 +827,11 @@ mod ground_tests {
     }
 
     #[test]
-    fn for_mode_limits_light_to_the_two_light_artworks() {
-        // Light offers only Vanilla and Ascend; anything else falls back to Vanilla.
+    fn for_mode_limits_light_to_the_light_artworks_and_none() {
+        // Light offers Vanilla, Ascend, and No artwork; anything else falls back to Vanilla.
         assert_eq!(for_mode(Artwork::Ascend, false), Artwork::Ascend);
         assert_eq!(for_mode(Artwork::Vanilla, false), Artwork::Vanilla);
+        assert_eq!(for_mode(Artwork::None, false), Artwork::None);
         assert_eq!(for_mode(Artwork::Forest, false), Artwork::Vanilla, "a photo falls back in light");
         assert_eq!(for_mode(Artwork::Wing, false), Artwork::Vanilla, "even the vector wing");
         // Dark keeps whatever was chosen.
@@ -817,11 +840,11 @@ mod ground_tests {
         }
         // The chooser's list agrees with the fallback.
         let light = artworks_for(false);
-        assert_eq!(light, [Artwork::Ascend, Artwork::Vanilla], "in the chooser's order");
+        assert_eq!(light, [Artwork::Ascend, Artwork::Vanilla, Artwork::None], "in the chooser's order");
         for artwork in ARTWORKS {
             assert_eq!(light.contains(&artwork), for_mode(artwork, false) == artwork, "{} is offered but not shown", artwork.id());
         }
-        assert_eq!(artworks_for(true), ARTWORKS, "dark offers every artwork in launch order");
+        assert_eq!(artworks_for(true), ARTWORKS, "dark offers every artwork including None");
     }
 
     fn ground_of(hexcode: &str) -> Ground { Ground::Custom(parse_hex(hexcode).unwrap()) }
