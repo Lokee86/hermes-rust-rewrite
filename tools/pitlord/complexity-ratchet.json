@@ -22,7 +22,7 @@
     "crates/desktop/src/lib.rs#fmt": 175,
     "crates/desktop/src/lib.rs#tab_action": 55,
     "crates/desktop/src/lib.rs#update_message": 509,
-    "crates/desktop/src/local_gateway.rs#update": 44,
+    "crates/desktop/src/local_gateway.rs#update": 41,
     "crates/desktop/src/messaging.rs#update": 94,
     "crates/desktop/src/models.rs#model_rows": 29,
     "crates/desktop/src/models.rs#models_update": 96,

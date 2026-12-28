@@ -291,7 +291,7 @@ async fn check_owner_enrollment(http_url: &str, token: &str) -> Result<(), Strin
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| mercury_engine::redacted_request_error("Could not check owner enrollment", e, &[token]).to_string())?;
+        .map_err(|e| mercury_engine::redacted_request_error("Could not check owner enrollment", e.without_url(), &[token]).to_string())?;
     if !response.status().is_success() {
         return Err(crate::tr_format!(
             "Could not check owner enrollment ({}).",
@@ -303,7 +303,7 @@ async fn check_owner_enrollment(http_url: &str, token: &str) -> Result<(), Strin
     let status: Value = response
         .json()
         .await
-        .map_err(|e| mercury_engine::redacted_request_error("Invalid owner enrollment response", e, &[token]).to_string())?;
+        .map_err(|e| mercury_engine::redacted_request_error("Invalid owner enrollment response", e.without_url(), &[token]).to_string())?;
     if status["oauth_owner_enrolled"] == true {
         return Err(tr("An OAuth owner is already enrolled.").into());
     }
@@ -487,6 +487,8 @@ mod enrollment_tests {
         if let Some(target) = std::env::var_os("MERCURY_NO_PROXY_TARGET") {
             let target = target.to_string_lossy().into_owned();
             check_owner_enrollment(&target, "local-owner-bearer-555").await.unwrap();
+            let enrolled = check_owner_enrollment(&target, "local-owner-bearer-555").await.unwrap_err();
+            assert_eq!(enrolled, tr("An OAuth owner is already enrolled."));
             let err = check_owner_enrollment("http://127.0.0.1:1/local-owner-bearer-555", "local-owner-bearer-555")
                 .await
                 .unwrap_err();
@@ -503,8 +505,8 @@ mod enrollment_tests {
                 let hits = direct_hits_clone.clone();
                 async move {
                     assert_eq!(headers["authorization"], "Bearer local-owner-bearer-555");
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    Json(json!({"oauth_owner_enrolled": false}))
+                    let enrolled = hits.fetch_add(1, Ordering::SeqCst) > 0;
+                    Json(json!({"oauth_owner_enrolled": enrolled}))
                 }
             }),
         );
@@ -549,7 +551,7 @@ mod enrollment_tests {
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
-        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 2);
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
     }
 }

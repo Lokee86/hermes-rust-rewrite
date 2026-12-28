@@ -261,14 +261,14 @@ async fn provider_json<T: serde::de::DeserializeOwned>(
     let mut response = request
         .send()
         .await
-        .map_err(|error| mercury_engine::redacted_request_error(context, error, secrets))?
+        .map_err(|error| mercury_engine::redacted_request_error(context, error.without_url(), secrets))?
         .error_for_status()
-        .map_err(|error| mercury_engine::redacted_request_error(context, error, secrets))?;
+        .map_err(|error| mercury_engine::redacted_request_error(context, error.without_url(), secrets))?;
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| mercury_engine::redacted_request_error(context, error, secrets))?
+        .map_err(|error| mercury_engine::redacted_request_error(context, error.without_url(), secrets))?
     {
         ensure!(
             body.len() + chunk.len() <= 128 * 1024,
@@ -276,8 +276,8 @@ async fn provider_json<T: serde::de::DeserializeOwned>(
         );
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body)
-        .map_err(|error| mercury_engine::redacted_request_error(context, error, secrets))
+    // Typed JSON errors can quote a response value that was never in the request.
+    serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("{context}: invalid provider response"))
 }
 
 fn valid_subject(value: &str) -> bool {

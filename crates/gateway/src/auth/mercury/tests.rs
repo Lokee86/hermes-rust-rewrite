@@ -1074,6 +1074,19 @@ async fn google_oauth_client_bypasses_environment_proxies_and_redacts_errors() {
         let text = format!("{err:#}");
         assert!(text.contains("Google token exchange failed"), "{text}");
         assert!(!text.contains("secret-auth-code-999"), "{text}");
+
+        // A malformed provider reply may echo a value unknown to the client.
+        let err = provider_json::<IdToken>(
+            provider.client.get(format!("{target}/invalid")),
+            "Google token exchange failed",
+            &[],
+        )
+        .await
+        .err()
+        .expect("a string cannot be a token object");
+        let message = format!("{err:#}");
+        assert!(message.contains("Google token exchange failed"));
+        assert!(!message.contains("fixture-private-value"), "response value in parse error");
         return;
     }
 
@@ -1090,6 +1103,7 @@ async fn google_oauth_client_bypasses_environment_proxies_and_redacts_errors() {
                 "direct"
             }
         }))
+        .route("/invalid", get(|| async { axum::Json("fixture-private-value") }))
         .route("/fail", get(|| async { StatusCode::BAD_REQUEST }));
     let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_base = format!("http://{}", target_listener.local_addr().unwrap());
