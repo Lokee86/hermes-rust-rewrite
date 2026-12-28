@@ -18,7 +18,7 @@
     "crates/desktop/src/connections/mod.rs#view": 46,
     "crates/desktop/src/files.rs#update": 29,
     "crates/desktop/src/gateway_oauth.rs#mercury_sign_in_with": 29,
-    "crates/desktop/src/lib.rs#dispatch_keyboard": 58,
+    "crates/desktop/src/lib.rs#dispatch_keyboard": 53,
     "crates/desktop/src/lib.rs#fmt": 175,
     "crates/desktop/src/lib.rs#tab_action": 55,
     "crates/desktop/src/lib.rs#update_message": 507,

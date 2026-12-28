@@ -167,6 +167,8 @@ When a turn reaches a tool requiring approval, Mercury shows **Approval required
 | Insert a newline | Shift+Enter | Shift+Return |
 | Queue a message while a turn runs | Ctrl+Enter | Command+Return |
 | Send now, replacing the running reply (attachments included) | Alt+Enter | Option+Return |
+| Allow the single pending tool call | Ctrl+Alt+Enter | Command+Option+Return |
+| Deny the single pending tool call | Ctrl+Alt+Backspace | Command+Option+Delete |
 | Open a new session | Ctrl+N | Command+N |
 | Open the model picker | Ctrl+Shift+M | Command+Shift+M |
 | Open the command palette | Ctrl+K or Ctrl+P | Command+K or Command+P |
@@ -176,7 +178,7 @@ When a turn reaches a tool requiring approval, Mercury shows **Approval required
 
 To attach a file from a chat, open the command palette, type **Attach file**, and press Enter. Choose a file in the system dialog or press Esc to cancel. Your draft stays in the composer.
 
-When a single **Approval required** card appears, read the tool and its arguments. Open the command palette and type the full action name, **Deny** or **Allow once**. Check the tool name beside the highlighted action and press Enter. Esc leaves the request pending. After a reconnect or a change of request, reopen the palette to review the current card. If several cards are pending, use the buttons on each card.
+When a single **Approval required** card appears, read the tool and its arguments. Choose **Allow once** or **Deny**, press Ctrl+Alt+Enter or Command+Option+Return to allow, or press Ctrl+Alt+Backspace or Command+Option+Delete to deny. The shortcuts act only on the single pending card in the selected chat; if several cards are pending, use the buttons on each card. You can also open the command palette and type the full action name, **Deny** or **Allow once**. Check the tool name beside the highlighted action and press Enter. Esc leaves the request pending. After a reconnect or a change of request, reopen the palette to review the current card.
 
 On a settings page, press Tab to move to the next text field and Shift+Tab to go back. The page scrolls to keep the field in view, and moving past the last field returns to the first. Fields you cannot edit while a reply is running are skipped. Buttons, switches and menus are not part of this order yet.
 
