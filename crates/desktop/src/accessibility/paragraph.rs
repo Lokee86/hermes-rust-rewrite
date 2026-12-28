@@ -173,3 +173,86 @@ impl<M, F: Fn(&mut dyn Operation, Rectangle)> Widget<M, Theme, Renderer> for Ann
             .overlay(tree, layout, renderer, viewport, translation)
     }
 }
+
+#[cfg(test)]
+#[test]
+fn annotations_preserve_paint_pointer_clicks_and_tooltips() {
+    use iced::advanced::renderer::Headless;
+    use iced::widget::{button, text, tooltip};
+    use iced_runtime::{
+        UserInterface,
+        user_interface::{Cache, State},
+    };
+    let render = |annotated: bool, hover: bool| {
+        let mut renderer = iced::futures::executor::block_on(Renderer::new(
+            crate::appearance::UI_FONT,
+            16.into(),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let inner: Element<'_, ()> = tooltip(
+            button(text("Open")).on_press(()),
+            text("Destination"),
+            tooltip::Position::Right,
+        )
+        .into();
+        let content = if annotated {
+            Element::new(Annotated(inner, |_: &mut dyn Operation, _: Rectangle| {}))
+        } else {
+            inner
+        };
+        let mut ui =
+            UserInterface::build(content, Size::new(300., 90.), Cache::new(), &mut renderer);
+        let cursor = if hover {
+            mouse::Cursor::Available(iced::Point::new(10., 12.))
+        } else {
+            mouse::Cursor::Unavailable
+        };
+        let mut messages = Vec::new();
+        let events = [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ];
+        let (state, _) = ui.update(
+            &events,
+            cursor,
+            &mut renderer,
+            &mut iced_core::clipboard::Null,
+            &mut messages,
+        );
+        if hover {
+            assert_eq!(messages, [()]);
+            assert!(matches!(
+                state,
+                State::Updated {
+                    mouse_interaction: mouse::Interaction::Pointer,
+                    ..
+                }
+            ));
+        }
+        ui.draw(
+            &mut renderer,
+            &Theme::Dark,
+            &renderer::Style::default(),
+            cursor,
+        );
+        renderer.screenshot(Size::new(300, 90), 1., iced::Color::BLACK)
+    };
+    for hover in [false, true] {
+        assert!(render(true, hover) == render(false, hover));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn each_caption_in_a_reply_has_its_own_stable_position() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        super::native::simulate_reader();
+        let reply = Reply::new(Some("chat"), 1, 2);
+        for index in 0..3 {
+            let _: Element<'_, ()> =
+                reply.caption(iced::widget::Space::new().into(), None, String::new);
+            assert_eq!(reply.next.get(), index + 1);
+        }
+    });
+}

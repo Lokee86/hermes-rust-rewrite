@@ -124,6 +124,7 @@ fn commands_announce_matching_actions_without_exposing_the_covered_editor() {
     isolated_ui_test(|| {
         let mut app = chat();
         let initial = window(&app, COMPOSER_ID);
+        assert_eq!(initial.focus, accesskit::NodeId(2));
         assert_eq!(focused(&initial).role(), Role::MultilineTextInput);
         assert_eq!(focused(&initial).value(), Some("深蓝色 draft"));
         assert_eq!(
@@ -136,6 +137,7 @@ fn commands_announce_matching_actions_without_exposing_the_covered_editor() {
             "attach file".into(),
         )));
         let palette = window(&app, commands::INPUT_ID);
+        assert_eq!(palette.focus, accesskit::NodeId(4));
         assert_eq!(focused(&palette).role(), Role::TextInput);
         assert_eq!(focused(&palette).value(), Some("attach file"));
         assert!(announced(&palette, tr("Attach file…")));
@@ -145,6 +147,35 @@ fn commands_announce_matching_actions_without_exposing_the_covered_editor() {
             focused(&window(&app, COMPOSER_ID)).value(),
             Some("深蓝色 draft")
         );
+    });
+}
+
+#[test]
+fn fresh_portal_composer_keeps_the_editor_inside_the_card_gutters() {
+    isolated_ui_test(|| {
+        let mut app = chat();
+        app.artwork = Some(crate::shell_art::Artwork::Ascend);
+        let tree = window(&app, COMPOSER_ID);
+        let width = focused(&tree).bounds().unwrap().width() / 1.5;
+        let card = f64::from(crate::portal_shell::COMPOSER_WIDTH);
+        assert!(
+            (card - 32.0..=card).contains(&width),
+            "editor width {width}"
+        );
+    });
+}
+
+#[test]
+fn the_reasoning_menu_hides_the_composer_only_while_open_in_chat() {
+    isolated_ui_test(|| {
+        let mut app = chat();
+        let visible =
+            |app: &Mercury| format!("{:?}", window(app, COMPOSER_ID)).contains("深蓝色 draft");
+        assert!(visible(&app));
+        app.reasoning.anchor = Some(iced::Rectangle::default());
+        assert!(!visible(&app));
+        app.reasoning.anchor = None;
+        assert!(visible(&app));
     });
 }
 
@@ -678,6 +709,21 @@ fn reader_only_observes_pointer_and_window_changes_while_active() {
             &moved,
             Status::Ignored
         ));
+        let id = window::Id::unique();
+        for (event, expected) in [
+            (window::Event::Focused, true),
+            (window::Event::Unfocused, false),
+        ] {
+            assert!(matches!(
+                crate::window_input_event(Event::Window(event), Status::Ignored, id),
+                Some(Message::WindowInput(w, crate::window_keys::Input::Focus(focused))) if w == id && focused == expected
+            ));
+        }
+        assert!(crate::window_input_event(moved.clone(), Status::Ignored, id).is_none());
+        assert!(matches!(
+            crate::window_input_event(moved, Status::Captured, id),
+            Some(Message::WindowInput(w, crate::window_keys::Input::Viewport)) if w == id
+        ));
     });
 }
 
@@ -1078,6 +1124,7 @@ fn secondary_viewport_events_do_not_invalidate_the_main_window_read() {
     isolated_ui_test(|| {
         let mut app = chat();
         let main = app.webview.window.unwrap();
+        assert!(iced_runtime::task::into_stream(app.read_surface::<()>(main)).is_none());
         let before = accessibility::revision();
         let _ = app.update_synced(Message::WindowInput(
             iced::window::Id::unique(),

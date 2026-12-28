@@ -263,7 +263,7 @@ impl Mercury {
         let page = if self.webview.window == Some(window) {
             accessibility::fields(page, || (self.appearance.preferences.ui_scale as f32 / 100.0, self.reader_fields()))
         } else { page };
-        let frame = container(page).width(Fill).height(Fill).style(move |_| container::Style { background: Some(p.background.into()), ..Default::default() });
+        let frame = container(page).width(Fill).height(Fill).style(move |_| container::background(p.background));
         if self.webview.window == Some(window) { frame.id(accessibility::MAIN).into() } else { frame.into() }
     }
     pub(super) fn has_local_jobs(&self) -> bool {
@@ -396,9 +396,9 @@ impl Mercury {
                 Screen::Workspaces => self.workspaces(), _ => self.about(),
             };
             let scrim = self.reveal.scrim(0.22);
-            layers = layers.push(container(Space::new().width(Fill).height(Fill)).style(move |_| container::Style {
-                background: Some(Color { a: scrim, ..Color::BLACK }.into()), ..Default::default()
-            })).push(container(self.reveal.surface(card, p.background, 8.0)).id(accessibility::FRONT).width(Fill).height(Fill)
+            layers = layers.push(container(Space::new().width(Fill).height(Fill))
+                .style(move |_| container::background(Color::BLACK.scale_alpha(scrim))))
+                .push(container(self.reveal.surface(card, p.background, 8.0)).id(accessibility::FRONT).width(Fill).height(Fill)
                 .padding(Padding { top: 32.0 + self.reveal.rise(), right: 46.0, bottom: 46.0 - self.reveal.rise(), left: 46.0 }));
         } else if self.layout_menu {
             let menu = container(column![text(tr("Layout")).size(12).font(medium()),
@@ -419,7 +419,8 @@ impl Mercury {
         if self.commands.is_open() { layers = layers.push(accessibility::foreground(self.commands.view(self.dark, portal).map(Message::Commands))); }
         if self.models.picker {
             let scrim = self.reveal.scrim(0.22);
-            layers=layers.push(container(Space::new().width(Fill).height(Fill)).style(move |_|container::Style {background:Some(Color {a:scrim,..Color::BLACK}.into()),..Default::default()}))
+            layers = layers.push(container(Space::new().width(Fill).height(Fill))
+                .style(move |_| container::background(Color::BLACK.scale_alpha(scrim))))
                 .push(container(self.reveal.surface(models::picker(self), p.background, 8.0)).id(accessibility::FRONT).width(Fill).height(Fill).center_x(Fill).center_y(Fill)
                     .padding(Padding { top: 24.0 + 2.0 * self.reveal.rise(), right: 24.0, bottom: 24.0, left: 24.0 }));
         }

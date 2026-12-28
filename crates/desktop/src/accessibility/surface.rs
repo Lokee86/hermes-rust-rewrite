@@ -180,9 +180,10 @@ impl Read {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hasher = DefaultHasher::new();
         (self.dialog, role as u8, key).hash(&mut hasher);
-        let mut id = NodeId(hasher.finish() | (1 << 63));
+        const LABEL_BIT: u64 = 1 << 63;
+        let mut id = NodeId(hasher.finish() | LABEL_BIT);
         while !self.used.insert(id) {
-            id.0 = id.0.wrapping_add(1) | (1 << 63);
+            id.0 = id.0.wrapping_add(1) | LABEL_BIT;
         }
         id
     }
@@ -426,4 +427,76 @@ impl Operation for Read {
         }
         Outcome::None
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scrolling_clips_both_axes_before_converting_to_physical_pixels() {
+    let mut read = Read::new(window::Id::unique(), 1.5, Point::ORIGIN, None);
+    read.view.scroll = Vector::new(7.0, 11.0);
+    read.view.clip = Some(Rectangle::new(
+        Point::new(4.0, 5.0),
+        iced::Size::new(20.0, 10.0),
+    ));
+    let bounds = Rectangle::new(Point::new(9.0, 17.0), iced::Size::new(14.0, 18.0));
+    read.text(None, bounds, "scroll");
+    assert_eq!(
+        read.nodes[0].1.bounds(),
+        Some(Rect::new(6.0, 9.0, 24.0, 22.5))
+    );
+    read.text(
+        None,
+        Rectangle::new(Point::ORIGIN, iced::Size::new(3.0, 2.0)),
+        "outside",
+    );
+    assert_eq!(read.nodes.len(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn widget_labels_keep_their_identity_and_collisions_stay_in_the_label_range() {
+    let bounds = Rectangle::with_size(iced::Size::new(100.0, 40.0));
+    let render = |label: &str| {
+        let mut read = Read::new(window::Id::unique(), 1.0, Point::ORIGIN, None);
+        read.view.clip = Some(bounds);
+        let id = Id::new("named-label");
+        read.text(Some(&id), bounds, label);
+        read.text(Some(&id), bounds, label);
+        read.text(None, bounds, label);
+        read.nodes.iter().map(|(id, _)| id.0).collect::<Vec<_>>()
+    };
+    let first = render("first");
+    let second = render("second");
+    assert_eq!(first[..2], second[..2]);
+    assert_ne!(first[2], second[2]);
+    assert_eq!(first[1], first[0] + 1);
+    assert!(first.iter().all(|id| id.leading_ones() > 0));
+    let mut read = Read::new(window::Id::unique(), 1.0, Point::ORIGIN, None);
+    for key in 0..64 {
+        assert_ne!(read.unique_id(Role::Heading, key).0 >> 63, 0);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn announcements_and_shared_labels_stop_at_their_own_fields() {
+    let mut read = Read::new(window::Id::unique(), 1.0, Point::ORIGIN, None);
+    let bounds = Rectangle::new(Point::ORIGIN, iced::Size::new(100.0, 40.0));
+    read.container(Some(&Id::new(STATUS)), bounds);
+    assert_eq!(read.next_live, None);
+    read.view.clip = Some(bounds);
+    read.announce = Some(ATTACHMENT);
+    read.text(None, bounds, "report.txt");
+    assert!(read.preceding_label.is_none());
+    read.text(Some(&Id::new(HEADING)), bounds, "Settings");
+    assert!(read.preceding_label.is_none());
+    let shared = InputLabel::Shared(NodeId(42));
+    assert_eq!(
+        read.input_label(shared, (Some(&Id::new("name")), None)),
+        None
+    );
+    assert_eq!(
+        read.input_label(InputLabel::Shared(NodeId(42)), (None, Some(1))),
+        Some(NodeId(42))
+    );
 }

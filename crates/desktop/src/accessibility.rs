@@ -38,14 +38,29 @@ fn while_connected<T: Send + 'static>(connection: u64, task: Task<T>) -> Task<T>
     })
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn physical_origin(position: Option<iced::Point>, dpi: f32) -> iced::Point {
+    let p = position.unwrap_or_default();
+    iced::Point::new(p.x * dpi, p.y * dpi)
+}
+
+#[cfg(test)]
+#[test]
+fn screen_position_scales_on_both_axes() {
+    use iced::Point;
+    assert_eq!(
+        physical_origin(Some(Point::new(-40., 6.)), 1.5),
+        Point::new(-60., 9.)
+    );
+    assert_eq!(physical_origin(None, 1.5), Point::ORIGIN);
+}
+
 pub(super) fn read<M: Send + 'static>(id: window::Id) -> Task<M> {
     let connection = native::connection();
     while_connected(connection, window::scale_factor(id)).then(move |dpi| {
         #[cfg(target_os = "linux")]
-        let origin = while_connected(connection, window::position(id)).map(move |p| {
-            let p = p.unwrap_or_default();
-            iced::Point::new(p.x * dpi, p.y * dpi)
-        });
+        let origin =
+            while_connected(connection, window::position(id)).map(move |p| physical_origin(p, dpi));
         #[cfg(not(target_os = "linux"))]
         let origin = Task::done(iced::Point::ORIGIN);
         origin.then(move |origin| {

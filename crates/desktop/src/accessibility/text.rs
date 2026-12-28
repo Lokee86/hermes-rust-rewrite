@@ -88,6 +88,11 @@ mod tests {
             if value == long {
                 assert_eq!(runs[0].1.next_on_line(), Some(runs[1].0));
                 assert_eq!(runs[1].1.previous_on_line(), Some(runs[0].0));
+                assert_eq!(runs[0].1.previous_on_line(), None);
+                for (_, run) in &runs[1..4] {
+                    assert_eq!(run.next_on_line(), None, "a hard break ends the line");
+                }
+                assert_eq!(runs[2].1.previous_on_line(), None);
                 assert_eq!(runs[1].1.word_starts(), &[1]);
                 assert_eq!(runs[1].1.character_lengths().last(), Some(&2));
                 assert_eq!(runs[2].1.character_lengths(), &[3, 3, 1, 3, 1, 18, 1]);

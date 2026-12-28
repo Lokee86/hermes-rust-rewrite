@@ -86,9 +86,21 @@ impl ActionHandler for ReadOnly {
     fn do_action(&mut self, _: ActionRequest) {}
 }
 
+#[cfg(target_os = "macos")]
+use accesskit_macos::QueuedEvents;
+#[cfg(target_os = "windows")]
+use accesskit_windows::QueuedEvents;
+#[cfg(target_os = "linux")]
+type QueuedEvents = ();
+
+enum Change {
+    Focus(bool),
+    Tree(TreeUpdate, Option<accesskit::Rect>, u64),
+}
+
 struct Session {
     id: window::Id,
-    adapter: Adapter,
+    send: Box<dyn FnMut(Change) -> Option<QueuedEvents>>,
     wake: Wake,
 }
 
@@ -96,35 +108,38 @@ thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
-#[cfg(target_os = "windows")]
 fn adapter(window: &dyn window::Window, wake: Wake) -> Option<Adapter> {
-    let raw_window_handle::RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw()
-    else {
-        return None;
-    };
-    let hwnd = accesskit_windows::HWND(handle.hwnd.get() as *mut _);
-    // AccessKit's SubclassingAdapter::new panics if the HWND is already visible.
-    // Install before set_mode, and retain the adapter across subsequent shows.
-    // SAFETY: window::run supplies the live main window on its owner thread.
-    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd.0) } != 0 {
-        return None;
+    #[cfg(target_os = "windows")]
+    {
+        let raw_window_handle::RawWindowHandle::Win32(handle) =
+            window.window_handle().ok()?.as_raw()
+        else {
+            return None;
+        };
+        let hwnd = accesskit_windows::HWND(handle.hwnd.get() as *mut _);
+        // AccessKit's SubclassingAdapter::new panics if the HWND is already visible.
+        // Install before set_mode, and retain the adapter across subsequent shows.
+        // SAFETY: window::run supplies the live main window on its owner thread.
+        match unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd.0) } {
+            0 => Some(Adapter::new(hwnd, wake, ReadOnly)),
+            _ => None,
+        }
     }
-    Some(Adapter::new(hwnd, wake, ReadOnly))
-}
-
-#[cfg(target_os = "macos")]
-fn adapter(window: &dyn window::Window, wake: Wake) -> Option<Adapter> {
-    let raw_window_handle::RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw()
-    else {
-        return None;
-    };
-    // SAFETY: iced passes the view on the main thread before it is shown. The adapter retains it.
-    Some(unsafe { Adapter::new(handle.ns_view.as_ptr(), wake, ReadOnly) })
-}
-
-#[cfg(target_os = "linux")]
-fn adapter(_: &dyn window::Window, wake: Wake) -> Option<Adapter> {
-    Some(Adapter::new(wake.clone(), ReadOnly, wake))
+    #[cfg(target_os = "macos")]
+    {
+        let raw_window_handle::RawWindowHandle::AppKit(handle) =
+            window.window_handle().ok()?.as_raw()
+        else {
+            return None;
+        };
+        // SAFETY: iced passes the view on the main thread before it is shown. The adapter retains it.
+        Some(unsafe { Adapter::new(handle.ns_view.as_ptr(), wake, ReadOnly) })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = window;
+        Some(Adapter::new(wake.clone(), ReadOnly, wake))
+    }
 }
 
 pub(crate) fn open<M: Send + 'static>(
@@ -140,8 +155,43 @@ pub(crate) fn open<M: Send + 'static>(
     let install = open.then(move |id| {
         let wake = wake.clone();
         window::run(id, move |w| {
-            if let Some(adapter) = adapter(w, wake.clone()) {
-                SESSION.set(Some(Session { id, adapter, wake }));
+            if let Some(mut adapter) = adapter(w, wake.clone()) {
+                let send = Box::new(move |change| match change {
+                    Change::Focus(focused) => {
+                        #[cfg(target_os = "windows")]
+                        {
+                            // SubclassingAdapter handles native focus events.
+                            let _ = focused;
+                            None
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            adapter.update_view_focus_state(focused)
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            adapter.update_window_focus_state(focused);
+                            None
+                        }
+                    }
+                    Change::Tree(tree, bounds, revision) => {
+                        let update = update_for_reader(revision, tree);
+                        #[cfg(target_os = "linux")]
+                        {
+                            if let Some(rect) = bounds {
+                                adapter.set_root_window_bounds(rect, rect);
+                            }
+                            adapter.update_if_active(update);
+                            None
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = bounds;
+                            adapter.update_if_active(update)
+                        }
+                    }
+                });
+                SESSION.set(Some(Session { id, send, wake }));
             }
         })
         .then(move |_| window::set_mode(id, window::Mode::Windowed).chain(Task::done(ready(id))))
@@ -191,24 +241,22 @@ pub(crate) fn active(id: window::Id) -> bool {
     SESSION.with_borrow(|slot| slot.as_ref().is_some_and(|s| s.id == id && reading()))
 }
 
-pub(crate) fn focus(id: window::Id, focused: bool) {
-    #[cfg(target_os = "windows")]
-    let _ = (id, focused); // SubclassingAdapter handles native focus events.
-    #[cfg(target_os = "macos")]
-    if let Some(events) = SESSION.with_borrow_mut(|slot| {
-        slot.as_mut()
-            .filter(|s| s.id == id)?
-            .adapter
-            .update_view_focus_state(focused)
-    }) {
+fn send(id: window::Id, change: Change) {
+    let events = SESSION.with_borrow_mut(|slot| {
+        let session = slot.as_mut().filter(|s| s.id == id)?;
+        (session.send)(change)
+    });
+    // Raising events can re-enter the window procedure. Release the borrow first.
+    #[cfg(not(target_os = "linux"))]
+    if let Some(events) = events {
         events.raise();
     }
     #[cfg(target_os = "linux")]
-    SESSION.with_borrow_mut(|slot| {
-        if let Some(session) = slot.as_mut().filter(|s| s.id == id) {
-            session.adapter.update_window_focus_state(focused);
-        }
-    });
+    let _ = events;
+}
+
+pub(crate) fn focus(id: window::Id, focused: bool) {
+    send(id, Change::Focus(focused));
 }
 
 // AT-SPI may reactivate between building a snapshot and acquiring the
@@ -230,33 +278,17 @@ pub(crate) fn update_for_reader(
 }
 
 pub(super) fn present(id: window::Id, tree: TreeUpdate, origin: iced::Point, revision: u64) {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        let _ = origin;
-        let events = SESSION.with_borrow_mut(|slot| {
-            slot.as_mut()
-                .filter(|s| s.id == id)?
-                .adapter
-                .update_if_active(update_for_reader(revision, tree))
-        });
-        // Raising events can re-enter the window procedure. Release both mutable borrows first.
-        if let Some(events) = events {
-            events.raise();
-        }
-    }
-    #[cfg(target_os = "linux")]
-    SESSION.with_borrow_mut(|slot| {
-        if let Some(session) = slot.as_mut().filter(|s| s.id == id) {
-            if let Some(rect) = tree.nodes.first().and_then(|(_, n)| n.bounds()) {
-                let rect = rect + accesskit::Vec2::new(origin.x as f64, origin.y as f64);
-                session.adapter.set_root_window_bounds(rect, rect);
-            }
-            session
-                .adapter
-                .update_if_active(update_for_reader(revision, tree));
-        }
-    });
+    let bounds = tree
+        .nodes
+        .first()
+        .and_then(|(_, n)| n.bounds())
+        .map(|rect| rect + accesskit::Vec2::new(origin.x as f64, origin.y as f64));
+    send(id, Change::Tree(tree, bounds, revision));
 }
+
+#[cfg(test)]
+#[path = "native_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
