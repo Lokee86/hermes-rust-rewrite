@@ -106,6 +106,10 @@ pub(crate) async fn lock(path: &Path) -> Result<File> {
     let parent = path.parent().context("Missing OAuth store directory")?;
     std::fs::create_dir_all(parent)?;
     let file = File::options().read(true).write(true).create(true).truncate(false).open(path.with_extension("lock"))?;
+    acquire_lock(file).await
+}
+
+async fn acquire_lock(file: File) -> Result<File> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match file.try_lock_exclusive() {
@@ -244,6 +248,7 @@ async fn renew_token(prev: Tokens) -> Result<Tokens> {
 #[derive(Clone)]
 struct LoginTarget {
     path: PathBuf,
+    profile: std::sync::Arc<same_file::Handle>,
     grant: Option<String>,
     stored: Option<[u8; 32]>,
     disconnected: Option<[u8; 32]>,
@@ -262,11 +267,13 @@ impl LoginTarget {
         let stored = file_revision(&path)?;
         let grant = read_own(&path).ok().flatten().map(|token| token.grant());
         let disconnected = file_revision(&path.with_file_name("portal-disconnected"))?;
-        Ok(Self { path, grant, stored, disconnected })
+        let parent = path.parent().context("Missing Portal sign-in directory")?;
+        let profile = std::sync::Arc::new(same_file::Handle::from_path(parent)?);
+        Ok(Self { path, profile, grant, stored, disconnected })
     }
 
     fn matches(&self, current: &Self) -> bool {
-        self.disconnected == current.disconnected && match (&self.grant, &current.grant) {
+        self.profile == current.profile && self.disconnected == current.disconnected && match (&self.grant, &current.grant) {
             (Some(before), Some(now)) => before == now,
             _ => self.stored == current.stored,
         }
@@ -316,7 +323,10 @@ impl DeviceLogin {
     async fn complete(&self, body: &Value) -> Result<()> {
         let token = decode(body, None)?;
         let path = &self.target.path;
-        let _guard = lock(path).await?;
+        // Only capture may create the store. A delayed reply cannot recreate a moved profile.
+        let file = File::options().read(true).write(true).open(path.with_extension("lock"))
+            .context("Portal profile changed. Start sign-in again.")?;
+        let _guard = acquire_lock(file).await?;
         let current = LoginTarget::read(path.clone())?;
         ensure!(self.target.matches(&current), "Portal sign-in changed. Start sign-in again.");
         save(path, &token)?;
@@ -508,6 +518,23 @@ mod tests {
     fn login_reply(access: &str) -> Value {
         json!({"access_token": access, "refresh_token": "fixture-refresh",
             "expires_in": 3600, "scope": SCOPE, "inference_base_url": INFERENCE})
+    }
+
+    #[tokio::test]
+    async fn a_device_login_cannot_recreate_or_take_over_a_replaced_profile() {
+        let Some(root) = login_fixture("a_device_login_cannot_recreate_or_take_over_a_replaced_profile") else { return };
+        let origin = root.join("origin");
+        let path = origin.join("portal-oauth.json");
+        let login = pending_login(path.clone()).await;
+        std::fs::rename(&origin, root.join("renamed")).unwrap();
+        assert!(login.complete(&login_reply("late")).await.is_err());
+        assert!(!origin.exists());
+
+        std::fs::create_dir(&origin).unwrap();
+        let replacement = pending_login(path.clone()).await;
+        assert!(login.complete(&login_reply("late")).await.is_err());
+        assert!(!path.exists());
+        replacement.complete(&login_reply("new")).await.unwrap();
     }
 
     async fn pending_login(path: PathBuf) -> DeviceLogin {
