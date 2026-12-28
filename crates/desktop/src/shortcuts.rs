@@ -44,6 +44,7 @@ pub enum Action {
     FlipPanes,
     Shortcuts,
     Hud,
+    ZoomIn, ZoomOut, ZoomReset,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Category {
@@ -210,6 +211,9 @@ const ACTIONS: &[Spec] = &[
         View,
         &["mod+/"]
     ),
+    spec!(ZoomIn, "view.zoomIn", "Zoom in", View, &["mod+=", "mod+shift+="]),
+    spec!(ZoomOut, "view.zoomOut", "Zoom out", View, &["mod+-"]),
+    spec!(ZoomReset, "view.zoomReset", "Reset zoom", View, &["mod+0"]),
 ];
 
 #[derive(Clone)]
@@ -1062,4 +1066,72 @@ mod persistence_tests {
             assert_eq!(fs::read(&path).unwrap(), bytes);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn zoom_shortcuts_step_the_ui_scale_and_stop_at_both_ends() {
+    use crate::interaction_tests::isolated_ui_test;
+    use iced::keyboard::{Key, Location, Modifiers, key::{Code, Physical}};
+    let press = |character: &str, code: Code, modifiers: Modifiers| keyboard::Event::KeyPressed {
+        key: Key::Character(character.into()),
+        modified_key: Key::Character(character.into()),
+        physical_key: Physical::Code(code),
+        location: Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    };
+    let bindings = Bindings::default();
+    for (event, action) in [
+        (press("=", Code::Equal, Modifiers::COMMAND), Action::ZoomIn),
+        (press("+", Code::Equal, Modifiers::COMMAND | Modifiers::SHIFT), Action::ZoomIn),
+        (press("-", Code::Minus, Modifiers::COMMAND), Action::ZoomOut),
+        (press("0", Code::Digit0, Modifiers::COMMAND), Action::ZoomReset),
+    ] {
+        assert_eq!(bindings.action_for_event(&event, true), Some(action), "{event:?}");
+    }
+    for character in ["=", "-", "0"] {
+        let code = match character {
+            "=" => Code::Equal,
+            "-" => Code::Minus,
+            _ => Code::Digit0,
+        };
+        assert_eq!(
+            bindings.action_for_event(&press(character, code, Modifiers::empty()), true),
+            None,
+            "a plain {character} stays with the composer"
+        );
+    }
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let window = iced::window::Id::unique();
+        let _ = app.update(AppMessage::Appearance(crate::appearance::Action::UiScale(90)));
+        let _ = app.dispatch_keyboard(press("=", Code::Equal, Modifiers::COMMAND), iced::event::Status::Captured, window);
+        assert_eq!(app.appearance.preferences.ui_scale, 100);
+        let _ = app.dispatch_keyboard(press("+", Code::Equal, Modifiers::COMMAND | Modifiers::SHIFT), iced::event::Status::Captured, window);
+        assert_eq!(app.appearance.preferences.ui_scale, 110);
+        let _ = app.dispatch_keyboard(press("=", Code::Equal, Modifiers::COMMAND), iced::event::Status::Captured, window);
+        let _ = app.dispatch_keyboard(press("=", Code::Equal, Modifiers::COMMAND), iced::event::Status::Captured, window);
+        assert_eq!(app.appearance.preferences.ui_scale, 150);
+        let _ = app.dispatch_keyboard(press("-", Code::Minus, Modifiers::COMMAND), iced::event::Status::Captured, window);
+        assert_eq!(app.appearance.preferences.ui_scale, 125, "zoom out steps down from 150");
+        let _ = app.dispatch_keyboard(press("0", Code::Digit0, Modifiers::COMMAND), iced::event::Status::Captured, window);
+        assert_eq!(app.appearance.preferences.ui_scale, 100, "reset returns to 100% from a larger scale");
+        // A shortcut bound to a bare key keeps working beside the composer and stays with a field that has focus.
+        app.shortcuts.set(Action::Hud, vec!["f8".into()]);
+        let f8 = keyboard::Event::KeyPressed {
+            key: Key::Named(keyboard::key::Named::F8),
+            modified_key: Key::Named(keyboard::key::Named::F8),
+            physical_key: Physical::Code(Code::F8),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        };
+        let _ = app.dispatch_keyboard(f8.clone(), iced::event::Status::Captured, window);
+        assert!(!app.hud.on, "a bare key typed in a focused field stays with the field");
+        let _ = app.dispatch_keyboard(f8, iced::event::Status::Ignored, window);
+        assert!(app.hud.on, "the same key outside a text field keeps its shortcut");
+    });
 }
