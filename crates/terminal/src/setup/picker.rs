@@ -1,0 +1,232 @@
+//! In-place, keyboard-driven setup. Keep normal scrollback for completed steps.
+use crate::banner::short;
+use anyhow::{Result, bail};
+use crossterm::{
+    cursor,
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    execute, terminal,
+};
+use std::io::{self, Write};
+
+pub(super) type Item = (&'static str, &'static str, &'static str);
+
+struct Raw;
+impl Drop for Raw {
+    fn drop(&mut self) {
+        let _ = execute!(io::stderr(), cursor::Show);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+struct Menu<'a> {
+    title: &'a str,
+    items: &'a [Item],
+    index: usize,
+    query: String,
+    matches: Vec<usize>,
+}
+
+impl<'a> Menu<'a> {
+    fn new(title: &'a str, items: &'a [Item], index: usize) -> Self {
+        Self {
+            title,
+            items,
+            index,
+            query: String::new(),
+            matches: (0..items.len()).collect(),
+        }
+    }
+    fn filter(&mut self) {
+        let q = self.query.to_ascii_lowercase();
+        let number = q.parse::<usize>().ok();
+        self.matches = (0..self.items.len())
+            .filter(|&i| {
+                if let Some(n) = number {
+                    return i + 1 == n;
+                }
+                let (name, _, id) = self.items[i];
+                name.to_ascii_lowercase().contains(&q) || id.contains(&q)
+            })
+            .collect();
+        self.index = 0;
+    }
+    fn key(&mut self, code: KeyCode) -> Option<usize> {
+        let len = self.matches.len().max(1);
+        match code {
+            KeyCode::Enter => return self.matches.get(self.index).copied(),
+            KeyCode::Up => self.index = (self.index + len - 1) % len,
+            KeyCode::Down => self.index = (self.index + 1) % len,
+            KeyCode::Home => self.index = 0,
+            KeyCode::End => self.index = len - 1,
+            KeyCode::PageUp => self.index = self.index.saturating_sub(8),
+            KeyCode::PageDown => self.index = (self.index + 8).min(len - 1),
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.filter();
+            }
+            KeyCode::Char(c) if !c.is_control() && self.query.len() < 48 => {
+                self.query.push(c);
+                self.filter();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn lines(&self, w: usize, h: usize) -> Vec<String> {
+        let count = self.matches.len();
+        let take = h.saturating_sub(5).clamp(1, 14);
+        let start = self
+            .index
+            .saturating_sub(take / 2)
+            .min(count.saturating_sub(take));
+        let mut rows = vec![];
+        if h >= 4 {
+            let position = if count == 0 { 0 } else { self.index + 1 };
+            let filter = if self.query.is_empty() {
+                String::new()
+            } else {
+                format!("  / {}", self.query)
+            };
+            rows.push(short(
+                &format!("  {}  ·  {position}/{count}{filter}", self.title),
+                w,
+            ));
+        }
+        if count == 0 {
+            rows.push(short("  No matches. Use Backspace to edit.", w));
+        }
+        for &i in self.matches.iter().skip(start).take(take) {
+            let selected = Some(&i) == self.matches.get(self.index);
+            let (title, hint, _) = self.items[i];
+            let caret = if selected { '❯' } else { ' ' };
+            let text = if w >= 46 {
+                format!("  {caret} {:2}  {title:20}  {hint}", i + 1)
+            } else if w >= 32 && hint == "Key detected" {
+                format!("{caret} {:2} {title} · Key set", i + 1)
+            } else {
+                format!("{caret} {:2} {title}", i + 1)
+            };
+            let text = short(text.trim_end(), w);
+            rows.push(if selected && std::env::var_os("NO_COLOR").is_none() {
+                format!("\x1b[1;38;2;255;215;0m{text}\x1b[0m")
+            } else {
+                text
+            });
+        }
+        if h >= 4 {
+            rows.push(short(
+                if w >= 60 {
+                    "  ↑↓ move   Type name or number   Enter select   Esc cancel"
+                } else {
+                    "  ↑↓ move  Enter select  Esc cancel"
+                },
+                w,
+            ));
+        }
+        rows
+    }
+}
+
+fn erase(out: &mut impl Write, rows: usize) -> io::Result<()> {
+    if rows > 1 {
+        write!(out, "\x1b[{}A", rows - 1)?;
+    }
+    write!(out, "\r\x1b[J")
+}
+
+pub(super) fn choose(title: &str, items: &[Item], initial: usize) -> Result<usize> {
+    if std::env::var("TERM").is_ok_and(|v| v == "dumb") {
+        eprintln!("  {title}");
+        for (i, (name, hint, _)) in items.iter().enumerate() {
+            eprintln!("  {:2}  {name}  {hint}", i + 1);
+        }
+        loop {
+            let answer = super::ask(&format!("{title} [{}]", initial + 1))?;
+            if answer.is_empty() {
+                return Ok(initial);
+            }
+            if let Ok(n) = answer.parse::<usize>()
+                && (1..=items.len()).contains(&n)
+            {
+                return Ok(n - 1);
+            }
+            eprintln!("  Choose 1–{}.", items.len());
+        }
+    }
+    terminal::enable_raw_mode()?;
+    let raw = Raw;
+    let mut out = io::stderr().lock();
+    execute!(out, cursor::Hide)?;
+    let mut menu = Menu::new(title, items, initial);
+    let mut previous = 0;
+    let index = loop {
+        let (w, h) = terminal::size().unwrap_or((80, 24));
+        let rows = menu.lines(w.saturating_sub(1) as usize, h as usize);
+        erase(&mut out, previous)?;
+        write!(out, "{}", rows.join("\r\n"))?;
+        previous = rows.len();
+        out.flush()?;
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        if key.code == KeyCode::Esc
+            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('c' | 'd')))
+        {
+            erase(&mut out, previous)?;
+            bail!("Setup cancelled. No settings changed.");
+        }
+        if let Some(i) = menu.key(key.code) {
+            break i;
+        }
+    };
+    erase(&mut out, previous)?;
+    drop(out);
+    drop(raw);
+    eprintln!("  {title}  ·  {}\n", items[index].0);
+    Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn move_filter_and_enter_require_a_real_match() {
+        let items = [
+            ("Gateway", "", ""),
+            ("OpenRouter", "Key detected", "openrouter"),
+            ("Google AI Studio", "", "gemini"),
+        ];
+        let mut menu = Menu::new("Provider", &items, 0);
+        menu.key(KeyCode::Up);
+        assert_eq!(menu.key(KeyCode::Enter), Some(2));
+        menu.key(KeyCode::Down);
+        assert_eq!(menu.key(KeyCode::Enter), Some(0));
+        for c in "GEMINI".chars() {
+            menu.key(KeyCode::Char(c));
+        }
+        assert_eq!(menu.key(KeyCode::Enter), Some(2));
+        menu.key(KeyCode::Char('z'));
+        assert_eq!(menu.key(KeyCode::Enter), None);
+        menu.key(KeyCode::Backspace);
+        assert_eq!(menu.key(KeyCode::Enter), Some(2));
+    }
+    #[test]
+    fn numbered_selection_scrolls_and_fits() {
+        let items = [("Name", "", ""); 34];
+        let mut menu = Menu::new("Provider", &items, 0);
+        menu.key(KeyCode::Char('3'));
+        menu.key(KeyCode::Char('2'));
+        assert_eq!(menu.key(KeyCode::Enter), Some(31));
+        menu.key(KeyCode::Backspace);
+        menu.key(KeyCode::Backspace);
+        menu.key(KeyCode::End);
+        let rows = menu.lines(36, 7);
+        assert!(rows.len() < 7);
+        assert!(rows.join("").contains("34 Name"));
+    }
+}

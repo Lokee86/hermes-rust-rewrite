@@ -142,6 +142,7 @@ pub struct Info {
     cwd: String,
     tools: Groups,
     skills: Groups,
+    servers: Vec<String>,
 }
 
 fn directory() -> String {
@@ -159,17 +160,45 @@ fn directory() -> String {
     cwd.display().to_string()
 }
 
+fn server_names(value: &serde_json::Value) -> Vec<String> {
+    value["servers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let name = clean(row["name"].as_str()?);
+            let transport = clean(row["transport"].as_str().unwrap_or("mcp"));
+            let status = if row["enabled"] == true {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            Some(format!("{name} ({transport}) — {status}"))
+        })
+        .collect()
+}
+
 impl Info {
     pub async fn load(connection: &crate::client::Connection) -> Self {
-        let (profile, runtime) = tokio::join!(
+        let (profile, runtime, servers) = tokio::join!(
             connection
                 .client
                 .request("profiles.describe", serde_json::json!({})),
             connection
                 .client
-                .request("setup.runtime_check", serde_json::json!({}))
+                .request("setup.runtime_check", serde_json::json!({})),
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                connection
+                    .client
+                    .request("mcp.servers.list", serde_json::json!({}))
+            )
         );
-        Self::read(&profile.unwrap_or_default(), &runtime.unwrap_or_default())
+        let mut info = Self::read(&profile.unwrap_or_default(), &runtime.unwrap_or_default());
+        if let Ok(Ok(value)) = servers {
+            info.servers = server_names(&value);
+        }
+        info
     }
 
     fn read(profile: &serde_json::Value, runtime: &serde_json::Value) -> Self {
@@ -247,7 +276,14 @@ impl Info {
         } else {
             short(model, width)
         };
-        let mut rows = vec![label(&title, width, ACCENT)];
+        let mut rows = vec![if let Some(text) = title.strip_suffix(suffix) {
+            Line::from(vec![
+                Span::styled(text.to_owned(), ACCENT),
+                Span::styled(suffix, Color::Rgb(184, 134, 11)),
+            ])
+        } else {
+            label(&title, width, ACCENT)
+        }];
         let cwd = if self.cwd.width() > width {
             let last = std::path::Path::new(&self.cwd)
                 .file_name()
@@ -289,7 +325,10 @@ fn members(group: &str, names: &[String], width: usize) -> Row {
     let group = short(group, width.saturating_sub(10));
     let prefix = format!("{group}: ");
     let body = packed(names, width.saturating_sub(prefix.width()));
-    Line::from(vec![Span::styled(prefix, MUTED), Span::styled(body, TEXT)])
+    Line::from(vec![
+        Span::styled(prefix, Color::Rgb(184, 134, 11)),
+        Span::styled(body, TEXT),
+    ])
 }
 
 fn group_rows(groups: &Groups, width: usize, limit: usize, loaded: bool, kind: &str) -> Vec<Row> {
@@ -303,8 +342,8 @@ fn group_rows(groups: &Groups, width: usize, limit: usize, loaded: bool, kind: &
             MUTED,
         )];
     }
-    let mut shown = limit.min(8).min(groups.len());
-    if shown < groups.len() && shown == limit {
+    let mut shown = limit.min(groups.len());
+    if shown < groups.len() {
         shown = shown.saturating_sub(1)
     }
     let mut rows = groups
@@ -314,7 +353,7 @@ fn group_rows(groups: &Groups, width: usize, limit: usize, loaded: bool, kind: &
         .collect::<Vec<_>>();
     if shown < groups.len() {
         rows.push(label(
-            &format!("+{} more {kind}", groups.len() - shown),
+            &format!("(and {} more {kind}...)", groups.len() - shown),
             width,
             MUTED,
         ));
@@ -444,13 +483,20 @@ impl Layout<'_> {
             0
         };
         let skill_count = if skills {
-            self.info.skills.len().clamp(1, 9)
+            self.info.skills.len().max(1)
         } else {
             0
         };
+        let server_count = self.info.servers.len().min(4).min(room.saturating_sub(9));
+        let room = room
+            - if server_count > 0 {
+                2 + server_count
+            } else {
+                0
+            };
         let gaps = room
             .saturating_sub((tool_count + skill_count).min(9))
-            .min(3);
+            .min(if self.tui { 3 } else { 2 });
         let space = room - gaps;
         let skills_first = if skills {
             skill_count.min(space / 2).min(3)
@@ -474,6 +520,13 @@ impl Layout<'_> {
         if gaps >= 1 {
             lines.push(Row::default())
         }
+        if server_count > 0 {
+            lines.push(label("MCP Servers", width, ACCENT));
+            for server in self.info.servers.iter().take(server_count) {
+                lines.push(label(server, width, MUTED));
+            }
+            lines.push(Row::default());
+        }
         sections.skills_row = Some((offset + lines.len()) as u16);
         lines.push(heading(
             "Skills",
@@ -484,7 +537,7 @@ impl Layout<'_> {
         ));
         lines.extend(group_rows(
             &self.info.skills,
-            width,
+            width.min((self.width * 3 / 5).saturating_sub(10).max(30)),
             n_skills,
             self.info.loaded,
             "categories",
@@ -598,19 +651,57 @@ pub fn screen(
 pub fn print(info: &Info, profile: &str, session: Option<&str>) {
     let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
     let color = stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let welcome = h >= 24 && w >= 38;
+    let tip = h >= 32 && w >= 62;
+    let reserved = 6 + u16::from(welcome) + 2 * u16::from(tip);
     let layout = Layout {
         info,
         profile,
         session,
         width: w.saturating_sub(1) as usize,
-        height: h.saturating_sub(4) as usize,
+        height: h.saturating_sub(reserved) as usize,
         tui: false,
     };
     let mut output = String::new();
-    for row in layout.render(&mut Sections::default()) {
+    let mut rows = if info.loaded {
+        layout.render(&mut Sections::default())
+    } else {
+        vec![
+            label(&title(), layout.width, GOLD),
+            label("Type /model or /help for details.", layout.width, MUTED),
+        ]
+    };
+    if welcome {
+        rows.push(Row::default());
+        let greeting = if w >= 60 {
+            "Welcome to Mercury! Type your message or /help for commands."
+        } else {
+            "Welcome to Mercury! Try /help."
+        };
+        rows.push(label(greeting, layout.width, TEXT));
+        if tip {
+            rows.push(label(
+                "✦ Tip: Type /model to see the active model for this chat.",
+                layout.width,
+                Color::Rgb(184, 134, 11),
+            ));
+        }
+    }
+    for row in rows {
         for span in row.spans {
             if color && let Some(Color::Rgb(r, g, b)) = span.style.fg {
-                output.push_str(&format!("\x1b[38;2;{r};{g};{b}m{}\x1b[0m", span.content))
+                let weight = if span.content.starts_with("Available ")
+                    || span.content == "MCP Servers"
+                    || span.content.starts_with(" Mercury v")
+                {
+                    "1;"
+                } else {
+                    ""
+                };
+                output.push_str(&format!(
+                    "\x1b[{weight}38;2;{r};{g};{b}m{}\x1b[0m",
+                    span.content
+                ))
             } else {
                 output.push_str(&span.content)
             }
@@ -649,9 +740,40 @@ mod tests {
     }
 
     #[test]
+    fn tall_windows_show_every_skill_category_and_only_public_server_fields() {
+        let mut info = Info {
+            loaded: true,
+            servers: server_names(
+                &json!({"servers":[{"name":"local","transport":"http","enabled":false,"env":["secret"]}]}),
+            ),
+            ..Default::default()
+        };
+        for n in 0..21 {
+            info.skills
+                .insert(format!("skill{n:02}"), vec!["example".into(); 30]);
+        }
+        let rows = Layout {
+            info: &info,
+            profile: "default",
+            session: None,
+            tui: false,
+            width: 206,
+            height: 48,
+        }
+        .render(&mut Sections::default());
+        let text = rows.iter().map(ToString::to_string).collect::<String>();
+        assert!(text.contains("local (http) — disabled"));
+        assert!(!text.contains("secret"));
+        assert!(text.contains("skill20: example"));
+        assert!(text.contains("+20 more"));
+        assert!(!text.contains("more categories"));
+    }
+
+    #[test]
     fn banner_respects_cell_and_row_budgets() {
         let mut info = Info {
             loaded: true,
+            servers: vec!["test".into(); 8],
             model: "provider/模型".repeat(10),
             cwd: "/dir/very-long-directory-name/界".repeat(4),
             ..Default::default()

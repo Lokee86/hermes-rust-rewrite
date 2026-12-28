@@ -84,7 +84,7 @@ enum Action {
     Worktree(crate::worktree::WorktreeArgs),
     /// Choose how Mercury opens and set a provider for new chats.
     Setup,
-    /// Update both terminal modes from the official Git repository.
+    /// Update both terminal modes from the installation channel.
     Update {
         /// Follow the terminal preview branch.
         #[arg(long, conflicts_with = "main")]
@@ -171,7 +171,23 @@ async fn profile_root(options: &Options) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn licenses() -> Result<()> {
+    output_line!(
+        "{}\n{}\n{}",
+        include_str!("../../../LICENSE"),
+        include_str!("../../../LICENSE-UPSTREAM-AGENT"),
+        include_str!("../../../RELIQUARY-NOTICE")
+    );
+    Ok(())
+}
+
 pub async fn run() -> Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|v| v == "--licenses")
+    {
+        return licenses();
+    }
     let mut options = Options::parse();
 
     if options.oneshot.is_some() {
@@ -223,7 +239,7 @@ pub async fn run() -> Result<()> {
 fn resolve_launch(
     options: &mut Options,
     root: &std::path::Path,
-) -> Result<(Action, Option<mercury_engine::Config>)> {
+) -> Result<(Action, Option<crate::providers::Route>)> {
     let defaults = if matches!(
         options.command,
         None | Some(Action::Chat { .. } | Action::Tui)
@@ -256,7 +272,7 @@ fn resolve_launch(
 async fn launch_chat(
     options: Options,
     root: PathBuf,
-    provider: Option<mercury_engine::Config>,
+    provider: Option<crate::providers::Route>,
     explicit: bool,
     prompt: Vec<String>,
     once: bool,
@@ -475,11 +491,11 @@ fn read_prompt(parts: Vec<String>, explicit: bool) -> Result<Option<String>> {
     if !explicit && !io::stdin().is_terminal() {
         let mut piped = String::new();
         io::stdin()
-            .take(mercury_engine::MAX_PROMPT_BYTES as u64 + 1)
+            .take(client::PROMPT_LIMIT as u64 + 1)
             .read_to_string(&mut piped)
             .context("Read UTF-8 prompt from stdin")?;
         ensure!(
-            piped.len() <= mercury_engine::MAX_PROMPT_BYTES,
+            piped.len() <= client::PROMPT_LIMIT,
             "Piped prompt exceeds the gateway prompt limit"
         );
         if !piped.is_empty() {
@@ -497,7 +513,7 @@ fn read_prompt(parts: Vec<String>, explicit: bool) -> Result<Option<String>> {
         return Ok(None);
     }
     ensure!(
-        text.len() <= mercury_engine::MAX_PROMPT_BYTES,
+        text.len() <= client::PROMPT_LIMIT,
         "Prompt exceeds the gateway prompt limit"
     );
     Ok(Some(text))
@@ -639,7 +655,7 @@ async fn interactive(mut ui: Ui, seed: Option<String>) -> Result<()> {
         "Use -q or a piped prompt when redirecting output"
     );
     let mut startup = Vec::new();
-    let info = tokio::time::timeout(std::time::Duration::from_millis(750), async {
+    let info = tokio::time::timeout(std::time::Duration::from_millis(2400), async {
         let _ = ui.commands.send(Command::Intro);
         while let Some(event) = ui.events.recv().await {
             if let Event::Intro(info) = event {
@@ -860,11 +876,11 @@ fn read_query(path: &std::path::Path) -> Result<String> {
     };
     let mut query = String::new();
     reader
-        .take(mercury_engine::MAX_PROMPT_BYTES as u64 + 1)
+        .take(client::PROMPT_LIMIT as u64 + 1)
         .read_to_string(&mut query)
         .context("Read UTF-8 query")?;
     ensure!(
-        query.len() <= mercury_engine::MAX_PROMPT_BYTES,
+        query.len() <= client::PROMPT_LIMIT,
         "Query exceeds the gateway prompt limit"
     );
     Ok(query)

@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use std::{env, fs, path::Path, process::Command};
 
-const REPO: &str = "https://github.com/itsflownium/mercury-hermes-rust-rewrite.git";
+use crate::release::REPO;
 const PREVIEW: &str = "feat/mercury-terminal";
 
 fn executable(name: &str) -> String {
@@ -41,7 +41,7 @@ fn short_link(exe: &Path, path: &std::ffi::OsStr) -> Result<bool> {
 
 pub fn link() -> &'static str {
     if let Ok(exe) = env::current_exe().and_then(fs::canonicalize)
-        && installed_root(&exe).is_some()
+        && (installed_root(&exe).is_some() || crate::release::managed(&exe))
         && short_link(&exe, &env::var_os("PATH").unwrap_or_default()).unwrap_or(false)
     {
         return "mercury";
@@ -101,6 +101,14 @@ fn install_command(root: &Path, branch: &str) -> Command {
 
 pub fn update(preview: bool, main: bool) -> Result<()> {
     let exe = env::current_exe()?.canonicalize()?;
+    if crate::release::managed(&exe) {
+        ensure!(
+            !preview && !main,
+            "Prebuilt installs follow stable releases. Use a source install for Git branches."
+        );
+        crate::release::install()?;
+        return Ok(());
+    }
     let root = installed_root(&exe)
         .context("Update requires a Cargo installation. See the terminal install guide.")?;
     let current = channel(root)?;

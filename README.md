@@ -77,7 +77,7 @@ On macOS, use the DMG to install `Mercury.app` alongside `Hermes.app`. The legac
 
 ## Terminal chat
 
-Use the [Mercury CLI and full-screen terminal](crates/terminal/README.md) to chat, resume sessions and review tool requests through the native gateway. Run `mercury-cli setup` after installation to choose your default mode and enable `mercury` when the name is free. Use `mercury update` to update both modes.
+Use the [Mercury CLI and full-screen terminal](crates/terminal/README.md) to chat, resume sessions and review tool requests through the native gateway. See the [prebuilt installer and preview instructions](crates/terminal/README.md#install-from-a-stable-release) for supported platforms and availability. Run `mercury-cli setup` after installation to choose your default mode and enable `mercury` when the name is free. Use `mercury update` to update both modes.
 
 ## Build from source
 

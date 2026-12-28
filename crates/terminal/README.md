@@ -2,6 +2,46 @@
 
 Use `mercury-cli chat` for line-oriented conversations and scripts, or `mercury-cli tui` for a full-screen conversation. Both connect to the native Mercury gateway for the selected profile. The gateway owns the model connection, tools, approvals and session history. You can close the client and resume a conversation later.
 
+## Install from a stable release
+
+The first stable release containing the terminal will include a small Rust installer and a compressed CLI and TUI package. Until then, use the preview instructions below. The installer fetches the latest stable package over HTTPS, checks its SHA-256 checksum, runs the binary with `--version`, and installs it under `~/.local/bin`. It needs curl, tar and your platform's SHA-256 utility. No Rust toolchain or administrator privileges are required. Checksums verify the download against the same release. They are not independent signatures.
+
+### Apple silicon and x86-64 Linux
+
+Run this in a terminal on Apple silicon macOS or x86-64 Linux with glibc. Linux packages are built on Ubuntu 24.04. These commands download the matching installer to a temporary folder and check it before running it.
+
+```sh
+(
+  set -eu
+  dir=$(mktemp -d)
+  trap 'rm -f "$dir/$name" "$dir/$name.sha256" && rmdir "$dir"' EXIT
+  cd "$dir"
+  base=https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/latest/download
+  name="mercury-install-$(uname -s)-$(uname -m)"
+  curl -fL "$base/$name" -o "$name"
+  curl -fsSL "$base/$name.sha256" -o "$name.sha256"
+  if command -v sha256sum >/dev/null; then sha256sum -c "$name.sha256"; else shasum -a 256 -c "$name.sha256"; fi
+  chmod +x "$name"
+  "./$name"
+)
+```
+
+### Windows x64
+
+In PowerShell, run the following commands.
+
+```powershell
+$base = "https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/latest/download"
+$name = "mercury-install-Windows-x86_64.exe"
+$file = Join-Path $env:TEMP ("mercury-" + [guid]::NewGuid() + ".exe")
+Invoke-WebRequest "$base/$name" -OutFile $file -ErrorAction Stop
+$expected = (Invoke-RestMethod "$base/$name.sha256" -ErrorAction Stop) -split '\s+'
+if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $expected[0]) { throw "Invalid installer checksum" }
+try { & $file } finally { Remove-Item -LiteralPath $file }
+```
+
+Add `~/.local/bin` (Windows `$HOME\.local\bin`) to PATH if needed. The installer opens setup in an interactive terminal. It leaves your shell configuration alone. Use `mercury-cli update` to follow stable releases. The updater refuses to replace a modified or unmanaged executable. To uninstall, remove the installed `mercury-cli` executable, the `mercury` link if it points to that file, and the adjacent `.mercury-terminal` directory containing the receipt and license notices. This preserves your profiles.
+
 ## Build and start
 
 Follow the [platform build prerequisites](../../docs/configuration-reference.md#build-from-source) and put Cargo's bin directory on your PATH. This preview builds both modes from source once. The first build downloads dependencies and can take several minutes. The Rust installer shows the current step and elapsed time, keeps compiler diagnostics on failure, and opens setup in an interactive terminal.
@@ -12,7 +52,7 @@ cd mercury-terminal
 rustc --edition 2024 crates/terminal/install.rs -o target-mercury-install && ./target-mercury-install
 ```
 
-Choose Chat or Full screen, choose the current gateway or a named provider, then confirm. Setup saves the mode and optional provider and model in the profile's `terminal-preferences.json`. It sends no prompts and stores no API keys. On supported systems it creates a `mercury` link beside the installed binary if that name is free. If Desktop already uses it or symlinks are unavailable, use `mercury-cli` for every command.
+Use Up and Down to move, type a name or number to filter, and press Enter to confirm. Esc cancels a menu. Choose Chat or Full screen, choose the current gateway or a named provider, then confirm. Setup saves the mode and optional provider and model in the profile's `terminal-preferences.json`. It sends no prompts and stores no API keys. On supported systems it creates a `mercury` link beside the installed binary if that name is free. If Desktop already uses it or symlinks are unavailable, use `mercury-cli` for every command.
 
 ```sh
 mercury                # open your preferred mode
@@ -22,10 +62,10 @@ mercury -c             # continue the latest stored conversation
 mercury --tui -r ID    # resume by session ID
 mercury providers      # list provider settings offline
 mercury setup          # change preferences
-mercury update         # update both modes from the installed Git branch
+mercury update         # update both modes on the current channel
 ```
 
-Updates use Cargo. The preview tracks `feat/mercury-terminal`. Use `mercury update --main` only after the terminal ships on main. Source installs from this preview and pinned preview revisions default to the preview channel. Use `mercury update --preview` to select it explicitly.
+Source installs use Cargo for updates. The preview tracks `feat/mercury-terminal`. Use `mercury update --main` only after the terminal ships on main. Source installs from this preview and pinned preview revisions default to the preview channel. Use `mercury update --preview` to select it explicitly.
 
 Chat and full screen use the same native gateway and Reliquary integration as Desktop. Use the same profile and data directory on the same machine to share memory. A saved provider choice applies to new chats only. Sending a prompt may incur provider charges.
 
@@ -60,7 +100,7 @@ mercury gateway --help
 
 Profile commands can start the local gateway. Memory and configuration output can contain private profile data. Avoid sharing terminal logs without reviewing them.
 
-In either interactive mode, type `/` and use Tab for completion. Up and Down recall earlier prompts. Try `/commands`, `/history`, `/model` or `/title NAME`. Full screen also offers a command picker and F1 keyboard help. The gateway checks permissions for native and plugin commands. Unknown commands produce an error. Piped input, prompt files and one-shot queries remain literal text.
+In Chat, Ctrl+P on an empty line opens command suggestions. Type to filter them. Tab cycles through matches and Esc dismisses the command draft. In either interactive mode, type `/` and use Tab for completion. Up and Down recall earlier prompts. Try `/commands`, `/history`, `/model` or `/title NAME`. Full screen also offers a command picker and F1 keyboard help. The gateway checks permissions for native and plugin commands. Unknown commands produce an error. Piped input, prompt files and one-shot queries remain literal text.
 
 Use `/timestamps on`, `/statusbar top`, `/verbose`, `/skin list` or `/palette` to adjust the current view. `/copy` sends a reply to the terminal clipboard using OSC 52 if supported. `/image PATH` stages a local file for the next message. Use `/image clear` to discard staged images. A side question with `/btw QUESTION` can incur provider charges.
 
@@ -88,7 +128,11 @@ For a new owner, set `MERCURY_BASE_URL` to the provider's API base URL and `MERC
 
 ## Choose a provider
 
-Run `mercury-cli providers` offline to list supported names, endpoints and key variables. Each named service uses only its own key variable. For example, set `ANTHROPIC_API_KEY` through your shell's secret manager and replace `MODEL_ID` with a model available on your account. Claude API requests have separate billing from Claude Pro or Max.
+Run `mercury-cli providers` offline to list supported names, endpoints and key variables. Setup, chat and full screen use the same catalog. A highlighted row shows the selection. “Key detected” means the environment variable is nonempty. Setup never checks a key with the provider or selects a paid route based on a detected key. On a first run, Enter keeps the current gateway.
+
+Choose Nous Portal to use the profile’s existing sign-in. Ollama, LM Studio, llama.cpp and vLLM use local defaults without cloud keys. Use the custom option for another compatible endpoint, including a local server with a key. It requires an explicit `MERCURY_BASE_URL` and reads only `MERCURY_API_KEY`. For a configured proxy with its own routing or billing settings, keep the current gateway. The CLIProxyAPI preset targets the default local port with `CLIPROXYAPI_API_KEY`.
+
+Each named API service uses its own key variable. For example, set `ANTHROPIC_API_KEY` through your shell's secret manager and replace `MODEL_ID` with a model available on your account. Claude API requests have separate billing from Claude Pro or Max.
 
 ```sh
 mercury-cli --provider anthropic --model MODEL_ID chat "Hello"

@@ -1,4 +1,5 @@
 //! Profile-scoped defaults. Never collect or persist credentials in this file.
+mod picker;
 use crate::providers::PRESETS;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -58,44 +59,43 @@ fn ask(label: &str) -> Result<String> {
     Ok(line.trim().to_owned())
 }
 
-fn choose(label: &str, limit: usize) -> Result<usize> {
-    loop {
-        let answer = ask(label)?;
-        if answer.is_empty() {
-            return Ok(1);
-        }
-        if let Ok(choice) = answer.parse::<usize>()
-            && (1..=limit).contains(&choice)
-        {
-            return Ok(choice);
-        }
-        eprintln!("     Choose 1–{limit} or press Enter for 1.");
-    }
-}
-
-fn route() -> Result<Option<(String, String)>> {
-    eprintln!("\n  02   Provider\n\n     1   Use the current gateway settings");
-    for (i, (name, _, key)) in PRESETS.iter().enumerate() {
-        let ready = std::env::var(key).is_ok_and(|v| !v.trim().is_empty());
-        eprintln!(
-            "     {}   {name:12}  {key}{}",
-            i + 2,
-            if ready { "  ✓" } else { "" }
-        );
-    }
-    eprintln!(
-        "\n     Named providers may charge for API usage.\n     Claude API billing is separate from Pro and Max.\n"
-    );
-    let choice = choose("Provider [1]", PRESETS.len() + 1)?;
-    if choice == 1 {
+fn route(saved: Option<&(String, String)>) -> Result<Option<(String, String)>> {
+    let mut items = vec![("Current gateway", "Keep settings", "gateway")];
+    items.extend(PRESETS.iter().map(|p| (p.title, p.hint(), p.id)));
+    items.push(("Custom endpoint", "MERCURY_BASE_URL", "custom"));
+    let initial = saved
+        .and_then(|(name, _)| items.iter().position(|item| item.2 == name))
+        .unwrap_or(0);
+    let choice = picker::choose("02   Provider", &items, initial)?;
+    if choice == 0 {
         return Ok(None);
     }
-    let (name, _, key) = PRESETS[choice - 2];
-    if !std::env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
+    let (_, _, name) = items[choice];
+    let preset = PRESETS.get(choice - 1);
+    if let Some(key) = preset.and_then(|p| p.key)
+        && !std::env::var(key).is_ok_and(|v| !v.trim().is_empty())
+    {
         eprintln!("     Set {key} in your shell before starting chat.");
     }
+    match name {
+        "custom" => eprintln!("     Set MERCURY_BASE_URL and, if needed, MERCURY_API_KEY."),
+        "nous" => eprintln!("     Sign in to Nous Portal on this profile before chatting."),
+        "anthropic" => eprintln!("     Claude API billing is separate from Pro and Max."),
+        _ => {}
+    }
+    if !matches!(name, "ollama" | "lmstudio" | "llamacpp" | "vllm") {
+        eprintln!("     API usage may incur charges.");
+    }
     eprintln!("     Enter a model ID only. Never paste an API key here.");
-    let model = ask("Model")?;
+    let prior = saved.filter(|(id, _)| id == name).map(|(_, m)| m.as_str());
+    let mut model = ask(if prior.is_some() {
+        "Model [Enter to keep saved model]"
+    } else {
+        "Model"
+    })?;
+    if model.is_empty() {
+        model = prior.unwrap_or_default().to_owned();
+    }
     ensure!(
         !model.is_empty()
             && !model.contains(char::is_control)
@@ -112,11 +112,14 @@ pub fn run(root: &Path, profile: &str) -> Result<()> {
         "Run setup in an interactive terminal"
     );
     brand("Setup");
-    eprintln!(
-        "     Profile  ·  {profile}\n\n  01   Launch mode\n\n     1   Chat          Simple command line\n     2   Full screen   Scrollback and keyboard controls\n"
-    );
-    let tui = choose("Launch mode [1]", 2)? == 2;
-    let route = route()?;
+    eprintln!("     Profile  ·  {profile}\n");
+    let saved = Preferences::read(root).unwrap_or_default();
+    let modes = [
+        ("Chat", "Command line", "chat"),
+        ("Full screen", "Terminal UI", "tui"),
+    ];
+    let tui = picker::choose("01   Launch mode", &modes, usize::from(saved.tui))? == 1;
+    let route = route(saved.route.as_ref())?;
     eprintln!(
         "\n  03   Review\n\n     Launch     {}",
         if tui { "Full screen" } else { "Chat" }

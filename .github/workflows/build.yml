@@ -438,6 +438,42 @@ jobs:
         run: ./scripts/package-windows.ps1
       - if: runner.os == 'macOS' && github.event_name != 'pull_request'
         run: scripts/package-macos.sh && ditto -c -k --sequesterRsrc --keepParent dist/Mercury.app dist/Mercury-macOS.zip
+      - name: Package and smoke-test the native terminal
+        if: runner.os == 'Linux' || github.event_name != 'pull_request'
+        shell: bash
+        env:
+          TERMINAL_PROFILE: ${{ github.event_name == 'pull_request' && 'dev' || 'release' }}
+        run: |
+          set -euo pipefail
+          case "$(rustc --print host-tuple)" in
+            x86_64-unknown-linux-gnu) platform=Linux-x86_64; suffix= ;;
+            aarch64-apple-darwin) platform=Darwin-arm64; suffix= ;;
+            x86_64-pc-windows-msvc) platform=Windows-x86_64; suffix=.exe ;;
+            *) echo "::error::Unsupported terminal build host"; exit 1 ;;
+          esac
+          cargo build --locked --profile "$TERMINAL_PROFILE" -p mercury-cli
+          out=release
+          if [[ "$TERMINAL_PROFILE" == dev ]]; then out=debug; fi
+          bin="mercury-cli$suffix"
+          folder=$(mktemp -d)
+          cp "${CARGO_TARGET_DIR:-target}/$out/$bin" "$folder/$bin"
+          "$folder/$bin" --version
+          "$folder/$bin" providers > "$folder/providers.txt"
+          grep -q openrouter "$folder/providers.txt"
+          python scripts/reliquary-notices.py stage "$folder/Notices" "$folder/$bin"
+          mkdir -p dist
+          package="Mercury-cli-$platform.tar.gz"
+          bootstrap="mercury-install-$platform$suffix"
+          rustc --edition 2024 -D warnings -C opt-level=s -C strip=symbols crates/terminal/bootstrap.rs -o "dist/$bootstrap"
+          tar -czf "dist/$package" -C "$folder" "$bin" Notices
+          cd dist
+          for asset in "$package" "$bootstrap"; do
+            if command -v sha256sum >/dev/null; then
+              sha256sum "$asset" > "$asset.sha256"
+            else
+              shasum -a 256 "$asset" > "$asset.sha256"
+            fi
+          done
       - name: Verify release license and source notices
         if: runner.os == 'Linux' || github.event_name != 'pull_request'
         shell: bash
@@ -496,6 +532,8 @@ jobs:
             dist/*.dmg
             dist/*.deb
             dist/*-setup.exe
+            dist/mercury-install-*
+            dist/Mercury-cli-*.sha256
           if-no-files-found: error
   # Green must mean the change is tested, not only that its tests pass. cargo-mutants breaks each
   # line this pull request changed (a flipped condition, a constant return, a dropped call) and runs
@@ -719,6 +757,14 @@ jobs:
           for file in dist/{Mercury,Hermes}-{windows-AMD64-setup.exe,windows-AMD64.zip,macOS.dmg,macOS.zip,linux-x86_64.tar.gz,linux-amd64.deb}; do
             test -s "$file" || { echo "::error::Missing release asset $file"; exit 1; }
             packages+=("$file")
+          done
+          for platform in Linux-x86_64 Darwin-arm64 Windows-x86_64; do
+            installer="dist/mercury-install-$platform"
+            if [[ "$platform" == Windows-* ]]; then installer+=.exe; fi
+            for asset in "$installer" "dist/Mercury-cli-$platform.tar.gz"; do
+              (cd dist && sha256sum --check "$(basename "$asset").sha256")
+              packages+=("$asset" "$asset.sha256")
+            done
           done
           notes="releases/$GITHUB_REF_NAME.md"
           if [[ -f "$notes" ]]; then

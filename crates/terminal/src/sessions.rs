@@ -293,7 +293,7 @@ fn turn_prompt(rows: &[Value], index: u64) -> Result<&str> {
     );
     let text = row["text"].as_str().context("Missing prompt")?;
     ensure!(
-        !text.trim().is_empty() && text.len() <= mercury_engine::MAX_PROMPT_BYTES,
+        !text.trim().is_empty() && text.len() <= crate::client::PROMPT_LIMIT,
         "Cannot replay an empty or oversized prompt"
     );
     Ok(text)

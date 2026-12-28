@@ -1,7 +1,10 @@
 //! Gateway-backed terminal state. This layer never runs tools or models itself.
 use crate::bridge::{Backend, Command, Event, PendingRequest, RequestKind, Response as UiResponse};
+use crate::providers::Route as Config;
 use anyhow::{Context, Result, bail, ensure};
-use mercury_engine::Config;
+
+/// Byte budget shared by every input path into the terminal gateway.
+pub(crate) const PROMPT_LIMIT: usize = mercury_engine::MAX_PROMPT_BYTES;
 use mercury_gateway::{
     client::{ClientMessage, ClientOptions, ConnectionState, GatewayClient},
     owner,
@@ -210,7 +213,7 @@ fn validate_response(
             );
         }
         Response::Answer(answer) => ensure!(
-            !answer.trim().is_empty() && answer.len() <= mercury_engine::MAX_PROMPT_BYTES,
+            !answer.trim().is_empty() && answer.len() <= PROMPT_LIMIT,
             "Enter an answer within the gateway prompt limit"
         ),
     }
@@ -722,10 +725,7 @@ async fn run_slash(
     backend: &Backend,
     text: &str,
 ) -> Result<()> {
-    ensure!(
-        text.len() <= mercury_engine::MAX_PROMPT_BYTES,
-        "Command too long"
-    );
+    ensure!(text.len() <= PROMPT_LIMIT, "Command too long");
     if let Some(prompt) = crate::sessions::instruction(text)? {
         return submit_text(connection, session, backend, prompt).await;
     }
@@ -794,7 +794,7 @@ async fn submit_text(
 ) -> Result<()> {
     ensure!(!text.trim().is_empty(), "Enter a message");
     ensure!(
-        text.len() <= mercury_engine::MAX_PROMPT_BYTES,
+        text.len() <= PROMPT_LIMIT,
         "Message exceeds the gateway prompt limit"
     );
     if session.is_none() {
@@ -840,7 +840,7 @@ async fn command_received(
     match command {
         Command::Intro => {
             if let Ok(data) = tokio::time::timeout(
-                std::time::Duration::from_millis(650),
+                std::time::Duration::from_millis(1200),
                 crate::banner::Info::load(connection),
             )
             .await

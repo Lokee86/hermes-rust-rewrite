@@ -585,8 +585,8 @@ fn setup_pty(root: &Path, save: bool) -> Result<()> {
     let result = (|| -> Result<()> {
         let mut screen = String::new();
         for (label, reply) in [
-            ("Launch mode [1]", "2\r"),
-            ("Provider [1]", "1\r"),
+            ("Full screen", if save { "\x1b[B\r" } else { "2\r" }),
+            ("Key detected", if save { "\x1b[A\x1b[B\r" } else { "1\r" }),
             ("Save settings", if save { "y\r" } else { "n\r" }),
             (if save { "Ready" } else { "Cancelled" }, ""),
         ] {

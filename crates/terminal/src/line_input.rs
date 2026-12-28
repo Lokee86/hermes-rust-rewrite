@@ -226,7 +226,7 @@ struct Display {
     editor: Editor,
     active: bool,
     pending: String,
-    bottom: bool,
+    below: usize,
     overlay: usize,
     prefs: crate::tui::display::Display,
     context: String,
@@ -235,9 +235,10 @@ struct Display {
 }
 impl Display {
     fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
-        if self.bottom {
-            write!(out, "\x1b[1B\r\x1b[2K\x1b[1A")?;
-            self.bottom = false;
+        if self.below > 0 {
+            write!(out, "\x1b[{}B", self.below)?;
+            self.overlay += self.below;
+            self.below = 0;
         }
         if self.overlay > 0 {
             write!(out, "\r\x1b[2K")?;
@@ -273,7 +274,37 @@ impl Display {
     }
 
     fn draw(&mut self, out: &mut impl Write) -> io::Result<()> {
-        let columns = crossterm::terminal::size().map_or(80, |(width, _)| width.max(4)) as usize;
+        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+        let columns = usize::from(width.max(4));
+        self.draw_pending(out, columns)?;
+        let bar = self.prefs.statusbar != "off" && !self.context.is_empty();
+        let bottom = bar && self.prefs.statusbar == "bottom";
+        let width = columns.saturating_sub(1);
+        let label = self.footer(width);
+        let rule = if height >= 9 && columns >= 22 && !self.prefs.compact {
+            paint("90", &"─".repeat(width))
+        } else {
+            String::new()
+        };
+        if bar && !bottom {
+            write!(out, "{label}\r\n")?;
+            self.overlay += 1;
+        }
+        if let Some(menu) = self.editor.hints(width)
+            && height >= 10
+        {
+            write!(out, "{}\r\n", paint("38;2;255;191;0", &menu))?;
+            self.overlay += 1;
+        }
+        if !rule.is_empty() {
+            write!(out, "{rule}\r\n")?;
+            self.overlay += 1;
+        }
+        let cursor = self.draw_prompt(out, columns, !rule.is_empty())?;
+        self.draw_footer(out, &rule, bottom.then_some(label), cursor)
+    }
+
+    fn draw_pending(&mut self, out: &mut impl Write, columns: usize) -> io::Result<()> {
         self.overlay = 1;
         if !self.pending.is_empty() {
             let width = columns.saturating_sub(1);
@@ -283,13 +314,38 @@ impl Display {
                 self.overlay += 1;
             }
         }
-        let bar = self.prefs.statusbar != "off" && !self.context.is_empty();
-        let bottom = bar && self.prefs.statusbar == "bottom";
-        let label = self.status_label(columns.saturating_sub(1));
-        if bar && !bottom {
-            write!(out, "{label}\r\n")?;
-            self.overlay += 1;
+        Ok(())
+    }
+
+    fn draw_footer(
+        &mut self,
+        out: &mut impl Write,
+        rule: &str,
+        label: Option<String>,
+        cursor: usize,
+    ) -> io::Result<()> {
+        self.below = 0;
+        if !rule.is_empty() {
+            write!(out, "\r\n{rule}")?;
+            self.below += 1;
         }
+        if let Some(label) = label {
+            write!(out, "\r\n{label}")?;
+            self.below += 1;
+        }
+        if self.below > 0 {
+            write!(out, "\x1b[{}A", self.below)?;
+        }
+        write!(out, "\r\x1b[{}C", cursor + 2)?;
+        out.flush()
+    }
+
+    fn draw_prompt(
+        &self,
+        out: &mut impl Write,
+        columns: usize,
+        show_hint: bool,
+    ) -> io::Result<usize> {
         let (draft, cursor) = self.editor.viewport(columns.saturating_sub(3));
         let prompt = if std::env::var_os("NO_COLOR").is_some() {
             "❯"
@@ -301,13 +357,41 @@ impl Display {
                 _ => "\x1b[38;2;255;215;0m❯\x1b[0m",
             }
         };
+        let hint = match columns {
+            55.. => "Type / to browse commands, or Ctrl+P for the palette",
+            29.. => "Type / to browse commands",
+            _ => "/ for commands",
+        };
+        let draft = if self.editor.text.is_empty() && show_hint {
+            paint("3;38;2;184;134;11", &clip(hint, columns - 3))
+        } else {
+            draft
+        };
         write!(out, "{prompt} {draft}")?;
-        if bottom {
-            write!(out, "\r\n{label}\x1b[1A")?;
+        Ok(cursor)
+    }
+
+    fn footer(&self, width: usize) -> String {
+        let label = self.status_label(width);
+        let hint = "/ commands  ·  Tab complete  ·  ↑ history";
+        let left = format!("☿  {label}");
+        if left.width() + hint.width() + 3 > width {
+            return label;
         }
-        write!(out, "\r\x1b[{}C", cursor + 2)?;
-        self.bottom = bottom;
-        out.flush()
+        let gap = " ".repeat(width - left.width() - hint.width());
+        format!(
+            "{}{gap}{}",
+            paint("1;38;2;255;215;0", &left),
+            paint("38;2;184;134;11", hint)
+        )
+    }
+}
+
+fn paint(style: &str, s: &str) -> String {
+    if std::env::var_os("NO_COLOR").is_some() {
+        s.to_string()
+    } else {
+        format!("\x1b[{style}m{s}\x1b[0m")
     }
 }
 
@@ -438,6 +522,28 @@ impl Editor {
         text
     }
 
+    fn hints(&self, width: usize) -> Option<String> {
+        if !self.text.starts_with('/') || self.text.contains(char::is_whitespace) {
+            return None;
+        }
+        let mut names = self
+            .commands
+            .iter()
+            .filter(|c| c.starts_with(&self.text))
+            .take(12);
+        let first = names.next()?;
+        let mut output = first.clone();
+        for name in names {
+            if output.width() + 2 + name.width() > width.saturating_sub(2) {
+                output.push_str(" …");
+                break;
+            }
+            output.push_str("  ");
+            output.push_str(name);
+        }
+        Some(crate::banner::short(&output, width))
+    }
+
     fn tab(&mut self, reverse: bool) {
         if !self.text.starts_with('/')
             || self.cursor != self.text.len()
@@ -475,6 +581,8 @@ impl Editor {
             KeyCode::Char('e') | KeyCode::End => self.cursor = self.text.len(),
             KeyCode::Char('b') => self.cursor = self.previous(),
             KeyCode::Char('f') => self.cursor = self.next(),
+            KeyCode::Char('p') if self.text.is_empty() => self.insert("/"),
+            KeyCode::Char('p') if self.text.starts_with('/') => self.tab(false),
             KeyCode::Char('p') => self.history(false),
             KeyCode::Char('n') => self.history(true),
             KeyCode::Char('c') => return Action::Interrupt,
@@ -549,6 +657,11 @@ impl Editor {
             KeyCode::Delete => {
                 let end = self.next();
                 self.text.drain(self.cursor..end);
+            }
+            KeyCode::Esc
+                if self.text.starts_with('/') && !self.text.contains(char::is_whitespace) =>
+            {
+                self.replace(String::new())
             }
             KeyCode::Up => self.history(false),
             KeyCode::Down => self.history(true),
@@ -626,6 +739,20 @@ mod tests {
     use super::*;
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn palette_browses_without_submitting() {
+        let mut editor = Editor {
+            commands: vec!["/help".into(), "/model".into()],
+            ..Default::default()
+        };
+        assert!(matches!(editor.control(KeyCode::Char('p')), Action::Edit));
+        assert_eq!(editor.hints(40).unwrap(), "/help  /model");
+        editor.insert("m");
+        assert_eq!(editor.hints(40).unwrap(), "/model");
+        editor.control(KeyCode::Char('p'));
+        assert!(editor.text.starts_with("/model"));
     }
 
     #[test]

@@ -21,6 +21,7 @@ mod operations;
 mod progress;
 mod providers;
 mod recovery;
+mod release;
 mod reports;
 mod sessions;
 mod setup;
