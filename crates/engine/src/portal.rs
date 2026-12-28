@@ -329,7 +329,10 @@ pub async fn begin_login() -> Result<DeviceLogin> {
     let target = LoginTarget::capture(store_path()?).await?;
     let response = client()?.post(format!("{PORTAL}/api/oauth/device/code")).form(&[("client_id",CLIENT_ID),("scope",SCOPE)]).send().await?;
     ensure!(response.status().is_success(),"Nous sign-in returned HTTP {}",response.status());
-    let body: Value = response.json().await?;
+    device_login(response.json().await?, target)
+}
+
+fn device_login(body: Value, target: LoginTarget) -> Result<DeviceLogin> {
     let url = verified_portal_url(body["verification_uri_complete"].as_str().or_else(||body["verification_uri"].as_str()).context("Missing Nous verification URL")?)?;
     Ok(DeviceLogin { verification_url:url.to_string(), user_code:body["user_code"].as_str().context("Missing user code")?.into(),
         device_code:body["device_code"].as_str().context("Missing device code")?.into(), expires:Instant::now()+Duration::from_secs(body["expires_in"].as_u64().unwrap_or(600).min(3600)),
@@ -600,12 +603,23 @@ mod tests {
         replacement.complete(&login_reply("new")).await.unwrap();
     }
 
+    #[test]
+    fn only_a_missing_sign_in_file_has_no_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(file_revision(&dir.path().join("missing")).unwrap().is_none());
+        assert!(file_revision(dir.path()).is_err());
+    }
+
     async fn pending_login(path: PathBuf) -> DeviceLogin {
-        DeviceLogin {
-            verification_url: PORTAL.into(), user_code: "fixture-code".into(),
-            device_code: "fixture-device".into(), expires: Instant::now() + Duration::from_secs(60),
-            interval: 1, target: LoginTarget::capture(path).await.unwrap(),
-        }
+        let target = LoginTarget::capture(path).await.unwrap();
+        let start = Instant::now();
+        let login = device_login(serde_json::json!({
+            "verification_uri": PORTAL, "user_code": "fixture-code",
+            "device_code": "fixture-device", "expires_in": 60, "interval": 1,
+        }), target).unwrap();
+        assert!(login.expires >= start + Duration::from_secs(60));
+        assert!(login.expires <= Instant::now() + Duration::from_secs(60));
+        login
     }
 
     async fn put_login(path: &Path, token: &Tokens) {
