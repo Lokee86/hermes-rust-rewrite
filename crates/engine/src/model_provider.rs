@@ -207,6 +207,19 @@ mod tests {
     static FIXTURE: ModelProvider = FIXTURE_DATA;
 
     #[test]
+    fn unknown_native_provider_and_directsdk_have_distinct_installation_guidance() {
+        let mut manifest = Manifest {
+            name: "no-such-native-provider".into(),
+            kind: "model-provider".into(),
+            version: "1".into(),
+            manifest_version: 1,
+        };
+        assert!(manifest.installation_notice().contains("requires a native Mercury adapter"));
+        manifest.name = "claude-directsdk".into();
+        assert_eq!(manifest.installation_notice(), DIRECTSDK_NOTICE);
+    }
+
+    #[test]
     fn registration_is_idempotent_and_cannot_replace_an_existing_adapter() {
         let kind = register(&FIXTURE).unwrap();
         assert_eq!(register(&FIXTURE).unwrap(), kind);

@@ -150,6 +150,13 @@ fn stock_document_plugin_errors_when_the_renderer_cannot_render() {
 }
 
 #[test]
+fn bundled_provider_registration_exposes_the_paid_claude_adapter() {
+    register_model_providers().unwrap();
+    let id = mercury_engine::model_provider::PluginId::lookup("claude-api").unwrap();
+    assert_eq!(id.provider().base_url, mercury_engine::ANTHROPIC);
+}
+
+#[test]
 fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     let mut config = GatewayConfig::new("fixture", Default::default());
     assert!(config.plugin_tools.is_empty());

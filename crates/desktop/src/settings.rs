@@ -1104,6 +1104,19 @@ mod endpoint_text_tests {
     }
 
     #[test]
+    fn registering_claude_replaces_only_the_anthropic_preset() {
+        use crate::interaction_tests::{element_texts, isolated_ui_test};
+        isolated_ui_test(|| {
+            mercury_gateway::register_model_providers().unwrap();
+            let app = sample_api_key_app();
+            let labels = element_texts(api_keys(&app));
+            assert!(labels.iter().any(|label| label == "OpenRouter"));
+            assert!(!labels.iter().any(|label| label == "Anthropic"));
+            assert_eq!(labels.iter().filter(|label| *label == "Claude API (paid)").count(), 1);
+        });
+    }
+
+    #[test]
     fn api_keys_keeps_selected_endpoint_adjacent_to_its_editor_after_unselected_rows() {
         use super::super::models::{Action, selected_endpoint_profile};
         use crate::interaction_tests::{click_label, element_texts, isolated_ui_test};

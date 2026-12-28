@@ -704,11 +704,14 @@ mod tests {
         };
         store.save(Some("direct"), "Direct", &direct).unwrap();
         assert!(store.pool_config("direct").unwrap() == direct);
+        assert_eq!(store.credential(&direct.base_url).unwrap().as_deref(), Some("direct-fixture"));
         let mut document = store.read().unwrap();
         let record = document.endpoints.iter_mut().find(|row| row.id == "direct").unwrap();
         record.scope = "https://other.example/v1".into();
         store.write(&document).unwrap();
         assert_eq!(store.pool_config("direct").err(), Some("saved endpoint scope unavailable"));
+        assert!(store.credential(&direct.base_url).unwrap().is_none());
+        assert!(store.credential("https://other.example/v1").unwrap().is_none());
 
         fs::write(dir.path().join("endpoints.json"), "private fixture contents").unwrap();
         assert_eq!(store.pool_config("direct").err(), Some("endpoint store unreadable"));

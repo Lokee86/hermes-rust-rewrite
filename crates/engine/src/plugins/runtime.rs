@@ -781,6 +781,14 @@ impl Activation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_provider_manifests_cannot_start_as_python_servers() {
+        let yaml = "name: claude-directsdk\nkind: model-provider\nmanifest_version: 2\nversion: 1.0.0\n";
+        assert_eq!(model_provider_issue(yaml).as_deref(), Some(crate::model_provider::DIRECTSDK_NOTICE));
+        assert!(model_provider_issue("kind: model-provider\n").is_some());
+        assert!(model_provider_issue("kind: exclusive\n").is_none());
+    }
     use tempfile::tempdir;
     use tokio::time::timeout;
 

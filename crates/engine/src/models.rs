@@ -1290,6 +1290,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_proxy_catalog_must_not_borrow_a_matching_managed_account() {
+        let account = accounts::CATALOG.iter().find(|entry| {
+            entry.base_url.starts_with("https://") && accounts::for_base_url(entry.base_url).is_some()
+        }).unwrap();
+        let config = catalog_config(Config {
+            kind: ProviderKind::CliProxyApi,
+            base_url: account.base_url.into(),
+            api_key: String::new(),
+            ..Default::default()
+        }, |_| std::future::ready(Ok("wrong-account".into()))).await.unwrap();
+        assert!(config.api_key.is_empty());
+    }
+
+    #[tokio::test]
     async fn managed_catalog_configuration_resolves_account_tokens() {
         for account in accounts::CATALOG.iter().filter(|account| accounts::for_base_url(account.base_url).is_some()) {
             let config = catalog_config(Config {
