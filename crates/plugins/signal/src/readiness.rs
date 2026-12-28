@@ -417,7 +417,7 @@ impl Daemon {
         }
         self.exchange(&request)
             .await
-            .filter(|reply| reply["id"] == id.as_str())
+            .filter(|reply| valid_rpc_reply(reply, &id))
             .ok_or(Readiness::DaemonUnavailable)
     }
 
@@ -459,6 +459,18 @@ impl Daemon {
             StatusCode::BAD_REQUEST => Err(Readiness::AccountMissing),
             _ => Err(Readiness::DaemonUnavailable),
         }
+    }
+}
+
+// A matching ID cannot turn contradictory success/error evidence into a verified account.
+fn valid_rpc_reply(reply: &Value, id: &str) -> bool {
+    if reply["jsonrpc"] != "2.0" || reply["id"] != id {
+        return false;
+    }
+    match (reply.get("result"), reply.get("error")) {
+        (Some(_), None) => true,
+        (None, Some(error)) => error["code"].is_i64() && error["message"].is_string(),
+        _ => false,
     }
 }
 
