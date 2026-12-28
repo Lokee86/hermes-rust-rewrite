@@ -102,7 +102,7 @@ pub mod media_tools;
 pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_may_have_turns, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub mod cliproxyapi;
 pub mod fallback;
-pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, GOOGLE_AI_STUDIO, MARTLLM, HARYAI, CLIPROXYAPI, OPENCODE_GO, COMMANDCODE};
+pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, GOOGLE_AI_STUDIO, MARTLLM, HARYAI, TRUSTEDROUTER, CLIPROXYAPI, OPENCODE_GO, COMMANDCODE};
 pub use history::{Store as ConversationWriter, persist_with_retry};
 use history::{PromptSnapshot, Store};
 use std::sync::Arc;

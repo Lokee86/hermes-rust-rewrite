@@ -582,7 +582,7 @@ fn api_keys(app: &Mercury) -> Element<'_, Message> {
     let mut content=column![section_heading("key",tr("API keys"),app.dark)].spacing(12);
     let plugins = mercury_engine::model_provider::registered();
     let has_claude_api = plugins.iter().any(|id| id.as_str() == "claude-api");
-    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::GoogleAiStudio,Preset::MartLlm,Preset::HaryAi,Preset::OpenCodeGo,Preset::CommandCode]
+    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::GoogleAiStudio,Preset::MartLlm,Preset::HaryAi,Preset::TrustedRouter,Preset::OpenCodeGo,Preset::CommandCode]
         .into_iter().filter(|preset| *preset != Preset::Anthropic || !has_claude_api)
         .chain(plugins.into_iter().map(Preset::Plugin))
     {

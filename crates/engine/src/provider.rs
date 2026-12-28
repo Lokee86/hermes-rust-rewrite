@@ -20,6 +20,7 @@ pub const ANTHROPIC: &str = "https://api.anthropic.com/v1";
 pub const GOOGLE_AI_STUDIO: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 pub const MARTLLM: &str = "https://api.martllm.com/v1";
 pub const HARYAI: &str = "https://api.haryai.com/v1";
+pub const TRUSTEDROUTER: &str = "https://api.trustedrouter.com/v1";
 pub const CLIPROXYAPI: &str = "http://127.0.0.1:8317/v1";
 pub const OPENCODE_GO: &str = "https://opencode.ai/inference/go";
 pub const COMMANDCODE: &str = "https://api.commandcode.ai/provider/v1";
@@ -246,6 +247,7 @@ impl Config {
                     | "generativelanguage.googleapis.com"
                     | "api.martllm.com"
                     | "api.haryai.com"
+                    | "api.trustedrouter.com"
             )
         ) {
             ensure!(
@@ -525,6 +527,10 @@ fn is_codex_subscription_url(url: &Url) -> bool {
     url.host_str() == Some("chatgpt.com") && url.path().starts_with("/backend-api/codex")
 }
 
+fn is_trustedrouter(url: &Url) -> bool {
+    url.host_str() == Some("api.trustedrouter.com")
+}
+
 fn is_loopback(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
@@ -557,6 +563,7 @@ fn official_key_env(base_url: &str) -> Option<&'static str> {
         ) => Some("GEMINI_API_KEY"),
         ("api.martllm.com", "/v1" | "/v1/chat/completions") => Some("MARTLLM_API_KEY"),
         ("api.haryai.com", "/v1" | "/v1/chat/completions") => Some("HARYAI_API_KEY"),
+        ("api.trustedrouter.com", "/v1" | "/v1/chat/completions") => Some("TRUSTEDROUTER_API_KEY"),
         ("opencode.ai", "/inference/go" | "/zen/go" | "/zen/go/v1") => Some("OPENCODE_GO_API_KEY"),
         ("api.commandcode.ai", "/provider/v1" | "/provider") => Some("COMMAND_CODE_API_KEY"),
         _ => None,
@@ -2562,6 +2569,9 @@ impl Provider {
             }
             request = request.header("x-title", "Mercury");
         }
+        if is_trustedrouter(endpoint) {
+            request = request.header("x-title", "Mercury");
+        }
         if self.config.kind.is_commandcode() && self.options.zdr {
             // ZDR is a per-request header, never a body field. Omitting it silently would hand
             // the user the weaker default retention posture.
@@ -2601,9 +2611,17 @@ impl Provider {
             if let Some(version) = version {
                 endpoint.query_pairs_mut().append_pair("client_version", version);
             }
+            // TrustedRouter publishes its catalog: ask for the text models and leave the key out.
+            let public = is_trustedrouter(&endpoint);
+            if public {
+                endpoint.query_pairs_mut().append_pair("output_modalities", "text");
+            }
             let request = self.client.get(endpoint.clone())
                 .header("accept", "application/json")
                 .timeout(Duration::from_secs(35));
+            if public {
+                return request;
+            }
             if self.config.kind == ProviderKind::CliProxyApi {
                 let key = self.config.api_key.trim();
                 if key.is_empty() { request } else { request.bearer_auth(key) }
