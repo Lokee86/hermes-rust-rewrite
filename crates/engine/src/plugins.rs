@@ -1263,6 +1263,9 @@ fn read_package(root: &Path) -> Result<Package> {
         let yaml = ["plugin.yaml", "plugin.yml"].iter().map(|f| root.join(f)).find(|f| f.is_file());
         let Some(yaml) = yaml else { bail!("This repository has no plugin.json or plugin.yaml at the pinned commit") };
         let text = fs::read_to_string(&yaml)?;
+        if let Some(provider) = crate::model_provider::Manifest::discover(&text)? {
+            bail!("{}", provider.installation_notice());
+        }
         if !root.join("__init__.py").is_file() {
             return desktop_package(root, &text);
         }

@@ -29,6 +29,7 @@ Start with [the workflow tracker](https://github.com/itsflownium/mercury-hermes-
 
 ## References
 
+- [Configure Claude API and native model providers](configuration-reference.md#claude-api-and-native-model-providers).
 - [Configuration and build reference](configuration-reference.md) for providers, plugins, packaging and source builds.
 - [Gateway API and headless operations](../crates/gateway/README.md)
 - [Messaging adapter contract](../crates/gateway/ADAPTER_CONTRACT.md)

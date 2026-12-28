@@ -1,0 +1,18 @@
+[package]
+name = "mercury-subscription-proxy-plugin"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+axum = "0.8"
+futures-util = "0.3"
+mercury-engine = { path = "../../engine" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { workspace = true, features = ["net", "signal"] }
+
+[dev-dependencies]
+tempfile = "3"

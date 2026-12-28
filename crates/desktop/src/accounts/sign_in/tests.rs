@@ -167,9 +167,14 @@ fn sign_in_card_distinguishes_provider_login_from_terminal_and_retry() {
             assert!(labels.iter().any(|line| line == tr(label)), "{labels:?}");
         }
         assert!(!labels.iter().any(|line| line == tr("Try again")));
-        let _ = progress(&mut app, run, Progress::Done(Outcome::Failed(Some(37))));
+        let _ = progress(&mut app, run, Progress::Done(Outcome::Failed { code: Some(37), message: None }));
         let labels = element_texts(super::super::view(&app));
         assert!(labels.iter().any(|line| line.contains(tr(provider.name)) && line.contains("37")));
+        let _ = progress(&mut app, run, Progress::Done(Outcome::Failed {
+            code: Some(3), message: Some("Login failed: the server said no.".into()),
+        }));
+        let labels = element_texts(super::super::view(&app));
+        assert!(labels.iter().any(|line| line.contains("Login failed: the server said no.")));
         assert!(labels.iter().all(|line| line != tr("Submit code") && line != tr("Open sign-in page")));
         let retry = click_label(super::super::view(&app), tr("Try again"));
         assert!(matches!(retry.as_slice(), [Message::Account(Action::Retry(n))] if *n == run));

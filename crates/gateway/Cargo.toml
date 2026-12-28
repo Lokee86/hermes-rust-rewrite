@@ -18,6 +18,7 @@ openai-server = ["dep:mercury-openai-plugin"]
 a2a = ["dep:mercury-a2a-plugin"]
 acp = ["dep:mercury-acp-plugin"]
 codex-runtime = ["dep:mercury-codex-runtime-plugin"]
+subscription-proxy = ["dep:mercury-subscription-proxy-plugin"]
 signal-delivery = ["dep:mercury-signal-plugin"]
 relay = ["dep:mercury-relay-plugin"]
 signal = ["signal-delivery"]
@@ -33,12 +34,14 @@ timeline = ["dep:mercury-timeline-plugin", "dep:mercury-engine"]
 management = ["dep:mercury-management-plugin"]
 
 [dependencies]
+mercury-claude-api-plugin = { path = "../providers/claude-api" }
 mercury-handoff-plugin = { path = "../plugins/handoff", optional = true }
 mercury-local-prompt-history-plugin = { path = "../plugins/prompt-history", optional = true }
 mercury-openai-plugin = { path = "../plugins/openai", optional = true }
 mercury-a2a-plugin = { path = "../plugins/a2a", optional = true }
 mercury-acp-plugin = { path = "../plugins/acp", optional = true }
 mercury-codex-runtime-plugin = { path = "../plugins/codex-runtime", optional = true }
+mercury-subscription-proxy-plugin = { path = "../plugins/subscription-proxy", optional = true }
 mercury-pdf-plugin = { path = "../plugins/pdf", optional = true }
 mercury-computer-use-plugin = { path = "../plugins/computer-use", optional = true }
 mercury-image-plugin = { path = "../plugins/image", optional = true }

@@ -12,7 +12,7 @@ Start with [first chat](first-chat.md) or [switch from Hermes](migrate-to-mercur
 
 ## About the downloads
 
-Mercury’s updater is in **Settings › About**. When enabled, automatic checks run at startup and every six hours, including scheduled prereleases if selected. The app checks the downloaded package’s SHA-256 before opening it; you finish installation. See [upgrade and recovery](local-runtime.md#upgrade-an-existing-installation).
+Mercury’s updater is in **Settings › About**. When enabled, automatic checks run at startup and every six hours. Stable installs receive stable releases only. Builds of main can also receive newer scheduled builds. When you choose **Update now**, Mercury verifies the package’s SHA-256 before starting the update. See [upgrade and recovery](local-runtime.md#upgrade-an-existing-installation).
 
 Every build comes from [the CI workflow](../.github/workflows/build.yml), which runs the test suite on all three platforms, then starts each packaged app and requires its window. Windows and macOS signing depend on the release credentials available to CI. macOS notarization also requires a notary key. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 
@@ -138,6 +138,14 @@ Native clients can list the current provider and saved CLIProxyAPI endpoints wit
 
 Mercury saves the catalog after discovery, including group membership, model limits, and routing metadata. Startup loads it from disk. A new billing route can reuse the source catalog when it shares the proxy URL, client key, and management key. Opening the model picker or calling `model.options` refreshes a catalog after 30 seconds, with the saved list available if the refresh fails. A successful empty catalog clears the old models. When moving from Python, run discovery once to warm Mercury's credential-scoped cache. Choose **Refresh** in the model picker or pass `{"refresh":true}` to `model.options` to reload immediately.
 
+## Claude API and native model providers
+
+Choose **Providers → API keys → Claude API (paid)**. Enter your [Claude Console](https://platform.claude.com/) API key, choose **Discover models**, select an available model and save. Discovery reads the model catalog. Sending prompts uses separate API billing. Existing saved Anthropic endpoints remain available with their original keys and routing settings.
+
+For the bundled gateway, select `MERCURY_PROVIDER_KIND=claude-api`, set `MERCURY_MODEL` to your model ID and provide `ANTHROPIC_API_KEY` through your secret manager. An explicit `MERCURY_API_KEY` takes precedence. Leave `MERCURY_BASE_URL` unset. Mercury pins discovery and inference to `https://api.anthropic.com/v1`, refuses redirects and rejects subscription tokens. Native provider plugins require explicit selection and cannot be used as automatic fallback routes. Failures stay on the selected provider.
+
+Mercury recognizes the v2 manifest for [Claude Subscription DirectSDK](https://github.com/NousResearch/hermes-official-plugins/tree/main/claude-subscription-directsdk). Installation stops before loading its Python entry point or running its commands. [Anthropic's authentication rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) prohibit routing third-party requests through consumer subscription credentials. Mercury does not sign in through Claude Code, read its credentials or convert a subscription selection into a paid request.
+
 ## Command Code
 
 Under **Providers → Accounts → Command Code** (or **API keys → Command Code**), paste a Command Code API key and choose **Discover models**. The catalog at `https://api.commandcode.ai/provider/v1/models` is public, so discovery works before a key is entered; inference still requires one. Each model lists `supported_endpoints` (`/chat/completions`, `/responses`, `/messages`) and Mercury routes to the matching native wire — Responses for `gpt-*`, Messages for `claude-*`, Chat Completions otherwise — and saves that route with the endpoint so compaction, plugin inference, and remote sessions reuse it. A `400 unsupported_model` re-resolves the route once from the catalog. Command Code takes `Authorization: Bearer` on every route, including Messages, and Mercury adds `anthropic-version` there.
@@ -202,7 +210,7 @@ The optional computer-use plugin (the gateway's `computer-use` feature, off by d
 | --- | --- |
 | [Named mixtures](../crates/plugins/moa/src/lib.rs) | Optional Rust adapter and [one-shot runner](../crates/plugins/moa/examples/mixture.rs) for saved endpoints with structured output. No chat command or automatic startup. |
 | [Codex app-server](#codex-app-server) | Optional, one-turn gateway CLI client. Mercury 0.5.0 with Codex CLI 0.169.0 on Windows. Conversation only, with an isolated runtime home and no action grants. |
-| Subscription proxy | Unavailable. This adapter starts no listener. |
+| [Subscription proxy](#subscription-proxy) | Optional local gateway CLI listener for one profile's OpenAI-compatible subscription account. No listener and no traffic capture unless the profile opts in and the operator starts it. |
 
 Create `moa.json` in the selected Mercury profile. Replace each example ID with a saved endpoint ID from that profile and each model with a model available there. Use reviewed presets, explicit `endpoint:<id>` targets with saved keys, and model IDs without `opencode/` or `opencode-go/` prefixes. Endpoint groups and keyless routes are excluded.
 
@@ -258,6 +266,31 @@ printf '%s' 'Summarize these notes' | mercury-gateway codex-runtime run /path/to
 Each run starts an ephemeral thread. The client requests a read-only sandbox with environment access disabled. It verifies the project and route before sending the prompt and never accepts runtime action requests. The newline-delimited JSON stream shows text deltas, declined requests and a final report with the client and runtime versions, approval mode, last action and completion reason. Ctrl+C interrupts the current turn. A missing or unsupported runtime reports `unavailable`. Only the tested version is enabled because the empty environment list is experimental.
 
 Set `enabled` to `false` or remove the selection file to hide this adapter. A nonlocal terminal backend also removes it from `list`. The [runtime tests](../crates/plugins/codex-runtime/src/tests.rs) include an installed-client check with a temporary project and a loopback Responses fixture. Set `MERCURY_TEST_CODEX` to the absolute executable path and run `cargo test --locked -p mercury-codex-runtime-plugin --lib -- --include-ignored`.
+
+### Subscription proxy
+
+Build the optional command with `cargo build --locked -p mercury-gateway --features subscription-proxy`. The command is local to the operator and starts no listener unless the profile opts in and the operator runs it. It logs no request bodies and leaves ordinary provider chat alone.
+
+Save `subscription-proxy.json` in the profile directory. Choose the profile's own saved account: `nous` (Nous Portal) or `xai-oauth` (xAI). The listen address defaults to `127.0.0.1:8645`.
+
+```json
+{
+  "enabled": true,
+  "account": "nous",
+  "listen": "127.0.0.1:8645"
+}
+```
+
+```sh
+mercury-gateway subscription-proxy status /path/to/profile
+mercury-gateway subscription-proxy serve /path/to/profile
+```
+
+`serve` reads only that profile's credential store and renews the sign-in when near expiry. It attaches the profile's token to upstream requests and leaves the client's bearer, cookie and `x-api-key` behind. A request may use `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings` or `GET /v1/models`; every other path or method is refused before a credential is read. Response status, body, SSE streams and the `Content-Type`, `Location` and `Retry-After` headers are relayed unchanged; an upstream redirect is returned rather than followed. Cancelling the client connection drops the upstream request.
+
+Only numeric loopback addresses are allowed. Any local process that can connect can use the selected subscription. The proxy checks the host and browser origin, rejects cross-site requests and limits request bodies to 1 MiB. Rotating the profile's saved account takes effect on the next request, including one upstream refusal retried once with the rotated token; revoking it makes requests answer `401` without contacting the provider. Another profile's credentials or configuration are never read.
+
+A listener serves one profile. A second profile that enables the same address fails to bind. Stop the listener with Ctrl+C. Set `enabled` to `false` or remove the selection file to prevent another start. The [adapter tests](../crates/plugins/subscription-proxy/src/tests.rs) cover the guards, routing, account rotation and revocation and client cancellation; the [gateway test](../crates/gateway/tests/subscription_proxy.rs) covers the CLI opt-in and a signed-out profile.
 
 ## Python plugins
 

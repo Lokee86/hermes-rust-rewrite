@@ -1,4 +1,5 @@
 mod interrupted_batch;
+mod model_plugin;
 mod persistent;
 use super::*;
 use crate::usage::Meter;
@@ -4058,4 +4059,165 @@ async fn a_clip_a_route_cannot_take_is_named_as_left_out_and_never_dropped() {
         assert_eq!(sent.matches(&note(reason)).count(), 1, "{protocol} {mode:?} {model}: {sent}");
         assert!(sent.contains("Listen to this"));
     }
+}
+
+#[tokio::test]
+async fn google_ai_studio_tool_call_without_index_stop_finish_and_thought_signature() {
+    let extra = json!({"google": {"thought_signature": "sig-abc123"}});
+    let stream_body: &'static str = Box::leak(
+        format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": "call_gemini_1",
+                            "type": "function",
+                            "function": {"name": "get_time", "arguments": "{}"},
+                            "extra_content": extra
+                        }]
+                    }
+                }]
+            }),
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"role": "assistant"},
+                    "finish_reason": "stop"
+                }]
+            })
+        )
+        .into_boxed_str(),
+    );
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move { sse(stream_body) }),
+    );
+    let (base, server) = serve(app).await;
+    let route = Provider::new(config(format!("{base}/v1"))).unwrap();
+    let output = route
+        .stream_with_evidence(vec![json!({"role": "user", "content": "What time is it?"})], &[], |_| Ok(()))
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(output.calls.len(), 1);
+    assert_eq!(output.calls[0].id, "call_gemini_1");
+    assert_eq!(output.calls[0].name, "get_time");
+    assert_eq!(output.calls[0].arguments, "{}");
+
+    let saved = output.continuation.expect("expected continuation with extra_content");
+    assert_eq!(saved.call_extra_content.get("call_gemini_1"), Some(&extra));
+
+    let mut history = History::default();
+    history.turns.push(crate::history::Turn {
+        attachments: Vec::new(),
+        prompt: "What time is it?".into(),
+        context: String::new(),
+        model: "models/gemini-4-helium".into(),
+        entries: vec![Entry::Assistant {
+            text: String::new(),
+            calls: output.calls.clone(),
+            continuation: Some(saved.clone()),
+        }],
+        status: Status::Complete,
+        message_times: Vec::new(),
+    });
+    let same_route = conversation_messages(&history, std::path::Path::new("."), Some(saved.route.as_str())).unwrap();
+    assert_eq!(same_route[2]["tool_calls"][0]["extra_content"], extra);
+
+    let other_route = conversation_messages(&history, std::path::Path::new("."), Some("https://other.example/v1")).unwrap();
+    assert!(other_route[2]["tool_calls"][0].get("extra_content").is_none());
+    let mut saved = Some(saved);
+    crate::history::ProviderContinuation::clear_reasoning(&mut saved, true);
+    assert!(saved.is_none());
+}
+
+#[test]
+fn indexless_parallel_tool_calls_and_argument_continuations_preserve_order() {
+    let mut stream = OpenAiStream::default();
+    let first = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [
+                    {"id": "call_a", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":"}},
+                ]
+            }
+        }]
+    })
+    .to_string();
+    let cont = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [
+                    {"function": {"arguments": "\"a.txt\"}"}}
+                ]
+            }
+        }]
+    })
+    .to_string();
+    let second = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [
+                    {"id": "call_b", "type": "function", "function": {"name": "list_dir", "arguments": "{}"}}
+                ]
+            },
+            "finish_reason": "stop"
+        }]
+    })
+    .to_string();
+
+    assert!(!stream.accept(&first, &mut |_| Ok(())).unwrap());
+    assert!(!stream.accept(&cont, &mut |_| Ok(())).unwrap());
+    assert!(!stream.accept(&second, &mut |_| Ok(())).unwrap());
+    let calls = stream.finish().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!((calls[0].id.as_str(), calls[0].name.as_str(), calls[0].arguments.as_str()), ("call_a", "read_file", "{\"path\":\"a.txt\"}"));
+    assert_eq!((calls[1].id.as_str(), calls[1].name.as_str(), calls[1].arguments.as_str()), ("call_b", "list_dir", "{}"));
+}
+
+#[test]
+fn indexless_fragments_follow_the_last_addressed_call() {
+    let mut stream = OpenAiStream::default();
+    for part in [
+        json!({"id":"a","function":{"name":"read_file","arguments":"{\"path\":"}}),
+        json!({"id":"b","function":{"name":"list_dir","arguments":"{}"}}),
+        json!({"id":"a","function":{"arguments":"\"a"}}),
+        json!({"function":{"arguments":".txt\"}"}}),
+    ] {
+        stream.accept_call(serde_json::from_value(part).unwrap()).unwrap();
+    }
+    stream.finish = Some("stop".into());
+    let calls = stream.finish().unwrap();
+    assert_eq!(calls[0].id, "a");
+    assert_eq!(calls[0].arguments, r#"{"path":"a.txt"}"#);
+    assert_eq!(calls[1].arguments, "{}");
+}
+
+#[test]
+fn indexless_calls_reject_orphans_excess_calls_and_oversize_metadata() {
+    let mut stream = OpenAiStream::default();
+    let part = |value| serde_json::from_value(value).unwrap();
+    assert!(stream.accept_call(part(json!({"function":{"arguments":"{}"}}))).is_err());
+    for i in 0..MAX_TOOL_CALLS {
+        stream.accept_call(part(json!({"id":i.to_string()}))).unwrap();
+    }
+    assert!(stream.accept_call(part(json!({"id":"another"}))).is_err());
+    assert!(stream.accept_call(part(json!({"id":"0","extra_content":"x".repeat(MAX_ARGUMENT_BYTES)}))).is_err());
+}
+
+#[test]
+fn indexed_tool_call_with_stop_is_still_incomplete() {
+    let mut stream = OpenAiStream::default();
+    let event = json!({"choices":[{"index":0,"finish_reason":"stop","delta":{"tool_calls":[
+        {"index":0,"id":"a","function":{"name":"list_dir"}}
+    ]}}]});
+    stream.accept(&event.to_string(), &mut |_| Ok(())).unwrap();
+    assert!(stream.finish().is_err());
 }

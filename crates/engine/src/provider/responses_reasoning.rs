@@ -202,6 +202,7 @@ pub(super) fn capture(scope: &str, output: Vec<Value>) -> Option<ProviderContinu
         route: scope.to_owned(),
         reasoning_content: String::new(),
         parts,
+        call_extra_content: Default::default(),
     })
 }
 

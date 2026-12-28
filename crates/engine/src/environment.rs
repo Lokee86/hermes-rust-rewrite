@@ -54,9 +54,10 @@ pub fn nonempty(key: &str) -> Result<Option<String>> {
 }
 
 pub fn validate_provider() -> Result<()> {
-    if let Some(kind) = var("MERCURY_PROVIDER_KIND")? {
-        ensure!(matches!(kind.as_str(), "auto" | "cliproxyapi" | "opencode_go" | "commandcode"),
-            "Invalid MERCURY_PROVIDER_KIND. Expected auto, cliproxyapi, opencode_go or commandcode");
+    if let Some(kind) = var("MERCURY_PROVIDER_KIND")?
+        && !matches!(kind.as_str(), "auto" | "cliproxyapi" | "opencode_go" | "commandcode")
+    {
+        crate::model_provider::PluginId::lookup(&kind).map_err(anyhow::Error::msg)?;
     }
     if let Some(value) = var("MERCURY_COMMANDCODE_ZDR")? {
         ensure!(matches!(value.trim(), "0" | "1" | "true" | "false" | "on" | "off"), "Invalid MERCURY_COMMANDCODE_ZDR");
@@ -102,7 +103,8 @@ fn plugin_inherits(key: &str) -> bool {
 
 /// The app's own provider credential and settings, which no plugin process receives.
 fn app_owned(key: &str) -> bool {
-    ["MERCURY_API_KEY", crate::cliproxyapi::SETTINGS_ENV].into_iter().flat_map(|name| [Some(name), legacy(name)]).flatten()
+    crate::model_provider::owns_key_env(key)
+        || ["MERCURY_API_KEY", crate::cliproxyapi::SETTINGS_ENV].into_iter().flat_map(|name| [Some(name), legacy(name)]).flatten()
         .any(|name| if cfg!(windows) { key.eq_ignore_ascii_case(name) } else { key == name })
 }
 
@@ -369,6 +371,9 @@ mod tests {
         const CHILD: &str = "MERCURY_TEST_PROVIDER_VALIDATION";
         if let Ok(expected) = std::env::var(CHILD) {
             let result = validate_provider();
+            if expected.contains("MERCURY_PROVIDER_KIND") {
+                assert_eq!(crate::Config::from_profile_env(None).kind, crate::ProviderKind::Unavailable);
+            }
             if expected == "valid" {
                 result.unwrap();
             } else {
@@ -380,6 +385,9 @@ mod tests {
         for (key, value, expected) in [
             ("MERCURY_PROVIDER_KIND", "commandcode", "valid"),
             ("MERCURY_PROVIDER_KIND", "unknown", "Invalid MERCURY_PROVIDER_KIND"),
+            ("MERCURY_PROVIDER_KIND", "  ", "Invalid MERCURY_PROVIDER_KIND"),
+            #[cfg(any(unix, windows))]
+            ("MERCURY_PROVIDER_KIND", "<non-unicode>", "MERCURY_PROVIDER_KIND must contain valid Unicode"),
             ("MERCURY_COMMANDCODE_ZDR", " true ", "valid"),
             ("MERCURY_COMMANDCODE_ZDR", "sometimes", "Invalid MERCURY_COMMANDCODE_ZDR"),
             ("MERCURY_BASE_URL", "https://example.test/v1", "valid"),
@@ -387,6 +395,13 @@ mod tests {
             ("MERCURY_BASE_URL", "file:///invalid", "Invalid MERCURY_BASE_URL"),
             ("MERCURY_BASE_URL", "not a URL", "Invalid MERCURY_BASE_URL"),
         ] {
+            let raw = match value {
+                #[cfg(unix)]
+                "<non-unicode>" => <OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff]),
+                #[cfg(windows)]
+                "<non-unicode>" => <OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800]),
+                _ => OsString::from(value),
+            };
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "environment::tests::provider_validation_checks_the_selected_value"])
                 .env(CHILD, expected)
@@ -396,7 +411,7 @@ mod tests {
                 .env("MERCURY_COMMANDCODE_ZDR", "off")
                 .env("MERCURY_BASE_URL", "http://127.0.0.1:1")
                 .env(legacy(key).unwrap(), "invalid-legacy")
-                .env(key, value)
+                .env(key, raw)
                 .output().unwrap();
             assert!(child.status.success(), "{key}={value}: {}{}", String::from_utf8_lossy(&child.stdout),
                 String::from_utf8_lossy(&child.stderr));

@@ -26,6 +26,14 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 use tokio::sync::Notify;
 
+// Older installations may still list model-provider packages as Python servers.
+fn model_provider_issue(manifest: &str) -> Option<String> {
+    match crate::model_provider::Manifest::discover(manifest) {
+        Ok(header) => header.map(|provider| provider.installation_notice()),
+        Err(error) => Some(error.to_string()),
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct PluginCommand {
     pub name: String,
@@ -350,13 +358,15 @@ impl PluginRuntime {
             let id = installed.name.clone();
             let policy_issue = (!matches!(provenance.state, ProvenanceState::Trusted))
                 .then(|| provenance.reason.unwrap_or_else(|| "Plugin provenance could not be verified".into()));
+            let plugin_root = dir(&self.root).join(&id);
+            let manifest = policy_issue.is_none().then(|| ["plugin.yaml", "plugin.yml"].iter().find_map(|file| {
+                fs::read_to_string(plugin_root.join(file)).ok()
+            })).flatten().unwrap_or_default();
+            let policy_issue = policy_issue.or_else(|| model_provider_issue(&manifest));
             if policy_issue.is_some() {
                 blocked.insert(id.clone());
             }
-            let plugin_root = dir(&self.root).join(&id);
-            let exclusive = policy_issue.is_none() && ["plugin.yaml", "plugin.yml"].iter().find_map(|file| {
-                fs::read_to_string(plugin_root.join(file)).ok()
-            }).is_some_and(|manifest| yaml_field(&manifest, "kind") == "exclusive");
+            let exclusive = yaml_field(&manifest, "kind") == "exclusive";
             let activation = if policy_issue.is_none() && installed.enabled && (!exclusive || selected.as_ref() == Some(&id)) {
                 present.insert(id.clone());
                 let key = Revision::read(&self.root, &installed);
@@ -771,6 +781,14 @@ impl Activation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_provider_manifests_cannot_start_as_python_servers() {
+        let yaml = "name: claude-directsdk\nkind: model-provider\nmanifest_version: 2\nversion: 1.0.0\n";
+        assert_eq!(model_provider_issue(yaml).as_deref(), Some(crate::model_provider::DIRECTSDK_NOTICE));
+        assert!(model_provider_issue("kind: model-provider\n").is_some());
+        assert!(model_provider_issue("kind: exclusive\n").is_none());
+    }
     use tempfile::tempdir;
     use tokio::time::timeout;
 

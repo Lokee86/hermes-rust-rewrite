@@ -5422,6 +5422,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-claude-api-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "mercury-engine",
+]
+
+[[package]]
 name = "mercury-cliproxyapi-launcher"
 version = "0.5.0"
 dependencies = [
@@ -5539,6 +5547,7 @@ dependencies = [
  "reqwest",
  "rfd",
  "ring",
+ "rustix 1.1.6",
  "same-file",
  "secret-service",
  "serde",
@@ -5637,6 +5646,7 @@ dependencies = [
  "ring",
  "rusqlite",
  "rustix 1.1.6",
+ "same-file",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5660,6 +5670,7 @@ dependencies = [
  "futures-util",
  "mercury-a2a-plugin",
  "mercury-acp-plugin",
+ "mercury-claude-api-plugin",
  "mercury-codex-runtime-plugin",
  "mercury-computer-use-plugin",
  "mercury-discord-plugin",
@@ -5678,6 +5689,7 @@ dependencies = [
  "mercury-reliquary-plugin",
  "mercury-signal-plugin",
  "mercury-slack-plugin",
+ "mercury-subscription-proxy-plugin",
  "mercury-teams-plugin",
  "mercury-telegram-plugin",
  "mercury-timeline-plugin",
@@ -5982,6 +5994,21 @@ dependencies = [
  "tokio-util",
  "unicode-segmentation",
  "url",
+]
+
+[[package]]
+name = "mercury-subscription-proxy-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures-util",
+ "mercury-engine",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

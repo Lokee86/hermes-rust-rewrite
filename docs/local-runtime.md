@@ -22,12 +22,25 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 
 ## Upgrade an existing installation
 
+Stable installs receive only newer stable releases. Builds of main also receive
+newer scheduled `-main.<run>` builds.
+
 Mercury offers a direct download when the release page, version tag, platform
-asset and published SHA-256 agree. The desktop checks the file again when you
-choose **Quit and install** or **Show in folder**. If the file is missing,
-changed, or replaced by a link, download the update again. Mercury leaves
-existing files in place when this check fails. Finish any active response
-and resolve pending approvals before starting the installer.
+asset and published SHA-256 agree. Choosing **Update now** downloads the release
+(if not already saved), re-verifies the file handle against the published
+SHA-256 digest, and starts the update without calling any model. If the saved
+file is missing, changed, or replaced by a link, download the update again.
+Mercury leaves existing files in place when this check fails. Finish any active
+response and resolve pending approvals before starting the update.
+
+On Linux, when Mercury runs from a dedicated, user-writable per-user bundle
+(such as `~/.local/opt/mercury/bin/mercury`), **Update now** extracts directly
+from a private copy of the hashed bytes into a sibling staging folder, checks
+`bin/mercury --version`, atomically exchanges the bundle directory via
+`renameat2(RENAME_EXCHANGE)` while preserving the prior install beside it, and
+relaunches Mercury. System-managed or shared-prefix installs (such as `/usr` or
+a standalone `~/.local/bin/mercury`) are never replaced in place; Mercury opens
+the download folder instead.
 
 The checksum identifies the uploaded bytes. Verify the platform signature
 and installer publisher separately before installing.

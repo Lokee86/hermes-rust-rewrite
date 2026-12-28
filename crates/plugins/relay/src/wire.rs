@@ -15,6 +15,19 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message as
 
 pub(super) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// A frame-ending failure with the WebSocket close code when the peer sent one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Closed {
+    pub failure: Failure,
+    pub close: Option<u16>,
+}
+
+impl From<Failure> for Closed {
+    fn from(failure: Failure) -> Self {
+        Self { failure, close: None }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Unit {
@@ -45,20 +58,23 @@ pub(super) struct Limits {
     max: usize,
 }
 
-pub(super) async fn handshake(socket: &mut Socket, identity: &Identity) -> Result<Limits, Failure> {
+pub(super) async fn handshake_ended(
+    socket: &mut Socket,
+    identity: &Identity,
+) -> Result<Limits, Closed> {
     write(
         socket,
         json!({"type":"hello", "platform":"telegram", "botId":identity.bot_id}),
     )
     .await?;
-    let frame = next(socket).await?;
+    let frame = next_ended(socket).await?;
     if frame["type"] != "descriptor"
         || !matches_identity(&frame, identity)
         || !matches_identity(&frame["descriptor"], identity)
     {
-        return Err(Failure::Configuration);
+        return Err(Failure::Configuration.into());
     }
-    negotiate(&frame["descriptor"])
+    negotiate(&frame["descriptor"]).map_err(Closed::from)
 }
 
 pub(super) fn negotiate(descriptor: &Value) -> Result<Limits, Failure> {
@@ -120,20 +136,31 @@ pub(super) async fn read_frame(
     frame.and_then(Result::ok).ok_or(Failure::Retryable)
 }
 
-pub(super) async fn next(socket: &mut Socket) -> Result<Value, Failure> {
+pub(super) async fn next_ended(socket: &mut Socket) -> Result<Value, Closed> {
     loop {
         match read_frame(socket, Duration::from_secs(30), Duration::from_secs(60)).await? {
             Frame::Text(text) => {
-                return serde_json::from_str(&text).map_err(|_| Failure::Configuration);
+                return serde_json::from_str(&text).map_err(|_| Failure::Configuration.into());
             }
-            Frame::Close(Some(close)) if u16::from(close.code) == 4401 => {
-                return Err(Failure::Credentials);
+            Frame::Close(close) => {
+                let close = close.map(|frame| u16::from(frame.code));
+                let failure = if close == Some(4401) {
+                    Failure::Credentials
+                } else {
+                    Failure::Retryable
+                };
+                return Err(Closed { failure, close });
             }
             Frame::Ping(_) | Frame::Pong(_) => continue,
-            Frame::Binary(_) => return Err(Failure::Configuration),
-            _ => return Err(Failure::Retryable),
+            Frame::Binary(_) => return Err(Failure::Configuration.into()),
+            _ => return Err(Failure::Retryable.into()),
         }
     }
+}
+
+#[cfg(test)]
+pub(super) async fn next(socket: &mut Socket) -> Result<Value, Failure> {
+    next_ended(socket).await.map_err(|closed| closed.failure)
 }
 
 pub(super) fn telegram_id(id: &str) -> bool {
@@ -214,6 +241,9 @@ pub(super) fn inbound(frame: &Value, identity: &Identity) -> Option<InboundEvent
     })
 }
 
+// Only a verified private destination may name the recipient: a direct room
+// without a thread whose chat ID is a positive Telegram ID. Groups are a
+// different room kind and group IDs are negative, so neither can become a user.
 fn destination(room: &Room) -> Option<&str> {
     (room.kind == RoomKind::Direct && room.thread.is_none() && telegram_id(&room.chat))
         .then_some(room.chat.as_str())

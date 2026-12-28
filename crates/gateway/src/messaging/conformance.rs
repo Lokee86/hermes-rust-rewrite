@@ -28,6 +28,8 @@ mod protection_conformance;
 mod effects_conformance;
 #[path = "import_review_conformance.rs"]
 mod import_review_conformance;
+#[path = "reconnect_tests.rs"]
+mod reconnect_tests;
 
 const LIMIT: Duration = Duration::from_secs(12);
 

@@ -17,7 +17,7 @@ Mercury ships an independent native desktop and gateway. [Feature parity](../FEA
 - [Messaging import](local-runtime.md#review-imported-messaging-settings) reports Feishu/Lark, Weixin and QQ Bot packages for review. Their connections stay inactive. Mercury leaves unsupported DingTalk, WeCom and Yuanbao Labs settings and credentials in the source profile.
 - Python plugins run in a separate embedded host. The [extension contract](../crates/engine/assets/plugin-sdk-contract.json) lists supported registrations. The host reports incompatible private imports. A registered messaging platform does not start a native adapter. Desktop extensions can display a sandboxed page.
 - Teams members need grants in the relevant scope. The gateway restricts shell access, tool effects and external delivery. See [Teams member profiles](../crates/gateway/README.md#teams-member-profiles).
-- Automatic update checks can include scheduled prereleases. Download and installation require user action. See [upgrading Mercury](local-runtime.md#upgrade-an-existing-installation).
+- Stable installs receive stable releases only. Builds of main can also receive newer scheduled builds. Download and installation require user action. See [upgrading Mercury](local-runtime.md#upgrade-an-existing-installation).
 - Command Code publishes no usage or credits API, so `provider.usage` is OpenCode-Go-only and reports it as unavailable for Command Code; billing is in Command Code Studio. Zero Data Retention is on by default and fail-closed: a model with no ZDR-capable upstream returns `422 cmd_zdr_no_providers` rather than silently routing through a retaining provider. See [the Command Code guide](../README.md#command-code).
 
 ## Related docs

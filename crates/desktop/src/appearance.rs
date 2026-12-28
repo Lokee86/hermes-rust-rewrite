@@ -1418,7 +1418,7 @@ pub(super) fn make_it_yours(app: &Mercury) -> Element<'_, Message> {
         for artwork in group {
             let selected = painted == Some(*artwork); let accent_ink = p.accent;
             let mut tile = column![super::shell_art::thumbnail::<Message>(*artwork, app.dark),
-                row![text(artwork.id()[..1].to_uppercase() + &artwork.id()[1..]).size(12), Space::new().width(Fill),
+                row![text(tr(artwork.label())).size(12), Space::new().width(Fill),
                     text(if selected { tr("Selected") } else { "" }).size(11).color(accent_ink)].padding([6, 8])].spacing(0);
             tile = tile.width(Fill);
             line = line.push(button(tile).padding(0).width(Fill).on_press(Message::PortalArtwork(*artwork)).style(move |_, status| button::Style {

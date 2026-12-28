@@ -15,13 +15,19 @@ use mercury_gateway_core::RunningGateway;
 use mercury_gateway_core::messaging::test_support::{Model, dispatch};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+    time::timeout,
+};
 
 mod protocol;
+mod redial;
 
 const WAIT: Duration = Duration::from_secs(30);
 const NAME: &str = "bridge";
@@ -29,7 +35,17 @@ const NAME: &str = "bridge";
 struct Connector {
     origin: String,
     sessions: mpsc::UnboundedReceiver<(String, WebSocket)>,
+    arrivals: mpsc::UnboundedReceiver<String>,
+    scripts: Arc<Mutex<BTreeMap<String, VecDeque<Step>>>>,
     task: JoinHandle<()>,
+    attempts: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
+}
+
+#[derive(Clone)]
+enum Step {
+    CloseBeforeDescriptor,
+    CloseAfterDescriptor,
+    Hold(Arc<Notify>),
 }
 
 impl Drop for Connector {
@@ -41,7 +57,10 @@ impl Drop for Connector {
 #[derive(Clone)]
 struct Service {
     secrets: Arc<Mutex<BTreeMap<String, String>>>,
+    attempts: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     sessions: mpsc::UnboundedSender<(String, WebSocket)>,
+    arrivals: mpsc::UnboundedSender<String>,
+    scripts: Arc<Mutex<BTreeMap<String, VecDeque<Step>>>>,
 }
 
 fn descriptor() -> Value {
@@ -113,11 +132,40 @@ async fn upgrade(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     ws.on_upgrade(move |mut socket| async move {
+        let step = service
+            .scripts
+            .lock()
+            .unwrap()
+            .get_mut(&gateway)
+            .and_then(VecDeque::pop_front);
+        if step.is_some() {
+            let _ = service.arrivals.send(gateway.clone());
+        }
+        let attempt = {
+            let mut attempts = service.attempts.lock().unwrap();
+            let upgrades = attempts.entry(gateway.clone()).or_default();
+            upgrades.push(headers["sec-websocket-key"].to_str().unwrap().to_owned());
+            upgrades.len()
+        };
         let hello = read(&mut socket).await;
         assert_eq!(
             hello,
             json!({"type":"hello","platform":"telegram","botId":"12345"})
         );
+        if matches!(&step, Some(Step::CloseBeforeDescriptor)) {
+            send_close(&mut socket).await;
+            return;
+        }
+        if gateway == "cold-always" || (gateway == "cold-once" && attempt == 1) {
+            socket
+                .send(Frame::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 4401,
+                    reason: "not provisioned".into(),
+                })))
+                .await
+                .unwrap();
+            return;
+        }
         let mut offer = descriptor();
         if gateway == "unsupported" {
             offer["supported_ops"] = json!(["edit"])
@@ -129,7 +177,14 @@ async fn upgrade(
         if gateway == "foreign" {
             frame["gatewayId"] = json!("other");
         }
+        if let Some(Step::Hold(notify)) = &step {
+            notify.notified().await;
+        }
         send(&mut socket, frame).await;
+        if matches!(&step, Some(Step::CloseAfterDescriptor)) {
+            send_close(&mut socket).await;
+            return;
+        }
         let _ = service.sessions.send((gateway, socket));
     })
 }
@@ -139,9 +194,15 @@ impl Connector {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let (tx, sessions) = mpsc::unbounded_channel();
+        let (arrivals, arrival_rx) = mpsc::unbounded_channel();
+        let scripts = Arc::new(Mutex::new(BTreeMap::new()));
+        let attempts = Arc::new(Mutex::new(BTreeMap::new()));
         let service = Service {
+            attempts: attempts.clone(),
             sessions: tx,
             secrets: Default::default(),
+            arrivals,
+            scripts: scripts.clone(),
         };
         let app = Router::new()
             .route("/relay/enroll", post(redeem))
@@ -153,8 +214,27 @@ impl Connector {
         Self {
             origin,
             task,
+            attempts,
             sessions,
+            arrivals: arrival_rx,
+            scripts,
         }
+    }
+
+    fn script(&self, id: &str, steps: Vec<Step>) {
+        self.scripts
+            .lock()
+            .unwrap()
+            .entry(id.into())
+            .or_default()
+            .extend(steps);
+    }
+
+    async fn arrival_id(&mut self) -> String {
+        timeout(WAIT, self.arrivals.recv())
+            .await
+            .expect("relay arrival")
+            .unwrap()
     }
 
     fn identity(&self, id: &str) -> Identity {
@@ -173,13 +253,23 @@ impl Connector {
     }
 
     async fn attach(&mut self, owner: &RunningGateway, id: &str, user: &str) -> WebSocket {
+        self.attach_named(owner, NAME, id, user).await
+    }
+
+    async fn attach_named(
+        &mut self,
+        owner: &RunningGateway,
+        name: &str,
+        id: &str,
+        user: &str,
+    ) -> WebSocket {
         let identity = self.identity(id);
         let document = json!({
             "settings":{"identity":identity,"users":[user]},
             "access_token":"owner-access", "enrollment_token":format!("once-{id}")
         });
         let input = cli::Enrollment::read(document.to_string().as_bytes()).unwrap();
-        operate(owner, cli::Operation::Enroll(input)).await;
+        operate_named(owner, name, cli::Operation::Enroll(input)).await;
         // The private owner first authenticates the credential without running
         // intake. Only its new managed generation may handle any events.
         drop(self.connected(id).await);
@@ -193,7 +283,11 @@ impl Connector {
 }
 
 async fn operate(owner: &RunningGateway, operation: cli::Operation) {
-    cli::apply(NAME, operation, async |method: &str, params: Value| {
+    operate_named(owner, NAME, operation).await;
+}
+
+async fn operate_named(owner: &RunningGateway, name: &str, operation: cli::Operation) {
+    cli::apply(name, operation, async |method: &str, params: Value| {
         let body = params.to_string();
         assert!(!body.contains("owner-access") && !body.contains("once-"));
         if method != "messaging.profile.enrollment_complete" {
@@ -212,6 +306,15 @@ async fn send(socket: &mut WebSocket, frame: Value) {
         .send(Frame::Text(frame.to_string().into()))
         .await
         .unwrap();
+}
+
+async fn send_close(socket: &mut WebSocket) {
+    let _ = socket
+        .send(Frame::Close(Some(axum::extract::ws::CloseFrame {
+            code: 1012,
+            reason: "restart".into(),
+        })))
+        .await;
 }
 
 async fn read(socket: &mut WebSocket) -> Value {
@@ -454,4 +557,151 @@ async fn a_lost_reply_is_uncertain_and_a_revoked_connection_stops() {
     );
     assert_eq!(model.requests().len(), 1);
     owner.shutdown().await.unwrap();
+}
+
+fn connection<'a>(state: &'a Value, name: &str) -> &'a Value {
+    state["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .unwrap()
+}
+
+fn route_for(state: &Value, connection: &str) -> String {
+    state["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["connection"] == connection)
+        .unwrap()["route"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn sent_count(state: &Value) -> usize {
+    state["deliveries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|delivery| delivery["state"] == "sent")
+        .count()
+}
+
+#[tokio::test]
+async fn several_enrolled_identities_keep_their_cold_notifications_across_a_restart() {
+    let mut server = Connector::new().await;
+    let home = tempfile::tempdir().unwrap();
+    let model = Model::new().await.with_stock_adapter(STOCK_ADAPTER);
+    let owner = model.gateway(home.path(), vec![]).await;
+    let mut left = server.attach_named(&owner, "left", "alpha", "42").await;
+    let mut right = server.attach_named(&owner, "right", "bravo", "73").await;
+    submit(&mut left, "42", "one", "apple").await;
+    submit(&mut right, "73", "two", "pear").await;
+    accept(&mut left, "42", "answer apple", "21").await;
+    accept(&mut right, "73", "answer pear", "22").await;
+    let ready = status(&owner, |state| sent_count(state) == 2).await;
+    let alpha_id = connection(&ready, "left")["identity"].as_str().unwrap().to_owned();
+    let bravo_id = connection(&ready, "right")["identity"].as_str().unwrap().to_owned();
+    assert_ne!(alpha_id, bravo_id);
+    let alpha_route = route_for(&ready, &alpha_id);
+    let bravo_route = route_for(&ready, &bravo_id);
+    assert_ne!(alpha_route, bravo_route);
+    owner.shutdown().await.unwrap();
+    drop(left);
+    drop(right);
+
+    let alpha_hold = Arc::new(Notify::new());
+    let bravo_hold = Arc::new(Notify::new());
+    server.script(
+        "alpha",
+        vec![
+            Step::CloseAfterDescriptor,
+            Step::Hold(alpha_hold.clone()),
+        ],
+    );
+    server.script("bravo", vec![Step::Hold(bravo_hold.clone())]);
+    let resumed = model.gateway(home.path(), vec![]).await;
+    let mut arrivals = BTreeMap::<String, usize>::new();
+    for _ in 0..3 {
+        *arrivals.entry(server.arrival_id().await).or_default() += 1;
+    }
+    assert_eq!(arrivals.get("alpha"), Some(&2));
+    assert_eq!(arrivals.get("bravo"), Some(&1));
+    let held = status(&resumed, |state| {
+        state["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["health"] == "connecting")
+    })
+    .await;
+    assert_eq!(connection(&held, "left")["enabled"].as_bool(), Some(true));
+    assert_eq!(connection(&held, "right")["enabled"].as_bool(), Some(true));
+
+    resumed
+        .send_messaging_notification(&alpha_route, "schedule-a", "cold alpha".into())
+        .unwrap();
+    resumed
+        .send_messaging_notification(&bravo_route, "schedule-b", "cold bravo".into())
+        .unwrap();
+    let waiting = resumed.messaging_status().await.unwrap();
+    assert_eq!(waiting["deliveries"].as_array().unwrap().len(), 4);
+    assert_eq!(sent_count(&waiting), 2);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(sent_count(&resumed.messaging_status().await.unwrap()), 2);
+
+    alpha_hold.notify_one();
+    let mut left = server.connected("alpha").await;
+    accept(&mut left, "42", "cold alpha", "31").await;
+    let between = sent(&resumed, 3).await;
+    assert_eq!(sent_count(&between), 3);
+
+    bravo_hold.notify_one();
+    let mut right = server.connected("bravo").await;
+    accept(&mut right, "73", "cold bravo", "32").await;
+    let done = sent(&resumed, 4).await;
+    assert_eq!(connection(&done, "left")["health"], "ready");
+    assert_eq!(connection(&done, "right")["health"], "ready");
+    assert_eq!(model.requests().len(), 2);
+    resumed.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_wake_keeps_the_reconnect_pacing_and_preserves_the_queued_message() {
+    let mut server = Connector::new().await;
+    let home = tempfile::tempdir().unwrap();
+    let model = Model::new().await.with_stock_adapter(STOCK_ADAPTER);
+    let owner = model.gateway(home.path(), vec![]).await;
+    let mut socket = server.attach(&owner, "alpha", "42").await;
+    submit(&mut socket, "42", "one", "apple").await;
+    accept(&mut socket, "42", "answer apple", "21").await;
+    let ready = sent(&owner, 1).await;
+    let route = route_for(&ready, connection(&ready, NAME)["identity"].as_str().unwrap());
+    owner.shutdown().await.unwrap();
+    drop(socket);
+
+    let hold = Arc::new(Notify::new());
+    server.script(
+        "alpha",
+        vec![Step::CloseBeforeDescriptor, Step::Hold(hold.clone())],
+    );
+    let resumed = model.gateway(home.path(), vec![]).await;
+    assert_eq!(server.arrival_id().await, "alpha");
+    resumed
+        .send_messaging_notification(&route, "schedule-1", "cold after wake".into())
+        .unwrap();
+    assert_eq!(server.arrival_id().await, "alpha");
+    let held = status(&resumed, |state| {
+        connection(state, NAME)["health"] == "connecting"
+    })
+    .await;
+    assert_eq!(sent_count(&held), 1);
+    hold.notify_one();
+    let mut socket = server.connected("alpha").await;
+    accept(&mut socket, "42", "cold after wake", "31").await;
+    let done = sent(&resumed, 2).await;
+    assert_eq!(connection(&done, NAME)["health"], "ready");
+    resumed.shutdown().await.unwrap();
 }

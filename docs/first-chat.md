@@ -29,6 +29,8 @@ The interface language does not select a model region or change where your messa
 3. Choose **New session** in the sidebar, select the connected model from the model picker, and send a simple prompt such as **Say hello in one sentence**. A successful send shows your message followed by a streamed reply.
 4. Open the chat again from the sidebar. A stock gateway can return the unfinished reply alongside its saved transcript. While a turn is running, the chat shows its saved tool rounds and continues the live reply after the latest correction.
 
+A Nous Portal sign-in belongs to the profile that opened it. If that profile signs out or another sign-in replaces its account while the code is pending, start sign-in again. A normal credential refresh for the same account does not cancel the code.
+
 Long chats open at the latest exchange. Select **Show earlier messages** at the top to read back through the chat. **Show newer messages** moves forward a page and **Jump to latest** returns to the live reply. The window keeps a small section on screen while the full conversation stays saved.
 
 You can choose a different model or reasoning effort during a reply for your next message. While the model picker is open, Mercury batches incoming text behind it to keep the menu responsive. Closing the picker restores the usual update rate. Live voice stays immediate.
@@ -93,7 +95,7 @@ Command Code publishes no usage or balance API, so the Go-style meters are not s
 
 Sign in to Nous Portal and open **Settings → Billing** to read the balance, spending cap and other details your role can see. **Usage** in the sidebar and `/usage` open the same page. Mercury reads the details when you choose **Refresh billing details**. The page has no purchase or payment action. **Manage billing in Nous Portal** opens your browser.
 
-If Portal cannot answer, the page says the balance is unknown. An account or role without billing access gets its own message, and so does a sign-in that Portal no longer accepts. Reopening Settings on Billing checks the current sign-in before showing a balance. A reply for a previous sign-in is discarded.
+If Portal cannot answer, or returns an unreadable amount or billing switch, the page says the balance is unknown. A reported zero balance and an explicitly disabled setting remain visible. An account or role without billing access gets its own message, and so does a sign-in that Portal no longer accepts. Reopening Settings on Billing checks the current sign-in before showing a balance. A reply for a previous sign-in is discarded.
 
 Under **Settings → Providers → Accounts**, turn off **Show Portal billing and free-tier offers** to hide this page, `/subscription`, `/topup`, the one-time offer and the sidebar sign-in prompt for this profile. Mercury stops requesting balances and **Usage** opens model settings. You can still sign in under **Accounts**, set up providers and chat.
 
@@ -165,6 +167,8 @@ When a turn reaches a tool requiring approval, Mercury shows **Approval required
 | Insert a newline | Shift+Enter | Shift+Return |
 | Queue a message while a turn runs | Ctrl+Enter | Command+Return |
 | Send now, replacing the running reply (attachments included) | Alt+Enter | Option+Return |
+| Allow the single pending tool call | Ctrl+Alt+Enter | Command+Option+Return |
+| Deny the single pending tool call | Ctrl+Alt+Backspace | Command+Option+Delete |
 | Open a new session | Ctrl+N | Command+N |
 | Open the model picker | Ctrl+Shift+M | Command+Shift+M |
 | Open the command palette | Ctrl+K or Ctrl+P | Command+K or Command+P |
@@ -174,7 +178,7 @@ When a turn reaches a tool requiring approval, Mercury shows **Approval required
 
 To attach a file from a chat, open the command palette, type **Attach file**, and press Enter. Choose a file in the system dialog or press Esc to cancel. Your draft stays in the composer.
 
-When a single **Approval required** card appears, read the tool and its arguments. Open the command palette and type the full action name, **Deny** or **Allow once**. Check the tool name beside the highlighted action and press Enter. Esc leaves the request pending. After a reconnect or a change of request, reopen the palette to review the current card. If several cards are pending, use the buttons on each card.
+When a single **Approval required** card appears, read the tool and its arguments. Choose **Allow once** or **Deny**, press Ctrl+Alt+Enter or Command+Option+Return to allow, or press Ctrl+Alt+Backspace or Command+Option+Delete to deny. The shortcuts act only on the single pending card in the selected chat; if several cards are pending, use the buttons on each card. You can also open the command palette and type the full action name, **Deny** or **Allow once**. Check the tool name beside the highlighted action and press Enter. Esc leaves the request pending. After a reconnect or a change of request, reopen the palette to review the current card.
 
 On a settings page, press Tab to move to the next text field and Shift+Tab to go back. The page scrolls to keep the field in view, and moving past the last field returns to the first. Fields you cannot edit while a reply is running are skipped. Buttons, switches and menus are not part of this order yet.
 

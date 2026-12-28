@@ -1,0 +1,3 @@
+[env]
+# Give the Desktop build script a distinct cache input for each checkout.
+MERCURY_DESKTOP_BUILD_ROOT = { value = ".", relative = true, force = true }

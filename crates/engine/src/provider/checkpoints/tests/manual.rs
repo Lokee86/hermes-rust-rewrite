@@ -270,7 +270,7 @@ fn a_checkpoint_follows_what_the_reply_already_saved_for_this_route_and_covers_t
     let sealed = |route: &str, saved: Vec<ResponsePart>| {
         let mut history = idle();
         let Some(Entry::Assistant { continuation, .. }) = history.turns[0].entries.last_mut() else { panic!("reply") };
-        *continuation = Some(ProviderContinuation { route: route.into(), reasoning_content: String::new(), parts: saved });
+        *continuation = Some(ProviderContinuation { route: route.into(), reasoning_content: String::new(), parts: saved, call_extra_content: Default::default() });
         assert!(accept(&mut history, responses_reasoning::capture(&scope, vec![item("seal")])));
         let Some(Entry::Assistant { continuation: Some(saved), .. }) = history.turns[0].entries.pop() else { panic!("reply") };
         assert_eq!(saved.route, scope);
