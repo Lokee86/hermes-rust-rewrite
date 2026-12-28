@@ -1247,9 +1247,9 @@ fn reimporting_an_upstream_session_appends_new_messages_and_preserves_native_tur
     let conn = Connection::open(&db_path).unwrap();
     conn.execute_batch(SCHEMA).unwrap();
     add_session(&conn, "s1", "Mercury Desktop Install", None, None, None);
-    add_message(&conn, "s1", "user", "First Hermes question", 1_700_000_001.0);
-    add_message(&conn, "s1", "assistant", "First Hermes answer", 1_700_000_002.0);
-    add_message(&conn, "s1", "user", "In-flight Hermes question", 1_700_000_003.0);
+    add_message(&conn, "s1", "user", "First upstream question", 1_700_000_001.0);
+    add_message(&conn, "s1", "assistant", "First upstream answer", 1_700_000_002.0);
+    add_message(&conn, "s1", "user", "In-flight upstream question", 1_700_000_003.0);
 
     let library = Library::open(temp.path().join("mercury")).unwrap();
     let first_source = UpstreamHistory::open(&db_path).unwrap();
@@ -1277,10 +1277,10 @@ fn reimporting_an_upstream_session_appends_new_messages_and_preserves_native_tur
         store.save(&history).unwrap();
     }
 
-    // Later, in Hermes, the in-flight turn completes AND a brand-new turn arrives.
-    add_message(&conn, "s1", "assistant", "Completed Hermes answer", 1_700_000_010.0);
-    add_message(&conn, "s1", "user", "Today's new Hermes prompt", 1_700_000_020.0);
-    add_message(&conn, "s1", "assistant", "Today's new Hermes reply", 1_700_000_021.0);
+    // Upstream completes the partial turn and adds another turn.
+    add_message(&conn, "s1", "assistant", "Completed upstream answer", 1_700_000_010.0);
+    add_message(&conn, "s1", "user", "Today's new upstream prompt", 1_700_000_020.0);
+    add_message(&conn, "s1", "assistant", "Today's new upstream reply", 1_700_000_021.0);
 
     // Holding session.lock (open chat) refuses the incremental update cleanly.
     let updated_source = UpstreamHistory::open(&db_path).unwrap();
@@ -1298,11 +1298,11 @@ fn reimporting_an_upstream_session_appends_new_messages_and_preserves_native_tur
 
     let merged = mercury_engine::read_history(&first.session.directory).unwrap();
     assert_eq!(merged.turns.len(), 4);
-    assert_eq!(merged.turns[0].prompt, "First Hermes question");
-    assert_eq!(merged.turns[1].prompt, "In-flight Hermes question");
+    assert_eq!(merged.turns[0].prompt, "First upstream question");
+    assert_eq!(merged.turns[1].prompt, "In-flight upstream question");
     assert_eq!(merged.turns[1].entries.len(), 1, "previously partial turn should receive its completed reply");
     assert_eq!(merged.turns[2].prompt, "Native Mercury follow-up");
-    assert_eq!(merged.turns[3].prompt, "Today's new Hermes prompt");
+    assert_eq!(merged.turns[3].prompt, "Today's new upstream prompt");
     assert_eq!(merged.turns[3].entries.len(), 1);
 
     // Re-importing again with no further upstream messages is idempotent.
@@ -1314,10 +1314,40 @@ fn reimporting_an_upstream_session_appends_new_messages_and_preserves_native_tur
     // Batch import also picks up newly added upstream messages on an existing session.
     add_message(&conn, "s1", "user", "Batch sync prompt", 1_700_000_030.0);
     add_message(&conn, "s1", "assistant", "Batch sync reply", 1_700_000_031.0);
+    let before_batch = fs::read(&first.archive_path).unwrap();
     let batch_source = UpstreamHistory::open(&db_path).unwrap();
     let batch = library.import_upstream_batch(&batch_source, ["s1"], None);
     assert_eq!((batch.imported, batch.already_imported, batch.failed), (1, 0, 0));
     let after_batch = mercury_engine::read_history(&first.session.directory).unwrap();
     assert_eq!(after_batch.turns.len(), 5);
     assert_eq!(after_batch.turns[4].prompt, "Batch sync prompt");
+
+    // Replay an interrupted import with committed history and a stale archive.
+    fs::write(&first.archive_path, before_batch).unwrap();
+    library.import_upstream(&batch_source, "s1", None).unwrap();
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap(), after_batch);
+    assert!(library.import_upstream(&batch_source, "s1", None).unwrap().already_imported);
+
+    // A native turn earlier in the chat must not displace a later in-flight prompt.
+    add_message(&conn, "s1", "user", "Waiting for an answer", 1_700_000_040.0);
+    let waiting = UpstreamHistory::open(&db_path).unwrap();
+    assert_eq!(library.import_upstream(&waiting, "s1", None).unwrap().imported_messages, 1);
+    add_message(&conn, "s1", "assistant", "Late reply", 1_700_000_041.0);
+    let answered = UpstreamHistory::open(&db_path).unwrap();
+    assert_eq!(library.import_upstream(&answered, "s1", None).unwrap().imported_messages, 1);
+    let final_history = mercury_engine::read_history(&first.session.directory).unwrap();
+    assert_eq!(final_history.turns.len(), 6);
+    assert_eq!(final_history.turns[5].entries.len(), 1);
+
+    // A locally edited prompt must not receive an answer meant for the old prompt.
+    let (writer, mut edited) = mercury_engine::ConversationWriter::open(&first.session.directory).unwrap();
+    edited.turns[5].prompt = "Local replacement".into();
+    writer.save(&edited).unwrap();
+    drop(writer);
+    let archive = fs::read(&first.archive_path).unwrap();
+    add_message(&conn, "s1", "assistant", "More details", 1_700_000_042.0);
+    let conflict = UpstreamHistory::open(&db_path).unwrap();
+    assert!(library.import_upstream(&conflict, "s1", None).is_err());
+    assert_eq!(fs::read(&first.archive_path).unwrap(), archive);
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap(), edited);
 }

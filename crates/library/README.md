@@ -226,9 +226,11 @@ limitations; callers should display it.
 Limits are 4 GiB of source database/WAL, 100,000 listed sessions / 64 MiB of
 picker metadata, and 20,000
 messages / 64 MiB of raw transcript JSON per imported conversation. Missing or
-unsupported sources fail without creating or modifying them. Reimporting an
-already copied conversation returns the existing native copy; later upstream
-changes do not overwrite native conversation progress.
+unsupported sources fail without creating or modifying them. Reimporting a conversation
+appends new upstream turns to the existing chat. It can finish an unchanged
+partial turn even if you have since chatted in Mercury. Close the chat before
+updating it. If the upstream history diverges or a reply would overwrite your
+edits, the import stops and leaves your chat intact.
 
 ## Preview a whole Hermes profile
 

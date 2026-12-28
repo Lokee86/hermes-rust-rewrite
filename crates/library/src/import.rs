@@ -459,26 +459,20 @@ impl Library {
                     SessionSource::Upstream { database, session_id, .. } if database == &source.database && upstream_ids.contains(session_id.as_str()))) {
                     let directory = self.checked_directory(&existing.id)?;
                     let archive_path = upstream_archive_path(&directory);
-                    let prev_archive = fs::read(&archive_path)
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<UpstreamArchive>(&bytes).ok());
-                    let added_messages = prev_archive
-                        .as_ref()
-                        .map(|prev| count_new_visible_messages(prev, &archive))
-                        .unwrap_or(0);
-
-                    if added_messages > 0
-                        && let Some(prev) = prev_archive.as_ref()
-                    {
+                    let prev: UpstreamArchive = serde_json::from_reader(File::open(&archive_path)
+                        .context("Could not open the previous upstream archive")?)
+                        .context("Could not read the previous upstream archive")?;
+                    let added_messages = count_new_visible_messages(&prev, &archive)?;
+                    if added_messages > 0 {
                         let (store, mut native_history) = mercury_engine::ConversationWriter::open(&directory)
                             .context("Close the imported chat before updating it with new upstream messages")?;
                         let mut delta_history = History::default();
                         let updated_last = merge_upstream_delta(
-                            prev,
+                            &prev,
                             &history,
                             &mut native_history,
                             &mut delta_history,
-                        );
+                        )?;
                         if updated_last || !delta_history.turns.is_empty() {
                             let mut copied = match attachment_plan {
                                 Some(plan) => attachments::already_captured(&directory, plan)?,
@@ -1152,12 +1146,22 @@ fn convert_history(archive: &UpstreamArchive) -> (History, usize, Vec<String>) {
     (history, count, warnings)
 }
 
-fn count_new_visible_messages(previous: &UpstreamArchive, current: &UpstreamArchive) -> usize {
-    let seen: HashSet<i64> = previous.messages.iter().map(|message| message.id).collect();
-    visible_messages(current)
-        .into_iter()
-        .filter(|message| !seen.contains(&message.id))
-        .count()
+fn count_new_visible_messages(previous: &UpstreamArchive, current: &UpstreamArchive) -> Result<usize> {
+    let old = visible_messages(previous);
+    let new = visible_messages(current);
+    let seen: HashSet<_> = old.iter().map(|message| message.id).collect();
+    let added = new.iter().filter(|message| !seen.contains(&message.id)).count();
+    if added > 0 {
+        ensure!(new.iter().take(old.len()).map(|m| m.id).eq(old.iter().map(|m| m.id)),
+            "Upstream history changed before the new messages; the native chat was left intact");
+    }
+    Ok(added)
+}
+
+// Profile imports may have captured local attachments. Those belong to the native turn.
+fn same_imported_turn(native: &Turn, imported: &Turn) -> bool {
+    (&native.prompt, &native.message_times, &native.entries, &native.status, &native.model, &native.context)
+        == (&imported.prompt, &imported.message_times, &imported.entries, &imported.status, &imported.model, &imported.context)
 }
 
 fn merge_upstream_delta(
@@ -1165,26 +1169,39 @@ fn merge_upstream_delta(
     current_history: &History,
     native_history: &mut History,
     delta_history: &mut History,
-) -> bool {
+) -> Result<bool> {
     let (prev_history, _, _) = convert_history(previous);
-    let prev_len = prev_history.turns.len();
-    let new_len = current_history.turns.len();
-    let mut updated_last = false;
-    if prev_len > 0 && new_len >= prev_len {
-        let prev_last = &prev_history.turns[prev_len - 1];
-        let new_last = &current_history.turns[prev_len - 1];
-        if new_last.prompt == prev_last.prompt
-            && new_last.entries.len() > prev_last.entries.len()
-            && native_history.turns.get(prev_len - 1) == Some(prev_last)
-        {
-            native_history.turns[prev_len - 1] = new_last.clone();
-            updated_last = true;
+    let count = prev_history.turns.len();
+    let mut start = 0;
+    let mut updated = false;
+    if let Some(old) = prev_history.turns.last() {
+        let next = current_history.turns.get(count - 1).context("Upstream turn history changed")?;
+        // Earlier imports can leave native turns between two upstream turns.
+        let mut matches = native_history.turns.iter().enumerate().skip(count - 1)
+            .filter(|(_, turn)| same_imported_turn(turn, old) || same_imported_turn(turn, next));
+        if let Some((index, _)) = matches.next() {
+            ensure!(matches.next().is_none(), "Cannot identify the imported turn unambiguously");
+            start = index + 1;
+            if next.entries.len() > old.entries.len() {
+                ensure!(next.prompt == old.prompt && next.entries.starts_with(&old.entries)
+                    && next.message_times.starts_with(&old.message_times), "Upstream rewrote the last imported turn");
+                let target = &mut native_history.turns[index];
+                target.entries.clone_from(&next.entries);
+                target.message_times.clone_from(&next.message_times);
+                target.status.clone_from(&next.status);
+                updated = true;
+            }
+        } else {
+            ensure!(next.entries.len() <= old.entries.len(), "The imported turn was edited; the native chat was left intact");
+            start = native_history.turns.len();
         }
     }
-    if new_len > prev_len {
-        delta_history.turns.extend_from_slice(&current_history.turns[prev_len..]);
-    }
-    updated_last
+    let extra = &current_history.turns[count..];
+    // The history write may have succeeded before the archive replacement failed.
+    let mut remaining = native_history.turns[start..].iter();
+    let saved = extra.iter().take_while(|imported| remaining.any(|native| same_imported_turn(native, imported))).count();
+    delta_history.turns.extend_from_slice(&extra[saved..]);
+    Ok(updated || saved > 0)
 }
 
 fn advance_recency(record: &mut SessionRecord, archive: &UpstreamArchive) {
