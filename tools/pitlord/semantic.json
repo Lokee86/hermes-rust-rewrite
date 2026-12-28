@@ -8,6 +8,12 @@
       ]
     },
     {
+      "id": "terminal",
+      "paths": [
+        "crates/terminal"
+      ]
+    },
+    {
       "id": "engine",
       "paths": [
         "crates/engine"
@@ -87,6 +93,7 @@
       ],
       "exclude_paths": [
         "crates/desktop",
+        "crates/terminal",
         "crates/engine",
         "crates/library",
         "crates/gateway",
@@ -127,6 +134,7 @@
       ],
       "to_areas": [
         "desktop",
+        "terminal",
         "gateway-core",
         "gateway-assembly",
         "stock-adapters",
@@ -149,7 +157,7 @@
       "id": "gateway-core-stays-below-assembly",
       "type": "forbid_dependency",
       "from_areas": ["gateway-core"],
-      "to_areas": ["gateway-assembly", "stock-adapters", "provider-plugins", "plugin-assembly"],
+      "to_areas": ["terminal", "gateway-assembly", "stock-adapters", "provider-plugins", "plugin-assembly"],
       "relations": ["imports", "calls"],
       "message": "Wire concrete adapters and providers in the host, outside gateway core"
     },
@@ -186,6 +194,7 @@
       "type": "forbid_area_cycles",
       "areas": [
         "desktop",
+        "terminal",
         "engine",
         "storage",
         "gateway-core",

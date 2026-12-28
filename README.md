@@ -75,6 +75,10 @@ On macOS, use the DMG to install `Mercury.app` alongside `Hermes.app`. The legac
 
 [Python plugins and catalog policy](docs/configuration-reference.md#python-plugins)
 
+## Terminal chat
+
+Use the [Mercury CLI and full-screen terminal](crates/terminal/README.md) to chat, resume sessions and review tool requests through the native gateway.
+
 ## Build from source
 
 Follow the [platform build instructions](docs/configuration-reference.md#build-from-source), then see the [contributor guide](CONTRIBUTING.md) for focused tests and standards checks.

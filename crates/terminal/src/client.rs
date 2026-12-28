@@ -1,0 +1,896 @@
+//! Gateway-backed terminal state. This layer never runs tools or models itself.
+use crate::bridge::{Backend, Command, Event, PendingRequest, RequestKind, Response as UiResponse};
+use anyhow::{Context, Result, bail, ensure};
+use mercury_engine::Config;
+use mercury_gateway::{
+    client::{ClientMessage, ClientOptions, ConnectionState, GatewayClient},
+    owner,
+};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use tokio::sync::broadcast::{Receiver, error::RecvError};
+
+pub struct Connection {
+    model: Option<String>,
+    pub client: GatewayClient,
+    messages: Receiver<ClientMessage>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.client.close();
+    }
+}
+
+impl Connection {
+    pub async fn open(root: &std::path::Path) -> Result<Self> {
+        Self::connect(root, None).await
+    }
+    async fn connect(root: &std::path::Path, explicit: Option<Config>) -> Result<Self> {
+        let model = explicit.as_ref().map(|config| config.model.clone());
+        let owner = match explicit {
+            Some(config) => owner::ensure_configured(root, &config).await,
+            None => owner::ensure_local(root, &Config::from_profile_env(Some(root))).await,
+        }
+        .context("Could not start the profile gateway")?;
+        ensure!(
+            owner.is_native(),
+            "This terminal requires the native Mercury profile gateway"
+        );
+        let client = GatewayClient::new(ClientOptions::default());
+        let messages = client.subscribe();
+        owner
+            .connect(&client)
+            .await
+            .context("Could not authenticate to the profile gateway")?;
+        Ok(Self {
+            client,
+            messages,
+            model,
+        })
+    }
+
+    pub async fn sessions(&self) -> Result<Vec<Value>> {
+        let mut rows = Vec::new();
+        let mut cursor = Value::Null;
+        loop {
+            let page = self
+                .client
+                .request(
+                    "session.list",
+                    json!({"scope":"stored","limit":200,"cursor":cursor}),
+                )
+                .await?;
+            rows.extend(
+                page["sessions"]
+                    .as_array()
+                    .context("Invalid gateway session list")?
+                    .iter()
+                    .cloned(),
+            );
+            let next = page["next_cursor"].clone();
+            if next.is_null() {
+                return Ok(rows);
+            }
+            ensure!(
+                next != cursor,
+                "Gateway session list cursor did not advance"
+            );
+            cursor = next;
+        }
+    }
+}
+
+pub async fn status(root: &std::path::Path) -> Result<Value> {
+    if !root.exists() {
+        return Ok(json!({"running":false,"profile_root":root}));
+    }
+    let Some(owner) = owner::discover(root).await? else {
+        return Ok(json!({"running":false,"profile_root":root}));
+    };
+    Ok(json!({"running":true,"profile_root":root,"gateway":owner.readiness().await?}))
+}
+
+pub async fn pending(root: &std::path::Path, session: &str) -> Result<Value> {
+    let connection = Connection::open(root).await?;
+    let snapshot = connection
+        .client
+        .request("session.resume", json!({"session_id":session}))
+        .await
+        .context("Could not inspect this session")?;
+    ensure!(
+        snapshot["session_id"].as_str() == Some(session),
+        "Gateway returned a different session"
+    );
+    Ok(pending_from_snapshot(&snapshot))
+}
+
+fn pending_from_snapshot(snapshot: &Value) -> Value {
+    json!({
+        "session_id":snapshot["session_id"],"execution_generation":snapshot["execution_generation"],
+        "approvals":snapshot["prompts"].as_array().cloned().unwrap_or_default(),
+        "questions":snapshot["open_requests"].as_array().cloned().unwrap_or_default(),
+    })
+}
+
+pub enum Response {
+    Choice(String),
+    Answer(String),
+}
+
+pub async fn respond(
+    root: &std::path::Path,
+    session: &str,
+    prompt: &str,
+    generation: u64,
+    response: Response,
+) -> Result<Value> {
+    let connection = Connection::open(root).await?;
+    respond_connected(&connection, session, prompt, generation, response).await
+}
+
+async fn respond_connected(
+    connection: &Connection,
+    session: &str,
+    prompt: &str,
+    generation: u64,
+    response: Response,
+) -> Result<Value> {
+    let snapshot = connection
+        .client
+        .request("session.resume", json!({"session_id":session}))
+        .await
+        .context("Could not inspect this session")?;
+    ensure!(
+        snapshot["session_id"].as_str() == Some(session),
+        "Gateway returned a different session"
+    );
+    validate_response(
+        &pending_from_snapshot(&snapshot),
+        prompt,
+        generation,
+        &response,
+    )?;
+    let (method, params) = match response {
+        Response::Choice(choice) => (
+            "approval.respond",
+            json!({"session_id":session,"prompt_id":prompt,"execution_generation":generation,"choice":choice}),
+        ),
+        Response::Answer(answer) => (
+            "clarify.respond",
+            json!({"session_id":session,"request_id":prompt,"execution_generation":generation,"answer":answer}),
+        ),
+    };
+    connection
+        .client
+        .request(method, params)
+        .await
+        .context("The gateway refused this response; refresh pending requests before retrying")
+}
+
+fn validate_response(
+    pending: &Value,
+    prompt: &str,
+    generation: u64,
+    response: &Response,
+) -> Result<()> {
+    let list = match response {
+        Response::Choice(_) => "approvals",
+        Response::Answer(_) => "questions",
+    };
+    let request = pending[list]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|request| {
+            request["prompt_id"]
+                .as_str()
+                .or(request["request_id"].as_str())
+                == Some(prompt)
+        })
+        .context("This prompt is no longer pending in the selected session; run 'pending' again")?;
+    ensure!(
+        request["execution_generation"].as_u64() == Some(generation),
+        "This prompt belongs to a different execution generation; run 'pending' again"
+    );
+    match response {
+        Response::Choice(choice) => {
+            ensure!(
+                matches!(choice.as_str(), "once" | "deny"),
+                "Choose once or deny"
+            );
+            ensure!(
+                request["choices"].as_array().is_some_and(|choices| choices
+                    .iter()
+                    .any(|offered| offered.as_str() == Some(choice.as_str()))),
+                "The gateway did not offer that choice for this prompt"
+            );
+        }
+        Response::Answer(answer) => ensure!(
+            !answer.trim().is_empty() && answer.len() <= mercury_engine::MAX_PROMPT_BYTES,
+            "Enter an answer within the gateway prompt limit"
+        ),
+    }
+    Ok(())
+}
+
+fn requests(snapshot: &Value) -> Vec<PendingRequest> {
+    let mut requests = Vec::new();
+    for (key, clarification) in [("prompts", false), ("open_requests", true)] {
+        for request in snapshot[key].as_array().into_iter().flatten() {
+            let Some(id) = request["prompt_id"]
+                .as_str()
+                .or(request["request_id"].as_str())
+            else {
+                continue;
+            };
+            let Some(generation) = request["execution_generation"].as_u64() else {
+                continue;
+            };
+            let offered = |choice: &str| {
+                request["choices"].as_array().is_some_and(|choices| {
+                    choices.iter().any(|value| value.as_str() == Some(choice))
+                })
+            };
+            requests.push(PendingRequest {
+                id: id.into(),
+                generation,
+                title: if clarification {
+                    request["question"]
+                        .as_str()
+                        .unwrap_or("The agent has a question")
+                } else {
+                    request["description"]
+                        .as_str()
+                        .unwrap_or("Review this Mercury request")
+                }
+                .into(),
+                details: serde_json::to_string_pretty(request).unwrap_or_default(),
+                kind: if clarification {
+                    RequestKind::Clarification
+                } else {
+                    RequestKind::Approval {
+                        allow_once: offered("once"),
+                        allow_deny: offered("deny"),
+                    }
+                },
+            });
+        }
+    }
+    requests.sort_by(|left, right| left.id.cmp(&right.id));
+    requests
+}
+
+async fn refresh_requests(
+    connection: &Connection,
+    session: &Session,
+    backend: &Backend,
+) -> Result<()> {
+    let snapshot = connection
+        .client
+        .request(
+            "session.resume",
+            json!({"session_id":session.id,"omit_messages":true}),
+        )
+        .await
+        .context("Could not refresh pending requests")?;
+    ensure!(
+        snapshot["session_id"].as_str() == Some(&session.id),
+        "Gateway returned a different session"
+    );
+    emit(backend, Event::Requests(requests(&snapshot)));
+    emit(backend, Event::Busy(snapshot["running"] == true));
+    Ok(())
+}
+
+struct Session {
+    id: String,
+    sequence: u64,
+    epoch: String,
+    generation: u64,
+    admission: Option<String>,
+    running: bool,
+    streamed: String,
+    segment: Option<u64>,
+}
+
+impl Session {
+    fn snapshot(snapshot: &Value) -> Result<Self> {
+        let generation = snapshot["execution_generation"].as_u64().unwrap_or(0);
+        let admission = snapshot["pending"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|receipt| {
+                receipt["status"] == "started"
+                    && receipt["execution_generation"].as_u64() == Some(generation)
+            })
+            .and_then(|receipt| receipt["admission_id"].as_str())
+            .map(str::to_owned);
+        Ok(Self {
+            id: snapshot["session_id"]
+                .as_str()
+                .context("Gateway did not return a session ID")?
+                .into(),
+            sequence: snapshot["last_sequence"].as_u64().unwrap_or(0),
+            epoch: snapshot["replay_epoch"].as_str().unwrap_or_default().into(),
+            generation,
+            admission,
+            running: snapshot["running"] == true,
+            streamed: if snapshot["running"] == true {
+                snapshot["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.last())
+                    .filter(|message| message["role"] == "assistant")
+                    .and_then(|message| message["text"].as_str())
+                    .unwrap_or_default()
+                    .into()
+            } else {
+                String::new()
+            },
+            segment: None,
+        })
+    }
+}
+
+fn emit(backend: &Backend, event: Event) {
+    let _ = backend.events.send(event);
+}
+
+async fn attach(connection: &Connection, id: Option<&str>, backend: &Backend) -> Result<Session> {
+    let created;
+    let id = match id {
+        Some(id) => id,
+        None => {
+            let mut params = json!({"request_id":uuid::Uuid::new_v4().to_string(),"source":"cli"});
+            if let Some(model) = &connection.model {
+                params["model"] = json!(model);
+            }
+            created = connection
+                .client
+                .request("session.create", params)
+                .await
+                .context("Could not create a session")?;
+            created["session_id"]
+                .as_str()
+                .context("Gateway did not return a session ID")?
+        }
+    };
+    let snapshot = connection
+        .client
+        .request("session.resume", json!({"session_id":id}))
+        .await
+        .context("Could not resume this session")?;
+    let session = Session::snapshot(&snapshot)?;
+    ensure!(session.id == id, "Gateway returned a different session");
+    emit(backend, Event::Session(session.id.clone()));
+    for message in snapshot["messages"].as_array().into_iter().flatten() {
+        let role = message["role"].as_str().unwrap_or_default();
+        if !matches!(role, "user" | "assistant") || message["display_kind"] == "hidden" {
+            continue;
+        }
+        let text = message["text"].as_str().unwrap_or_default();
+        if !text.is_empty() {
+            emit(
+                backend,
+                Event::History {
+                    user: role == "user",
+                    text: text.into(),
+                },
+            );
+        }
+    }
+    emit(backend, Event::Busy(session.running));
+    emit(backend, Event::Requests(requests(&snapshot)));
+    if session.running {
+        emit(backend, Event::Status("Following the active turn".into()));
+    }
+    if snapshot["pending_approval"].is_object()
+        || snapshot["prompts"]
+            .as_array()
+            .is_some_and(|prompts| !prompts.is_empty())
+    {
+        emit(
+            backend,
+            Event::Status(
+                "Approval pending in this session; use Mercury's approval controls to respond"
+                    .into(),
+            ),
+        );
+    }
+    Ok(session)
+}
+
+pub async fn run(
+    root: PathBuf,
+    selected: Option<String>,
+    mut backend: Backend,
+    provider: Option<Config>,
+) -> Result<()> {
+    let result = run_connected(root, selected, &mut backend, provider).await;
+    if let Err(error) = &result {
+        emit(&backend, Event::Error(format!("{error:#}")));
+        emit(&backend, Event::Busy(false));
+    }
+    result
+}
+
+async fn run_connected(
+    root: PathBuf,
+    selected: Option<String>,
+    backend: &mut Backend,
+    provider: Option<Config>,
+) -> Result<()> {
+    let mut connection = Connection::connect(&root, provider).await?;
+    emit(backend, Event::Status("Connected to Mercury".into()));
+    let mut session = match selected.as_deref() {
+        Some(id) => Some(attach(&connection, Some(id), backend).await?),
+        None => None,
+    };
+    loop {
+        tokio::select! {
+            command = backend.commands.recv() => {
+                let Some(command) = command else { return Ok(()) };
+                if command == Command::Quit { return Ok(()); }
+                if let Err(error) = command_received(command, &connection, &mut session, backend).await {
+                    emit(backend, Event::Error(format!("{error:#}")));
+                    emit(backend, Event::Busy(session.as_ref().is_some_and(|session| session.running)));
+                }
+            }
+            message = connection.messages.recv() => {
+                received(message, &connection, session.as_mut(), backend).await?;
+            }
+        }
+    }
+}
+
+async fn command_received(
+    command: Command,
+    connection: &Connection,
+    session: &mut Option<Session>,
+    backend: &Backend,
+) -> Result<()> {
+    match command {
+        Command::Send(text) => {
+            ensure!(!text.trim().is_empty(), "Enter a message");
+            ensure!(
+                text.len() <= mercury_engine::MAX_PROMPT_BYTES,
+                "Message exceeds the gateway prompt limit"
+            );
+            if session.is_none() {
+                *session = Some(attach(connection, None, backend).await?);
+            }
+            let session = session.as_mut().context("No session")?;
+            ensure!(
+                !session.running,
+                "This session already has an active turn; cancel it or wait for completion"
+            );
+            session.streamed.clear();
+            session.segment = None;
+            let receipt = connection.client.request("prompt.submit", json!({
+                "session_id":session.id,"submission_id":uuid::Uuid::new_v4().to_string(),"text":text,
+            })).await.context("Could not submit the message")?;
+            session.admission = receipt["admission_id"].as_str().map(str::to_owned);
+            session.generation = receipt["execution_generation"]
+                .as_u64()
+                .unwrap_or(session.generation);
+            ensure!(
+                session.admission.is_some(),
+                "Gateway did not return an admission ID; inspect this session before retrying"
+            );
+            session.running = true;
+            emit(backend, Event::Busy(true));
+            emit(
+                backend,
+                Event::Status(format!(
+                    "Turn {}",
+                    receipt["status"].as_str().unwrap_or("accepted")
+                )),
+            );
+        }
+        Command::Cancel => {
+            let session = session.as_mut().context("No active session")?;
+            ensure!(session.running, "No active turn to cancel");
+            let params = match &session.admission {
+                Some(id) => json!({"session_id":session.id,"admission_id":id}),
+                None => json!({"session_id":session.id,"execution_generation":session.generation}),
+            };
+            let method = if session.admission.is_some() {
+                "prompt.cancel"
+            } else {
+                "session.interrupt"
+            };
+            connection
+                .client
+                .request(method, params)
+                .await
+                .context("Could not cancel this turn")?;
+            emit(backend, Event::Status("Cancellation requested".into()));
+        }
+        Command::New => {
+            ensure!(
+                session.as_ref().is_none_or(|session| !session.running),
+                "Cancel the active turn before starting a new session"
+            );
+            *session = Some(attach(connection, None, backend).await?);
+        }
+        Command::Respond {
+            id,
+            generation,
+            response,
+        } => {
+            let session = session.as_ref().context("No active session")?;
+            let response = match response {
+                UiResponse::ApproveOnce => Response::Choice("once".into()),
+                UiResponse::Deny => Response::Choice("deny".into()),
+                UiResponse::Answer(answer) => Response::Answer(answer),
+            };
+            let result =
+                respond_connected(connection, &session.id, &id, generation, response).await;
+            let refresh = refresh_requests(connection, session, backend).await;
+            result?;
+            refresh?;
+            emit(
+                backend,
+                Event::Status("Response acknowledged by Mercury".into()),
+            );
+        }
+        Command::Quit => {}
+    }
+    Ok(())
+}
+
+async fn received(
+    message: std::result::Result<ClientMessage, RecvError>,
+    connection: &Connection,
+    session: Option<&mut Session>,
+    backend: &Backend,
+) -> Result<()> {
+    let frame = match message {
+        Ok(ClientMessage::Event(frame)) => frame,
+        Ok(ClientMessage::State(ConnectionState::Closed | ConnectionState::Error))
+        | Err(RecvError::Closed) => {
+            bail!(
+                "Gateway disconnected; resume with --session to inspect this turn before sending again"
+            );
+        }
+        Err(RecvError::Lagged(_)) => bail!(
+            "Gateway stream fell behind; resume with --session to recover the stored transcript"
+        ),
+        _ => return Ok(()),
+    };
+    let frame = frame.get("params").unwrap_or(&frame);
+    if matches!(
+        frame["type"].as_str(),
+        Some("teams.membership.withdrawn" | "teams.policy.changed")
+    ) {
+        bail!("Gateway permission changed; reconnect to inspect the session");
+    }
+    let Some(session) = session else {
+        return Ok(());
+    };
+    if frame["session_id"].as_str() != Some(&session.id) {
+        return Ok(());
+    }
+    if frame["type"] == "session.replay_gap" {
+        bail!("Gateway replay requires a fresh snapshot; resume this session");
+    }
+    if let Some(sequence) = frame["seq"].as_u64() {
+        ensure!(
+            frame["replay_epoch"].as_str().unwrap_or_default() == session.epoch,
+            "Gateway replay epoch changed; resume this session"
+        );
+        if sequence <= session.sequence {
+            return Ok(());
+        }
+        ensure!(
+            sequence == session.sequence + 1,
+            "Gateway event gap; resume this session to recover the transcript"
+        );
+        session.sequence = sequence;
+    }
+    session_event(frame, connection, session, backend).await
+}
+
+async fn session_event(
+    frame: &Value,
+    connection: &Connection,
+    session: &mut Session,
+    backend: &Backend,
+) -> Result<()> {
+    let payload = &frame["payload"];
+    let own_turn = session
+        .admission
+        .as_deref()
+        .is_none_or(|id| frame["admission_id"].as_str() == Some(id));
+    match frame["type"].as_str().unwrap_or_default() {
+        "message.delta" if own_turn => delta(payload, session, backend),
+        "message.interim" if own_turn => interim(payload, session, backend),
+        "message.correction" if own_turn => {
+            emit(
+                backend,
+                Event::History {
+                    user: true,
+                    text: payload["text"].as_str().unwrap_or_default().into(),
+                },
+            );
+            emit(backend, Event::Busy(true));
+            emit(
+                backend,
+                Event::Status("The active turn received a steer".into()),
+            );
+            session.streamed.clear();
+            session.segment = payload["segment"]
+                .as_u64()
+                .and_then(|segment| segment.checked_add(1));
+        }
+        "message.complete" if own_turn => {
+            complete(payload, session, backend);
+            refresh_requests(connection, session, backend).await?;
+        }
+        "approval.request" | "clarify.request" | "clarification.request" | "request.open" => {
+            refresh_requests(connection, session, backend).await?;
+            emit(
+                backend,
+                Event::Status("Request pending; F2 reviews it, Esc cancels the active turn".into()),
+            );
+        }
+        "approval.settled" | "approval.cancelled" | "clarify.settled" => {
+            refresh_requests(connection, session, backend).await?;
+        }
+        "tool.start" => emit(
+            backend,
+            Event::Status(format!(
+                "Running {}",
+                payload["name"].as_str().unwrap_or("tool")
+            )),
+        ),
+        "error" | "message.error" => {
+            emit(
+                backend,
+                Event::Error(
+                    payload["message"]
+                        .as_str()
+                        .or(payload["error"].as_str())
+                        .unwrap_or("Gateway reported an error")
+                        .into(),
+                ),
+            );
+        }
+        "session.info" if session.running => {
+            if let Some(id) = session.admission.as_deref() {
+                let receipt = connection
+                    .client
+                    .request(
+                        "prompt.receipt",
+                        json!({"session_id":session.id,"admission_id":id,"include_result":true}),
+                    )
+                    .await?;
+                if receipt["status"] == "terminal" {
+                    let result = json!({"status":receipt["outcome"],"text":receipt["result"]["text"],"error":receipt["result"]["error"]});
+                    complete(&result, session, backend);
+                    refresh_requests(connection, session, backend).await?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn delta(payload: &Value, session: &mut Session, backend: &Backend) {
+    let segment = payload["segment"].as_u64();
+    if session.segment.is_some() && session.segment != segment {
+        if !session.streamed.is_empty() {
+            emit(backend, Event::Delta("\n\n".into()));
+        }
+        session.streamed.clear();
+    }
+    session.segment = segment;
+    if let Some(text) = payload["text"].as_str() {
+        session.streamed.push_str(text);
+        emit(backend, Event::Delta(text.into()));
+    }
+}
+
+fn interim(payload: &Value, session: &mut Session, backend: &Backend) {
+    if payload["already_streamed"] != true
+        && let Some(text) = payload["text"].as_str()
+    {
+        emit(backend, Event::Delta(text.into()));
+    }
+    emit(backend, Event::Delta("\n\n".into()));
+    session.streamed.clear();
+    session.segment = payload["segment"]
+        .as_u64()
+        .and_then(|segment| segment.checked_add(1));
+}
+
+fn complete(payload: &Value, session: &mut Session, backend: &Backend) {
+    if !session.running {
+        return;
+    }
+    if let Some(text) = payload["text"].as_str()
+        && let Some(tail) = text.strip_prefix(&session.streamed)
+        && !tail.is_empty()
+    {
+        emit(backend, Event::Delta(tail.into()));
+    }
+    session.running = false;
+    session.admission = None;
+    match payload["status"].as_str() {
+        Some("complete") => {
+            emit(backend, Event::Done);
+            emit(backend, Event::Busy(false));
+        }
+        Some("cancelled" | "interrupted") => {
+            emit(backend, Event::Done);
+            emit(backend, Event::Busy(false));
+            emit(backend, Event::Status("Turn cancelled".into()));
+        }
+        _ => {
+            emit(
+                backend,
+                Event::Error(
+                    payload["error"]
+                        .as_str()
+                        .unwrap_or("The gateway could not complete this turn")
+                        .into(),
+                ),
+            );
+            emit(backend, Event::Busy(false));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge;
+
+    fn active() -> Session {
+        Session::snapshot(&json!({
+            "session_id":"chat-1","last_sequence":10,"replay_epoch":"epoch-1",
+            "running":true,"execution_generation":3,
+            "pending":[
+                {"admission_id":"stale","status":"started","execution_generation":2},
+                {"admission_id":"current","status":"started","execution_generation":3}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn resume_tracks_only_the_active_execution() {
+        let session = active();
+        assert_eq!(session.admission.as_deref(), Some("current"));
+        assert_eq!(session.sequence, 10);
+        assert_eq!(session.epoch, "epoch-1");
+    }
+
+    #[test]
+    fn completion_emits_only_the_unstreamed_suffix() {
+        let (mut ui, backend) = bridge::pair("default".into(), None);
+        let mut session = active();
+        session.streamed = "Hello".into();
+        complete(
+            &json!({"status":"complete","text":"Hello Mercury"}),
+            &mut session,
+            &backend,
+        );
+        assert_eq!(
+            ui.events.try_recv().unwrap(),
+            Event::Delta(" Mercury".into())
+        );
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Done);
+        assert!(!session.running);
+        assert!(session.admission.is_none());
+    }
+
+    #[test]
+    fn tool_narration_does_not_hide_a_nonstreaming_final_answer() {
+        let (mut ui, backend) = bridge::pair("default".into(), None);
+        let mut session = active();
+        delta(
+            &json!({"segment":0,"text":"Checking the clock."}),
+            &mut session,
+            &backend,
+        );
+        interim(
+            &json!({"segment":0,"text":"Checking the clock.","already_streamed":true}),
+            &mut session,
+            &backend,
+        );
+        complete(
+            &json!({"status":"complete","text":"It is noon."}),
+            &mut session,
+            &backend,
+        );
+        assert_eq!(
+            ui.events.try_recv().unwrap(),
+            Event::Delta("Checking the clock.".into())
+        );
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Delta("\n\n".into()));
+        assert_eq!(
+            ui.events.try_recv().unwrap(),
+            Event::Delta("It is noon.".into())
+        );
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Done);
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Busy(false));
+        assert!(ui.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn failed_turn_does_not_publish_a_successful_completion() {
+        let (mut ui, backend) = bridge::pair("default".into(), None);
+        let mut session = active();
+        complete(
+            &json!({"status":"error","error":"Provider refused the request"}),
+            &mut session,
+            &backend,
+        );
+        assert_eq!(
+            ui.events.try_recv().unwrap(),
+            Event::Error("Provider refused the request".into())
+        );
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Busy(false));
+        assert!(ui.events.try_recv().is_err());
+        assert!(!session.running);
+    }
+
+    #[test]
+    fn cancellation_preserves_the_visible_cancelled_status() {
+        let (mut ui, backend) = bridge::pair("default".into(), None);
+        let mut session = active();
+        complete(&json!({"status":"cancelled"}), &mut session, &backend);
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Done);
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Busy(false));
+        assert_eq!(
+            ui.events.try_recv().unwrap(),
+            Event::Status("Turn cancelled".into())
+        );
+    }
+
+    #[test]
+    fn responses_require_the_exact_pending_prompt_generation_and_offered_choice() {
+        let pending = json!({"approvals":[{"prompt_id":"tool-1","execution_generation":4,"choices":["deny"]}],"questions":[]});
+        assert!(validate_response(&pending, "tool-1", 4, &Response::Choice("deny".into())).is_ok());
+        assert!(
+            validate_response(&pending, "tool-1", 4, &Response::Choice("once".into())).is_err()
+        );
+        assert!(
+            validate_response(&pending, "tool-1", 3, &Response::Choice("deny".into())).is_err()
+        );
+        assert!(validate_response(&pending, "other", 4, &Response::Choice("deny".into())).is_err());
+        assert!(validate_response(&pending, "tool-1", 4, &Response::Answer("yes".into())).is_err());
+    }
+
+    #[test]
+    fn clarification_answers_require_the_question_and_nonempty_text() {
+        let pending = json!({"approvals":[],"questions":[{"request_id":"question-1","execution_generation":4}]});
+        assert!(
+            validate_response(&pending, "question-1", 4, &Response::Answer("blue".into())).is_ok()
+        );
+        assert!(
+            validate_response(&pending, "question-1", 4, &Response::Answer(" ".into())).is_err()
+        );
+    }
+
+    #[test]
+    fn pending_ui_respects_deny_only_offers_and_discards_unfenced_requests() {
+        let snapshot = json!({"prompts":[
+            {"prompt_id":"p1","execution_generation":2,"choices":["deny"]},
+            {"prompt_id":"unfenced","choices":["once","deny"]}
+        ],"open_requests":[{"request_id":"q1","execution_generation":2,"question":"Which color?"}]});
+        let requests = requests(&snapshot);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].kind,
+            RequestKind::Approval {
+                allow_once: false,
+                allow_deny: true
+            }
+        );
+        assert_eq!(requests[1].kind, RequestKind::Clarification);
+    }
+}

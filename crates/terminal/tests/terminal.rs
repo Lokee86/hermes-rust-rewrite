@@ -1,0 +1,406 @@
+//! Exercise the real native owner with a loopback model and an isolated store.
+use anyhow::{Context, Result, ensure};
+use axum::{Json, Router, http::header, routing::post};
+use mercury_gateway::owner;
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use serde_json::{Value, json};
+use std::{
+    io::{Read, Write},
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command, time::timeout};
+
+const EXE: &str = env!("CARGO_BIN_EXE_mercury-cli");
+const LIMIT: Duration = Duration::from_secs(45);
+
+async fn model(Json(request): Json<Value>) -> ([(header::HeaderName, &'static str); 1], String) {
+    let messages = request["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    let text = last["content"].as_str().unwrap();
+    if text == "simulate provider error" {
+        let frame = json!({"error":{"message":"fixture rejected"}});
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!("data: {frame}\n\n"),
+        );
+    }
+    if matches!(text, "check time" | "ask color") {
+        let tool = if text == "ask color" {
+            let args =
+                json!({"question":"Which color should Mercury use?","choices":["blue","green"]});
+            json!({"index":0, "id":"clarification_call", "function":{"name":"clarify", "arguments":args.to_string()}})
+        } else {
+            json!({"index":0,"id":"clock_call","function":{"name":"get_current_time","arguments":"{}"}})
+        };
+        let frame = json!({"choices":[{"index":0,"delta":{"tool_calls":[tool]},"finish_reason":"tool_calls"}]});
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!("data: {frame}\n\ndata: [DONE]\n\n"),
+        );
+    }
+    let response = match text {
+        _ if last["role"] == "tool" && last["tool_call_id"] == "clarification_call" => {
+            let result: Value = serde_json::from_str(text).unwrap();
+            match result["answer"].as_str() {
+                Some("blue") => "clarified blue",
+                Some("green") => "clarified green",
+                _ => "unexpected answer",
+            }
+        }
+        _ if last["role"] == "tool" && last["tool_call_id"] == "clock_call" => "clock",
+        "from pipe" => "pipe",
+        "from terminal" => "terminal",
+        "follow up"
+            if messages
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"] == "from pipe") =>
+        {
+            "continued"
+        }
+        _ => "unexpected",
+    };
+    let mut body = String::new();
+    for (chunk, finish) in [("Hello ", None), (response, Some("stop"))] {
+        let frame =
+            json!({"choices":[{"index":0, "delta":{"content":chunk}, "finish_reason":finish}]});
+        body.push_str(&format!("data: {frame}\n\n"));
+    }
+    body.push_str("data: [DONE]\n\n");
+    ([(header::CONTENT_TYPE, "text/event-stream")], body)
+}
+
+async fn fixture() -> Result<String> {
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1", socket.local_addr()?);
+    let app = Router::new().route("/v1/chat/completions", post(model));
+    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    Ok(url)
+}
+
+fn binary(root: &Path, url: &str) -> Command {
+    let mut cmd = Command::new(EXE);
+    cmd.kill_on_drop(true)
+        // Only tests that supply a pipe should add stdin to the prompt.
+        .stdin(Stdio::null())
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("MERCURY_DATA_DIR", root)
+        .env("MERCURY_BASE_URL", url)
+        .env("MERCURY_MODEL", "fixture-model")
+        .env("NO_PROXY", "127.0.0.1")
+        .arg("--data-dir")
+        .arg(root);
+    cmd
+}
+
+async fn stop(root: &Path) -> Result<()> {
+    if let Some(connection) = owner::discover(root).await? {
+        connection.stop().await?;
+    }
+    Ok(())
+}
+
+async fn invoke(cmd: &mut Command, input: Option<&str>) -> Result<(String, String)> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(text) = input {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .await?;
+    }
+    let output = timeout(LIMIT, child.wait_with_output()).await??;
+    let stderr = String::from_utf8(output.stderr)?;
+    ensure!(
+        output.status.success(),
+        "Mercury exited {}: {stderr}",
+        output.status
+    );
+    Ok((String::from_utf8(output.stdout)?, stderr))
+}
+
+#[tokio::test]
+async fn help_and_version_are_available_offline() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for arg in ["--help", "--version"] {
+        let (text, _) = invoke(binary(root.path(), "http://127.0.0.1:1/v1").arg(arg), None).await?;
+        ensure!(text.to_lowercase().contains("mercury"), "{text}");
+    }
+    ensure!(owner::discover(root.path()).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_chat_restores_the_terminal() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let url = fixture().await?;
+    let root = home.path().to_owned();
+    let result = tokio::task::spawn_blocking(move || chat_pty(&root, &url)).await;
+    stop(home.path()).await?;
+    result?
+}
+
+fn chat_pty(root: &Path, url: &str) -> Result<()> {
+    let pair = native_pty_system().openpty(PtySize {
+        rows: 28,
+        cols: 94,
+        ..Default::default()
+    })?;
+    let mut cmd = CommandBuilder::new(EXE);
+    cmd.env_clear();
+    cmd.cwd(root);
+    cmd.env("HOME", root);
+    cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("MERCURY_DATA_DIR", root);
+    cmd.env("MERCURY_BASE_URL", url);
+    cmd.env("MERCURY_MODEL", "fixture-model");
+    cmd.arg("--data-dir");
+    cmd.arg(root);
+    cmd.arg("tui");
+    let mut child = pair.slave.spawn_command(cmd)?;
+    drop(pair.slave);
+    let mut input = pair.master.take_writer()?;
+    let mut output = pair.master.try_clone_reader()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok(n) = output.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut vt = vt100::Parser::new(28, 94, 0);
+    let deadline = Instant::now() + LIMIT;
+    let result = (|| -> Result<()> {
+        for (expected, keys) in [
+            ("Mercury", "from terminal\r"),
+            ("Hello terminal", "\x11"),
+            ("", ""),
+        ] {
+            loop {
+                let bytes = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .with_context(|| {
+                        format!(
+                            "waiting for {expected:?}, screen: {}",
+                            vt.screen().contents()
+                        )
+                    })?;
+                vt.process(&bytes);
+                if expected.is_empty() {
+                    if !vt.screen().alternate_screen() {
+                        break;
+                    }
+                } else if vt.screen().alternate_screen()
+                    && vt
+                        .screen()
+                        .contents()
+                        .to_lowercase()
+                        .contains(&expected.to_lowercase())
+                {
+                    input.write_all(keys.as_bytes())?;
+                    input.flush()?;
+                    break;
+                }
+            }
+        }
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                ensure!(status.success(), "terminal exited {status:?}");
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        anyhow::bail!("terminal failed to exit")
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_piped_turn_can_be_listed_and_continued_by_a_new_process() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let url = fixture().await?;
+    let root = home.path();
+    let result = async {
+        let (answer, diagnostic) =
+            invoke(binary(root, &url).arg("chat"), Some("from pipe")).await?;
+        ensure!(
+            answer.trim() == "Hello pipe",
+            "Unexpected stdout: {answer:?}"
+        );
+        let sid = session_id(&diagnostic)?;
+        let (status, _) = invoke(binary(root, &url).args(["status", "--json"]), None).await?;
+        ensure!(
+            serde_json::from_str::<Value>(&status)?["running"] == true,
+            "{status}"
+        );
+        let (list, _) = invoke(binary(root, &url).arg("sessions"), None).await?;
+        ensure!(list.contains(sid), "Session missing in {list:?}");
+        let (answer, _) = invoke(
+            binary(root, &url).args(["--session", sid, "chat", "follow up"]),
+            None,
+        )
+        .await?;
+        ensure!(
+            answer.trim() == "Hello continued",
+            "Conversation context missing: {answer:?}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    stop(root).await?;
+    result
+}
+
+fn session_id(stderr: &str) -> Result<&str> {
+    stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Session: "))
+        .context("Session ID missing on stderr")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_is_explicit_and_bound_to_the_original_generation() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let url = fixture().await?;
+    mercury_engine::settings::ProfileSettings::update(
+        &mercury_library::Library::open(root)?,
+        json!({"approval_mode":"manual","clock_tools":true,"memory_provider":"off"})
+            .as_object()
+            .unwrap(),
+    )?;
+    let result = async {
+        let output = timeout(
+            LIMIT,
+            binary(root, &url).args(["chat", "check time"]).output(),
+        )
+        .await??;
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        ensure!(
+            !output.status.success() && stderr.contains("pending"),
+            "Approval chat exited {}: stdout={stdout:?}; stderr={stderr:?}",
+            output.status
+        );
+        let sid = session_id(&stderr)?;
+        let (pending, _) = invoke(
+            binary(root, &url).args(["--session", sid, "pending", "--json"]),
+            None,
+        )
+        .await?;
+        let request = &serde_json::from_str::<Value>(&pending)?["approvals"][0];
+        ensure!(request["tool_name"] == "get_current_time", "{request}");
+        let id = request["prompt_id"].as_str().context("Missing prompt ID")?;
+        let generation = request["execution_generation"]
+            .as_u64()
+            .context("Missing generation")?;
+        let respond = |generation: u64| {
+            let mut cmd = binary(root, &url);
+            cmd.args([
+                "--session",
+                sid,
+                "respond",
+                "--prompt-id",
+                id,
+                "--generation",
+                &generation.to_string(),
+                "--choice",
+                "once",
+            ]);
+            cmd
+        };
+        let stale = timeout(LIMIT, respond(generation + 1).output()).await??;
+        ensure!(!stale.status.success(), "Stale approval was accepted");
+        invoke(&mut respond(generation), None).await?;
+        let (follow, _) =
+            invoke(binary(root, &url).args(["--session", sid, "follow"]), None).await?;
+        ensure!(follow.contains("Hello clock"), "Missing result: {follow:?}");
+        let replay = timeout(LIMIT, respond(generation).output()).await??;
+        ensure!(!replay.status.success(), "Approval was reusable");
+        anyhow::Ok(())
+    }
+    .await;
+    stop(root).await?;
+    result
+}
+
+#[path = "terminal/clarification.rs"]
+mod clarification;
+
+#[path = "terminal/tui_flow.rs"]
+mod tui_flow;
+
+#[tokio::test]
+async fn invalid_arguments_and_redirected_tui_leave_the_owner_stopped() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    for args in [
+        &["tui"][..],
+        &["--profile", "../outside", "chat", "hello"],
+        &["--profile", "missing", "chat", "hello"],
+        &["chat"],
+        &["follow"],
+        &["pending"],
+        &["respond", "--choice", "once"],
+    ] {
+        let output = timeout(
+            LIMIT,
+            binary(root, "http://127.0.0.1:1/v1").args(args).output(),
+        )
+        .await??;
+        ensure!(
+            !output.status.success() && !output.stderr.is_empty(),
+            "Expected a diagnostic for {args:?}"
+        );
+        ensure!(
+            owner::discover(root).await?.is_none(),
+            "Unexpected gateway start for {args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_failure_does_not_print_a_successful_reply() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let url = fixture().await?;
+    let result = timeout(
+        LIMIT,
+        binary(root, &url)
+            .args(["chat", "simulate provider error"])
+            .output(),
+    )
+    .await;
+    stop(root).await?;
+    let output = result??;
+    let stderr = String::from_utf8(output.stderr)?;
+    ensure!(
+        !output.status.success() && output.stdout.is_empty(),
+        "Failed model reported success: {stderr}"
+    );
+    ensure!(
+        stderr.contains("fixture rejected"),
+        "Missing failure diagnostic: {stderr}"
+    );
+    Ok(())
+}
+
+#[path = "terminal/providers.rs"]
+mod providers;
