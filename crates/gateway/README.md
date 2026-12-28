@@ -458,6 +458,8 @@ Teams uses one policy catalog named `governance.sqlite3` in the gateway profile'
 
 After the owner enrolls their OAuth identity, the private local gateway client calls `teams.initialize`. It creates the catalog with Teams disabled and registers General. The owner enables member admission with `teams.apply`. Existing local control credentials and the enrolled OAuth owner's ordinary sign-in still work. A member uses a verified OAuth identity and receives a scoped gateway session.
 
+Catalog installation never replaces an existing file. Atomic installation requires hard-link support in the profile filesystem. If another setup attempt installs a policy first, initialization fails and preserves that policy's owner and grants.
+
 When OAuth verifies an account that still needs enrollment, the exchange returns HTTP 403 with a short-lived `team_request` and no session token. The owner can list pending requests with `teams.pending`. A delegated enrollment administrator supplies the request code and their authorized `scope` to look up one account. After approval, the member signs in again. Browser handoff, native refresh, and WebSocket tickets retain the same profile and member binding.
 
 - `teams.status` exposes the policy profile, current revision, General scope, member, the action catalog, the caller's administration scopes, and the permitted administration actions in each scope.

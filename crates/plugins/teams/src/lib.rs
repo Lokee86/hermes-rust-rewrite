@@ -93,8 +93,14 @@ pub fn initialize(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("Could not check the Teams policy catalog"),
     }
-    fs::rename(staged, &path)?;
+    publish_catalog(&staged, &path)?;
     Ok(PolicyCatalog::open(&path, profile)?)
+}
+
+fn publish_catalog(staged: &Path, path: &Path) -> Result<()> {
+    // Staging is on the same filesystem. Linking publishes atomically without
+    // replacing a catalog installed after the destination's absence was checked.
+    fs::hard_link(staged, path).context("Could not install the Teams policy catalog")
 }
 
 #[cfg(test)]
@@ -107,10 +113,49 @@ mod tests {
         let path = root.path().join("invalid\0.sqlite3");
         let issuer = "https://accounts.google.com";
         let owner = VerifiedIdentity::from_verified_claims(issuer, "owner");
-        let error = initialize(&path, issuer, owner, ProfileId::new(), ScopeId::from_bytes([1; 16]))
-            .err()
-            .expect("the catalog filename is invalid");
-        assert_eq!(error.to_string(), "Could not check the Teams policy catalog");
+        let error = initialize(
+            &path,
+            issuer,
+            owner,
+            ProfileId::new(),
+            ScopeId::from_bytes([1; 16]),
+        )
+        .err()
+        .expect("the catalog filename is invalid");
+        assert_eq!(
+            error.to_string(),
+            "Could not check the Teams policy catalog"
+        );
+    }
+
+    #[test]
+    fn catalog_publication_preserves_a_later_installation() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join("candidate.sqlite3");
+        let path = root.path().join("governance.sqlite3");
+        let issuer = "https://accounts.google.com";
+        let owner = VerifiedIdentity::from_verified_claims(issuer, "owner");
+        let candidate = ProfileId::new();
+        let winner = ProfileId::new();
+        let general = ScopeId::from_bytes([1; 16]);
+
+        initialize(&staged, issuer, owner.clone(), candidate, general).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        // A competing setup wins after the candidate's destination check.
+        initialize(&path, issuer, owner, winner, general).unwrap();
+        let installed = fs::read(&path).unwrap();
+
+        let error = publish_catalog(&staged, &path).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Could not install the Teams policy catalog"
+        );
+        assert_eq!(fs::read(&path).unwrap(), installed);
+        assert_eq!(load(&path).unwrap().unwrap().profile(), winner);
+        assert_eq!(load(&staged).unwrap().unwrap().profile(), candidate);
     }
 
     #[cfg(unix)]
