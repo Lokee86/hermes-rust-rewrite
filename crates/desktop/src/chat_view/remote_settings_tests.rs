@@ -20,6 +20,33 @@ fn snapshot() -> remote::Update {
 }
 
 #[test]
+fn changing_machines_does_not_carry_the_offline_notice_to_the_new_route() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        let _ = app.gateway_update(remote::Update::Offline("gone".into()));
+        assert!(app.chat.offline);
+        app.connections.config.mode = connections::Mode::Local;
+        app.chat_connection().unwrap();
+        assert!(!app.chat.offline);
+        assert!(app.connection_notice().is_none());
+    });
+}
+
+#[test]
+fn disconnecting_before_the_first_snapshot_still_loads_the_saved_draft() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let chat = offline_remote_chat(&mut app);
+        std::fs::create_dir_all(&chat.directory).unwrap();
+        std::fs::write(chat.directory.join("draft.txt"), "saved draft").unwrap();
+        let _ = app.gateway_update(remote::Update::Offline("gone".into()));
+        let _ = app.gateway_update(snapshot());
+        assert_eq!(app.composer.text().trim(), "saved draft");
+    });
+}
+
+#[test]
 fn a_draft_typed_while_a_remote_chat_connects_survives_its_first_snapshot() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
@@ -521,6 +548,98 @@ fn a_clipboard_read_started_before_the_gateway_went_offline_lands_nowhere() {
         let out = app.update_inner(Message::PastedImage(app.run_id, read, false, Ok(Some(path.clone()))));
         assert!(iced_runtime::task::into_stream(out).is_none(), "the old image starts no capture");
         assert!(!path.exists(), "and its copy is removed");
+    });
+}
+
+#[test]
+fn an_offline_machine_keeps_the_open_chat_painted_with_a_notice_and_holds_send() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let chat = offline_remote_chat(&mut app);
+        app.artwork = None; // Exercise the classic composer and its Send arrow.
+        // A different saved remote must not supply the offline machine's name.
+        app.connections.config.registry.gateways.push(crate::gateway_registry::Gateway {
+            label: "Unrelated".into(),
+            mode: connections::Mode::Remote,
+            url: "https://other.example".into(),
+            ..Default::default()
+        });
+        app.connections.config.registry.gateways.push(crate::gateway_registry::Gateway {
+            label: "Homelab".into(),
+            mode: connections::Mode::Remote,
+            url: "http://127.0.0.1:1".into(),
+            ..Default::default()
+        });
+        app.chat.ready = true;
+        app.chat.draft_loaded = true;
+        app.chat.sid = Some("remote-a".into());
+        app.current = Some(chat.clone());
+        app.history.turns.push(mercury_engine::Turn {
+            message_times: vec![],
+            prompt: "hello".into(),
+            model: "remote-model".into(),
+            context: String::new(),
+            attachments: vec![],
+            entries: vec![],
+            status: mercury_engine::Status::Complete,
+        });
+        app.rebuild_markdown();
+        app.composer = text_editor::Content::with_text("keep typing");
+
+        let _ = app.gateway_update(remote::Update::Offline("fixture disconnect".into()));
+
+        assert_eq!(app.current.as_ref().map(|current| current.id.as_str()), Some("remote-a"), "the open chat stays");
+        assert_eq!(app.current.as_ref().map(|current| current.title.as_str()), Some(chat.title.as_str()), "its title is not reset");
+        assert_eq!(app.history.turns.len(), 1, "the painted transcript stays");
+        assert_eq!(app.composer.text().trim(), "keep typing", "the draft stays editable");
+        assert_eq!(app.chat.sid.as_deref(), Some("remote-a"), "the resume target is kept");
+        assert_eq!(app.connection_notice().as_deref(), Some("Homelab is unreachable"));
+        let shown = crate::interaction_tests::element_texts(app.composer_view());
+        assert!(shown.iter().any(|text| text == "Homelab is unreachable"), "the composer strip names the machine: {shown:?}");
+        assert!(shown.iter().any(|text| text == "Retry"), "and offers Retry while a session is open: {shown:?}");
+
+        let arrow = crate::interaction_tests::element_texts(
+            crate::ui::icon("arrow-up", 14, iced::Color::WHITE).into()
+        ).pop().unwrap();
+        let send_enabled = |app: &Mercury| {
+            crate::interaction_tests::click_label(app.composer_view(), &arrow)
+                .iter().any(|m| matches!(m, Message::Send))
+        };
+        assert!(!send_enabled(&app), "the offline arrow must not submit a draft");
+        app.composer = text_editor::Content::with_text("still typing");
+        let send = app.update_inner(Message::Send);
+        assert!(iced_runtime::task::into_stream(send).is_none(), "Send is held while the machine is unreachable");
+        assert!(app.chat.pending.is_none(), "no admission was sent");
+        assert_eq!(app.composer.text().trim(), "still typing", "the held draft is unchanged");
+
+        let _ = app.gateway_update(snapshot());
+        assert!(app.connection_notice().is_none(), "the notice stands down when the machine answers");
+        assert!(app.chat.ready, "the reconnect snapshot re-arms the chat");
+        assert!(send_enabled(&app), "the reconnected arrow submits drafts again");
+        let run = app.run_id;
+        let _ = app.update_inner(Message::RetryConnection);
+        assert_eq!(app.run_id, run, "stale Retry cannot dislodge a healthy chat");
+        let _ = app.gateway_update(remote::Update::Offline("second disconnect".into()));
+        let buttons = crate::interaction_tests::click_label(app.composer_view(), "Retry");
+        assert!(buttons.iter().any(|message| matches!(message, Message::RetryConnection)));
+        let _ = app.update_inner(Message::RetryConnection);
+        assert_ne!(app.run_id, run, "Retry must actually restart the watcher");
+        assert_eq!(app.chat.sid.as_deref(), Some("remote-a"));
+        assert_eq!(app.composer.text().trim(), "still typing");
+    });
+}
+
+#[test]
+fn an_offline_machine_without_a_saved_name_stays_generic_and_offers_no_retry_without_a_session() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        app.chat.sid = None;
+        let _ = app.gateway_update(remote::Update::Offline("gone".into()));
+        assert_eq!(app.connection_notice().as_deref(), Some("Machine unreachable"));
+        let shown = crate::interaction_tests::element_texts(app.composer_view());
+        assert!(shown.iter().any(|text| text == "Machine unreachable"), "the generic copy names no machine: {shown:?}");
+        assert!(!shown.iter().any(|text| text == "Retry"), "no open session to resume: no Retry button: {shown:?}");
     });
 }
 

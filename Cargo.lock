@@ -5679,6 +5679,7 @@ dependencies = [
  "mercury-reliquary-plugin",
  "mercury-signal-plugin",
  "mercury-slack-plugin",
+ "mercury-subscription-proxy-plugin",
  "mercury-teams-plugin",
  "mercury-telegram-plugin",
  "mercury-timeline-plugin",
@@ -5983,6 +5984,21 @@ dependencies = [
  "tokio-util",
  "unicode-segmentation",
  "url",
+]
+
+[[package]]
+name = "mercury-subscription-proxy-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures-util",
+ "mercury-engine",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

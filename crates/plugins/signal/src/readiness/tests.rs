@@ -761,6 +761,66 @@ mod intake {
     const PEER: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
     #[tokio::test]
+    async fn protocol_only_frames_advance_without_starting_turns() {
+        let (daemon, endpoint, server) = Fixture::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let model = test_support::Model::new().await;
+        let (ready, mut connected) = mpsc::unbounded_channel();
+        let gateway = model.gateway(root.path(), vec![AdapterConfig {
+            name: "signal-fixture".into(),
+            factory: Arc::new(Owner(ready)),
+            policy: AccessPolicy {
+                users: [format!("aci:{PEER}")].into_iter().collect(),
+                ..Default::default()
+            },
+        }]).await;
+        let ingress = connected.recv().await.unwrap();
+        let device = Device::new(&endpoint, ACI).unwrap();
+        let stream = format!("receive:{}:{}:2", device.endpoint, ACI);
+        let local = LinkedDevice { aci: Uuid::parse_str(ACI).unwrap(), number: Some(NUMBER), device: 2 };
+        let (mut link, incoming) = Link::intake(device, local, ingress.clone()).await.unwrap();
+        while !matches!(link.state(), Readiness::Ready { .. }) {
+            link.changed().await.unwrap();
+        }
+        for (index, message) in [
+            json!({"reaction":{"emoji":"👍","targetSentTimestamp":10}}),
+            json!({"remoteDelete":{"timestamp":10}}),
+            json!({"expiresInSeconds":60,"isExpirationUpdate":true}),
+            json!({"message":" \n","attachments":[]}),
+            json!({"quote":{"id":10,"authorUuid":PEER,"text":"earlier"}}),
+            json!({"message":"hello"}),
+        ].into_iter().enumerate() {
+            let data = json!({"account":NUMBER,"envelope":{
+                "sourceUuid":PEER,"timestamp":index + 1,"dataMessage":message
+            }});
+            let frame = format!("id: 50-{}\nevent: receive\ndata: {data}\n\n", index + 1);
+            daemon.streams.lock().unwrap().last().unwrap().send(Bytes::from(frame)).unwrap();
+        }
+        daemon.say("id: 50-7\nevent: receive\ndata: [\n\n");
+        let ordinary = AtomicUsize::new(0);
+        let error = timeout(Duration::from_secs(20), incoming.run_matching(None, |_| {
+            ordinary.fetch_add(1, Ordering::SeqCst);
+            true
+        }, HashSet::new, async |_| {
+            anyhow::bail!("No attachments expected")
+        })).await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("Malformed Signal event"));
+        assert_eq!(ordinary.load(Ordering::SeqCst), 1);
+        assert_eq!(ingress.checkpoint(stream).await.unwrap().as_deref(), Some("50-6"));
+        timeout(Duration::from_secs(10), async {
+            while model.requests().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let requests = model.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].to_string().contains("hello"));
+        drop(link);
+        gateway.shutdown().await.unwrap();
+        server.stop().await;
+    }
+
+    #[tokio::test]
     async fn a_failed_group_admission_replays_from_the_last_committed_frame() {
         timeout(Duration::from_secs(30), replay(false, 50))
             .await

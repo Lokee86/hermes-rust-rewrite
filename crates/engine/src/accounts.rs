@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, path::{Path, PathBuf}, time::Duration};
 use tokio::time::{Instant, sleep};
 
 pub mod plan_allowance;
@@ -476,6 +476,13 @@ pub async fn access_token(id: &str) -> Result<String> {
     token_from(&Store::live()?, id, |id, state| async move { refresh(&id, state).await }).await
 }
 
+/// A profile's own saved sign-in for `id`, renewed when near expiry. It never borrows an
+/// upstream CLI's sign-in.
+pub async fn access_token_in(root: &Path, id: &str) -> Result<String> {
+    let store = Store { path: root.join("accounts-oauth.json"), cli_home: None };
+    token_from(&store, id, |id, state| async move { refresh(&id, state).await }).await
+}
+
 async fn token_from<F, Fut>(store: &Store, id: &str, refresh: F) -> Result<String>
 where
     F: FnOnce(String, Value) -> Fut,
@@ -607,13 +614,28 @@ fn replace_token(store: &Store, id: &str, state: &Value, mut renewed: Value) -> 
     Ok((token, version))
 }
 
+fn codex_token_url() -> String {
+    #[cfg(test)]
+    if let Ok(url) = tests::CODEX_FIXTURE.try_with(Clone::clone) { return url; }
+    CODEX_TOKEN_URL.into()
+}
+
+async fn xai_token_url(client: &Client, state: &Value) -> Result<String> {
+    #[cfg(test)]
+    if let Ok(url) = tests::XAI_FIXTURE.try_with(Clone::clone) { return Ok(url); }
+    match state["token_endpoint"].as_str() {
+        Some(endpoint) => https_on(endpoint, "x.ai"),
+        None => xai_token_endpoint(client).await,
+    }
+}
+
 async fn refresh(id: &str, state: Value) -> Result<Value> {
     let refresh = state["refresh_token"].as_str().filter(|t| !t.is_empty()).context("The session expired. Sign in again in Settings › Accounts")?.to_owned();
     let client = client(id)?;
     let refresh_secret = refresh.clone();
     let (url, form): (String, Vec<(&str, String)>) = match id {
-        "openai-codex" => (CODEX_TOKEN_URL.into(), vec![("grant_type", "refresh_token".into()), ("refresh_token", refresh), ("client_id", CODEX_CLIENT_ID.into())]),
-        "xai-oauth" => (match state["token_endpoint"].as_str() { Some(e) => https_on(e, "x.ai")?, None => xai_token_endpoint(&client).await? },
+        "openai-codex" => (codex_token_url(), vec![("grant_type", "refresh_token".into()), ("refresh_token", refresh), ("client_id", CODEX_CLIENT_ID.into())]),
+        "xai-oauth" => (xai_token_url(&client, &state).await?,
             vec![("grant_type", "refresh_token".into()), ("client_id", XAI_CLIENT_ID.into()), ("refresh_token", refresh)]),
         "minimax-oauth" => (minimax_url("token"), vec![("grant_type", "refresh_token".into()), ("client_id", MINIMAX_CLIENT_ID.into()), ("refresh_token", refresh)]),
         _ => bail!("This account cannot be refreshed here"),
@@ -795,6 +817,67 @@ pub(super) mod tests {
 
     tokio::task_local! { pub(super) static QWEN_FIXTURE: PathBuf; }
     tokio::task_local! { pub(super) static MINIMAX_FIXTURE: String; }
+    tokio::task_local! { pub(super) static XAI_FIXTURE: String; }
+    tokio::task_local! { pub(super) static CODEX_FIXTURE: String; }
+
+    #[tokio::test]
+    async fn a_codex_refresh_posts_its_grant_to_the_oauth_token_endpoint() {
+        use axum::{Form, Json, Router, routing::post};
+        type Fields = BTreeMap<String, String>;
+        let app = Router::new().route(
+            "/token",
+            post(|Form(fields): Form<Fields>| async move {
+                assert_eq!(fields["grant_type"], "refresh_token");
+                assert_eq!(fields["client_id"], CODEX_CLIENT_ID);
+                assert_eq!(fields["refresh_token"], "codex-fixture");
+                Json(json!({"access_token": "codex-renewed", "refresh_token": "codex-next", "expires_in": 3600}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let renewed = CODEX_FIXTURE
+            .scope(url, async { refresh("openai-codex", json!({"refresh_token": "codex-fixture"})).await })
+            .await
+            .unwrap();
+        assert_eq!(renewed["access_token"], "codex-renewed");
+        assert_eq!(renewed["refresh_token"], "codex-next");
+    }
+
+    #[tokio::test]
+    async fn a_profile_xai_session_renews_in_its_own_store() {
+        use axum::{Form, Json, Router, routing::post};
+        type Fields = BTreeMap<String, String>;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts-oauth.json");
+        std::fs::write(
+            &path,
+            json!({"xai-oauth": {"access_token": "old", "refresh_token": "refresh-fixture", "expires_at": 0}}).to_string(),
+        )
+        .unwrap();
+        let app = Router::new().route(
+            "/oauth/token",
+            post(|Form(fields): Form<Fields>| async move {
+                assert_eq!(fields["grant_type"], "refresh_token");
+                assert_eq!(fields["client_id"], XAI_CLIENT_ID);
+                assert_eq!(fields["refresh_token"], "refresh-fixture");
+                Json(json!({"access_token": "renewed", "refresh_token": "next-refresh", "expires_in": 3600}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/oauth/token", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = XAI_FIXTURE.scope(url, async { access_token_in(dir.path(), "xai-oauth").await }).await.unwrap();
+        assert_eq!(token, "renewed");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["xai-oauth"]["access_token"], "renewed");
+        assert_eq!(saved["xai-oauth"]["refresh_token"], "next-refresh");
+        assert_eq!(
+            access_token_in(dir.path(), "xai-oauth").await.unwrap(),
+            "renewed",
+            "a fresh renewed token is reused without the sign-in endpoint"
+        );
+    }
 
     #[tokio::test]
     async fn minimax_rejects_refused_codes_and_refreshes_with_a_nonempty_token() {
