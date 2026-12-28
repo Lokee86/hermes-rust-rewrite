@@ -165,6 +165,8 @@ fn a_missing_disabled_or_invalid_selection_serves_nothing() {
     let root = tempfile::tempdir().unwrap();
     let config = root.path().join(CONFIG_FILE);
     assert_eq!(selected(root.path()).unwrap(), None, "no file, no listener");
+    // An embedded NUL fails to open on every platform, even as root.
+    assert!(selected(Path::new("invalid\0root")).is_err(), "only a missing file may silently disable the proxy");
     for text in [
         "{}",
         r#"{"enabled":false,"account":"nous","listen":"127.0.0.1:8645"}"#,
@@ -518,23 +520,25 @@ async fn oversized_requests_are_rejected_before_account_lookup() {
 
 #[tokio::test]
 async fn a_revoked_or_missing_account_returns_401_without_contacting_upstream() {
-    let (upstream, recorder) = record_upstream(StatusCode::OK, "application/json", "{}").await;
-    let account = Account::new();
-    account.point_at(&format!("http://{upstream}"));
-    let other_profile = tempfile::tempdir().unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let proxy = start_proxy(root.path(), "xai-oauth", account.resolver()).await;
-    let reply = http().get(format!("http://{proxy}/v1/models")).send().await.unwrap();
-    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
-    let body: Value = reply.json().await.unwrap();
-    assert_eq!(body["error"]["type"], "authentication_error");
-    assert_eq!(body["error"]["code"], "proxy_account_unavailable");
-    assert!(body["error"]["message"].as_str().unwrap().contains("Sign in to xAI"), "{body}");
-    assert_eq!(recorder.hits(), 0);
-    let calls = account.calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0], (root.path().to_owned(), "xai-oauth".into()));
-    assert_ne!(calls[0].0, other_profile.path().to_owned(), "a sibling profile is never borrowed");
+    for (provider, hint) in [("xai-oauth", "Sign in to xAI"), ("nous", "Sign in to Nous Portal")] {
+        let (upstream, recorder) = record_upstream(StatusCode::OK, "application/json", "{}").await;
+        let account = Account::new();
+        account.point_at(&format!("http://{upstream}"));
+        let other_profile = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let proxy = start_proxy(root.path(), provider, account.resolver()).await;
+        let reply = http().get(format!("http://{proxy}/v1/models")).send().await.unwrap();
+        assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+        let body: Value = reply.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "authentication_error");
+        assert_eq!(body["error"]["code"], "proxy_account_unavailable");
+        assert!(body["error"]["message"].as_str().unwrap().contains(hint), "{body}");
+        assert_eq!(recorder.hits(), 0);
+        let calls = account.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], (root.path().to_owned(), provider.into()));
+        assert_ne!(calls[0].0, other_profile.path().to_owned(), "a sibling profile is never borrowed");
+    }
 }
 
 #[tokio::test]
