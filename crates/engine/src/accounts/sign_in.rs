@@ -7,7 +7,7 @@
 //! directory, so a half-finished attempt does not lose what the CLI already wrote.
 use super::{Login, Provider, Status, provider};
 use anyhow::{Result, bail};
-use std::{path::{Path, PathBuf}, process::Stdio, time::Duration};
+use std::{path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex}, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
@@ -124,8 +124,9 @@ pub enum Step {
 pub enum Outcome {
     /// The user cancelled: the CLI was stopped.
     Cancelled,
-    /// The CLI stopped with this exit code (`None` when it was killed without one).
-    Failed(Option<i32>),
+    /// The CLI stopped with this exit code (`None` when it was killed without one),
+    /// and its last diagnostic when no sign-in code was submitted.
+    Failed { code: Option<i32>, message: Option<String> },
     /// The CLI exited cleanly and the provider now reports an account.
     SignedIn(Status),
     /// The CLI exited cleanly but no login was saved: installed is not signed in.
@@ -141,6 +142,7 @@ pub struct SignIn {
     child: Child,
     stdin: Option<ChildStdin>,
     pages: async_channel::Receiver<Event>,
+    last_line: Arc<Mutex<Option<String>>>,
     exit: Option<std::io::Result<std::process::ExitStatus>>,
     cancelled: bool,
     finished: Option<Outcome>,
@@ -171,10 +173,12 @@ impl SignIn {
         };
         let stdin = child.stdin.take();
         let (sender, pages) = async_channel::bounded(2);
-        tokio::spawn(read_pages(child.stdout.take().expect("piped stdout"), sender.clone()));
-        tokio::spawn(read_pages(child.stderr.take().expect("piped stderr"), sender));
+        let last_line = Arc::new(Mutex::new(Some(String::new())));
+        tokio::spawn(read_pages(child.stdout.take().expect("piped stdout"), sender.clone(), last_line.clone()));
+        tokio::spawn(read_pages(child.stderr.take().expect("piped stderr"), sender, last_line.clone()));
         Ok(Self {
-            provider: id, login, dir, child, stdin, pages, exit: None, cancelled: false, finished: None,
+            provider: id, login, dir, child, stdin, pages, last_line,
+            exit: None, cancelled: false, finished: None,
         })
     }
 
@@ -190,7 +194,11 @@ impl SignIn {
                 status = self.child.wait() => self.exit = Some(status),
             }
         }
-        if !self.cancelled && let Ok(Ok(event)) = tokio::time::timeout(Duration::from_secs(1), self.pages.recv()).await {
+        let failed = matches!(&self.exit, Some(Ok(status)) if !status.success());
+        if !self.cancelled && failed {
+            self.drain_readers().await;
+        } else if !self.cancelled
+            && let Ok(Ok(event)) = tokio::time::timeout(Duration::from_secs(1), self.pages.recv()).await {
             return Step::Event(event);
         }
         let outcome = if self.cancelled {
@@ -204,12 +212,30 @@ impl SignIn {
                         Outcome::Unconfirmed
                     }
                 }
-                Some(Ok(status)) => Outcome::Failed(status.code()),
-                _ => Outcome::Failed(None),
+                Some(Ok(status)) => Outcome::Failed { code: status.code(), message: self.last_message() },
+                _ => Outcome::Failed { code: None, message: self.last_message() },
             }
         };
         self.finished = Some(outcome.clone());
         Step::Exited(outcome)
+    }
+
+    /// A failed CLI can leave a helper holding its output open: wait for its last line,
+    /// but only briefly, and never offer a sign-in page once the CLI has failed.
+    async fn drain_readers(&mut self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        // Each reader owns a sender. A closed, empty channel means both have finished.
+        loop {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => break,
+                page = self.pages.recv() => if page.is_err() { break; },
+            }
+        }
+    }
+
+    fn last_message(&self) -> Option<String> {
+        self.last_line.lock().ok()?.take().filter(|line| !line.is_empty())
     }
 
     /// Type a code into the waiting CLI.
@@ -217,6 +243,9 @@ impl SignIn {
         let Some(stdin) = self.stdin.as_mut() else { bail!("The sign-in is no longer waiting for a code") };
         let code = code.trim();
         if code.is_empty() || code.len() > 1024 || code.contains(char::is_control) { bail!("Enter the code the sign-in page shows") }
+        // CLI output after this point may echo all or part of the pasted code.
+        // Discard earlier output too, and use the exit status for any failure.
+        if let Ok(mut line) = self.last_line.lock() { *line = None; }
         stdin.write_all(code.as_bytes()).await?;
         stdin.write_all(b"\n").await?;
         stdin.flush().await?;
@@ -231,7 +260,11 @@ impl SignIn {
 }
 
 // A CLI may print progress forever without a newline. Bound each read before allocation.
-async fn read_pages(pipe: impl AsyncRead + Unpin, pages: async_channel::Sender<Event>) {
+async fn read_pages(
+    pipe: impl AsyncRead + Unpin,
+    pages: async_channel::Sender<Event>,
+    last_line: Arc<Mutex<Option<String>>>,
+) {
     let mut reader = BufReader::new(pipe);
     let mut line = Vec::new();
     let mut skipping = false;
@@ -243,13 +276,42 @@ async fn read_pages(pipe: impl AsyncRead + Unpin, pages: async_channel::Sender<E
             skipping = !line.ends_with(b"\n");
             continue;
         }
-        if let Ok(text) = std::str::from_utf8(&line)
-            && let Some(url) = sign_in_url(text)
-            && pages.send(Event { url }).await.is_err()
-        {
-            break;
+        if let Ok(text) = std::str::from_utf8(&line) {
+            if let Some(url) = sign_in_url(text) {
+                if pages.send(Event { url }).await.is_err() { break; }
+            } else if let Some(said) = failure_line(text)
+                && let Ok(mut line) = last_line.lock()
+                && let Some(slot) = line.as_mut()
+            {
+                *slot = said;
+            }
         }
     }
+}
+
+/// The CLI's last line that says something, without links (they carry sign-in state),
+/// prompts, or secrets, and never more than 300 characters.
+fn failure_line(text: &str) -> Option<String> {
+    let mut said = without_links(text);
+    if said.contains('>')
+        && let Some((_, tail)) = said.rsplit_once('>')
+    {
+        said = tail.to_owned();
+    }
+    let said = said.trim();
+    if said.is_empty() || said.ends_with(':') || said.ends_with('…') {
+        return None;
+    }
+    let mut said = said.to_owned();
+    crate::privacy::redact(&mut said);
+    Some(said.chars().take(300).collect())
+}
+
+fn without_links(line: &str) -> String {
+    static LINKS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)https?://[^\s\x00-\x1f"'<>\x60]*"#).unwrap()
+    });
+    LINKS.replace_all(line, "").into_owned()
 }
 
 fn sign_in_url(line: &str) -> Option<String> {
