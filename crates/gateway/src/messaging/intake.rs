@@ -53,6 +53,7 @@ pub struct Preparation {
 pub enum PreparationPurpose {
     Body,
     Media,
+    SpokenAddressing,
     ProtectedContent,
     Context,
     Burst,
@@ -252,9 +253,10 @@ impl Ingress {
                                    WHERE r.connection=?2 AND r.id=?3 AND r.session IS NULL AND r.blocked=0
                                      AND owner.session IS NULL AND owner.blocked=0)
                                AND event IN (SELECT event FROM messaging_preparation
-                                   WHERE connection=?2 AND purpose=?5 AND finished IS NULL)",
+                                   WHERE connection=?2 AND purpose IN (?5,?6) AND finished IS NULL)",
                             params![serde_json::to_string(&Disposition::Expired)?, connection, route.id,
-                                event.sender.id, serde_json::to_string(&PreparationPurpose::Media)?],
+                                event.sender.id, serde_json::to_string(&PreparationPurpose::Media)?,
+                                serde_json::to_string(&PreparationPurpose::SpokenAddressing)?],
                         )?;
                         if count == 0 { Disposition::Unsupported } else { Disposition::Coalesced }
                     }
@@ -335,7 +337,7 @@ impl Ingress {
         event: &InboundEvent,
         purpose: &PreparationPurpose,
     ) -> Result<Result<store::Route, Disposition>, GatewayError> {
-        if matches!(purpose, PreparationPurpose::Media)
+        if matches!(purpose, PreparationPurpose::SpokenAddressing)
             && !event.mentioned
             && policy.room_policy(&event.room).is_some_and(|room| {
                 room.mention_required && !room.spoken_addressing.is_empty()
@@ -412,7 +414,9 @@ impl Ingress {
                 if !scope.thread_source_allowed(state, &event.room, &event.sender, &event_id)? {
                     return Err(GatewayError::Forbidden);
                 }
-                if !event.mentioned && scope.spoken_addressed(state, &super::MediaSource::from(&event))? {
+                if staged.purpose == PreparationPurpose::SpokenAddressing
+                    && scope.spoken_addressed(state, &super::MediaSource::from(&event))?
+                {
                     event.mentioned = true;
                 }
                 let expired = staged.expires_ms <= chrono::Utc::now().timestamp_millis();

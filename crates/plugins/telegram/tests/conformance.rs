@@ -552,6 +552,7 @@ async fn a_group_voice_note_with_the_spoken_wake_phrase_reaches_the_model() {
     fixture.create(&gateway, settings).await;
     wait_for_sent_replies(&gateway, 1).await;
     assert_eq!(model.requests().len(), 1);
+    assert_eq!(fixture.requests("getFile").len(), 1);
     assert!(model.requests()[0].to_string().contains("hey mercury, check this"));
     gateway.shutdown().await.unwrap();
 }
@@ -579,14 +580,17 @@ async fn a_group_voice_note_without_the_spoken_wake_phrase_stays_gated() {
         .unwrap()
         .files
         .insert("voice".into(), voice.clone());
-    fixture.queue(vec![group_voice_note(92, &voice)]);
+    let mut document = group_voice_note(93, &voice);
+    let raw = document["message"].as_object_mut().unwrap();
+    raw.remove("voice");
+    raw.insert("document".into(), json!({"file_id":"note","file_name":"note.txt","file_size":4}));
+    fixture.queue(vec![group_voice_note(92, &voice), document]);
     fixture.create(&gateway, settings).await;
     status(&gateway, |s| {
-        s["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["id"] == "telegram-update-0-92" && r["state"] == "refused")
+        let inputs = s["input"].as_array().unwrap();
+        ["telegram-update-0-92", "telegram-update-0-93"].iter().all(|id| {
+            inputs.iter().any(|row| row["id"] == *id && row["state"] == "refused")
+        })
     })
     .await;
     assert_eq!(fixture.requests("getFile").len(), 1);

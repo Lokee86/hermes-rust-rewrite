@@ -468,13 +468,14 @@ impl Ingress {
             return Err(GatewayError::Invalid);
         }
         let text = self.transcribe(&grant, open).await?;
-        self.record_spoken_addressing(grant, text).await
+        self.record_spoken_addressing(grant, text, None).await
     }
 
     /// Check a spoken wake phrase after decoding a platform audio format.
     pub async fn check_spoken_addressing_audio<R, Open, Opened>(
         &self,
         grant: MediaRead,
+        record_source: AudioSourceRecorder,
         open: Open,
         decode: fn(&[u8]) -> Result<Vec<u8>, GatewayError>,
     ) -> Result<Option<String>, GatewayError>
@@ -490,13 +491,14 @@ impl Ingress {
         self.checked(true, |state| self.recheck_media(state, &grant))?;
         let wav = blocking(move || decode(&original)).await?;
         let text = self.transcribe_bytes(&grant, wav).await?;
-        self.record_spoken_addressing(grant, text).await
+        self.record_spoken_addressing(grant, text, Some(record_source)).await
     }
 
     async fn record_spoken_addressing(
         &self,
         grant: MediaRead,
         text: String,
+        record_source: Option<AudioSourceRecorder>,
     ) -> Result<Option<String>, GatewayError> {
         let scope = self.clone();
         blocking(move || {
@@ -514,6 +516,9 @@ impl Ingress {
                     return Ok(None);
                 }
                 db(scope.store.write(|tx| {
+                    if let Some(record) = record_source {
+                        record(tx, &scope.connection, &grant.source)?;
+                    }
                     tx.execute(
                         "DELETE FROM messaging_spoken_addressing WHERE expires_ms <= ?1",
                         [now()],
