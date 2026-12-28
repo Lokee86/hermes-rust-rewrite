@@ -335,3 +335,41 @@ async fn native_messages_stream_reaches_the_terminal() -> Result<()> {
     stop(home.path()).await?;
     result?
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_clear_and_rewind_restore_editable_text() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path().to_owned();
+    let url = fixture().await?;
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon.png"),
+        root.join("test image.png"),
+    )?;
+    let result = tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut tui = Tui::start(&root, &url)?;
+        tui.text("Connected to Mercury")?;
+        for (keys, expected) in [
+            ("/image test image.png\r", "Attached test image.png"),
+            ("/image clear\r", "Cleared pending images"),
+            ("from terminal\r", "Hello terminal"),
+            ("/rewind\r", "1  from terminal"),
+        ] {
+            tui.send(keys)?;
+            tui.until(expected, |screen| {
+                let text = screen.contents();
+                text.contains(expected) && text.contains("Ready")
+            })?;
+        }
+        tui.send("/rewind 1\r")?;
+        tui.until("rewound draft", |screen| {
+            let text = screen.contents();
+            text.contains("❯ from terminal") && !text.contains("Hello terminal")
+        })?;
+        tui.send("\x15from pipe\r")?;
+        tui.text("Hello pipe")?;
+        tui.quit()
+    })
+    .await;
+    stop(home.path()).await?;
+    result?
+}

@@ -1,4 +1,5 @@
 use super::completion::{Completion, PromptHistory};
+use super::display::Display;
 use super::editor::{Editor, clean};
 use super::requests::Requests;
 use crate::bridge::Event;
@@ -7,9 +8,13 @@ pub(super) struct Message {
     pub user: bool,
     pub text: String,
     pub failed: bool,
+    pub created: u64,
+    pub notice: bool,
 }
 
 pub(super) struct App {
+    pub intro: crate::banner::Info,
+    pub display: Display,
     pub profile: String,
     pub session: Option<String>,
     pub messages: Vec<Message>,
@@ -21,6 +26,7 @@ pub(super) struct App {
     pub connected: bool,
     pub status: String,
     pub help: bool,
+    pub update: bool,
     pub tick: usize,
     pub scroll: usize,
     pub max_scroll: usize,
@@ -33,6 +39,8 @@ pub(super) struct App {
 impl App {
     pub fn new(profile: &str, session: Option<&str>) -> Self {
         Self {
+            intro: Default::default(),
+            display: Display::default(),
             profile: clean(profile),
             session: session.map(clean),
             messages: Vec::new(),
@@ -44,6 +52,7 @@ impl App {
             connected: true,
             status: "Connecting…".into(),
             help: false,
+            update: false,
             tick: 0,
             scroll: 0,
             max_scroll: 0,
@@ -60,11 +69,15 @@ impl App {
             user: true,
             text,
             failed: false,
+            created: now_secs(),
+            notice: false,
         });
         self.messages.push(Message {
             user: false,
             text: String::new(),
             failed: false,
+            created: now_secs(),
+            notice: false,
         });
         self.response = Some(self.messages.len() - 1);
         self.command_output = self.messages[self.messages.len() - 2]
@@ -78,6 +91,12 @@ impl App {
 
     pub fn receive(&mut self, event: Event) {
         match event {
+            Event::Intro(info) => self.intro = info,
+            Event::Reset => {
+                self.new_chat();
+                self.prompt_history = PromptHistory::default();
+                self.busy = false;
+            }
             Event::Commands(commands) => self.completion.update(commands),
             Event::Session(session) => self.session = Some(clean(&session)),
             Event::Delta(text) => self.delta(&text),
@@ -94,7 +113,9 @@ impl App {
                 self.status = "Ready".into();
             }
             Event::Error(error) => self.error(&error),
-            Event::Status(status) => self.status = clean(&status),
+            Event::Draft(text) => self.editor.insert(&clean(&text)),
+            Event::Notice(text) => self.notice(clean(&text)),
+            Event::Status(status) => self.tool_status(&status),
             Event::History { user, text } => self.history(user, &text),
         }
     }
@@ -108,6 +129,8 @@ impl App {
             user,
             text: clean(text),
             failed: false,
+            created: 0,
+            notice: false,
         });
     }
 
@@ -126,6 +149,8 @@ impl App {
                 user: false,
                 text: String::new(),
                 failed: false,
+                created: now_secs(),
+                notice: false,
             });
             self.messages.len() - 1
         });
@@ -146,6 +171,8 @@ impl App {
             user: false,
             text: clean(text),
             failed: true,
+            created: now_secs(),
+            notice: false,
         });
     }
 
@@ -158,6 +185,8 @@ impl App {
                 user: false,
                 text: "The gateway connection closed. Check that your Mercury gateway is running, then restart mercury-cli. Your conversation remains visible here. Press Ctrl+Q to exit.".into(),
                 failed: true,
+                created: now_secs(),
+                notice: false,
             });
         }
         self.connected = false;
@@ -185,5 +214,25 @@ impl App {
     pub fn scroll_down(&mut self, amount: usize) {
         self.scroll = self.scroll.saturating_add(amount).min(self.max_scroll);
         self.follow = self.scroll == self.max_scroll;
+    }
+}
+
+pub(super) fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+impl App {
+    fn tool_status(&mut self, status: &str) {
+        let status = clean(status);
+        if status.starts_with("Running ") {
+            if self.display.verbose != "off" {
+                self.notice(format!("[tool] {status}"));
+            } else {
+                return;
+            }
+        }
+        self.status = status;
     }
 }

@@ -21,6 +21,11 @@ impl Default for Completion {
 }
 
 impl Completion {
+    pub fn reopen(&mut self) {
+        self.dismissed = None;
+        self.selected = 0;
+        self.query.clear();
+    }
     pub fn update(&mut self, commands: Vec<SlashCommand>) {
         self.catalog = commands
             .into_iter()

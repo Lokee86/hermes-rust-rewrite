@@ -1,5 +1,6 @@
 //! Mercury's terminal interface. Transport ownership stays in the bridge.
 mod completion;
+pub(crate) mod display;
 mod editor;
 mod model;
 mod request_view;
@@ -44,6 +45,15 @@ pub async fn run(mut ui: Ui) -> Result<()> {
     let mut app = App::new(&ui.profile, ui.session.as_deref());
     let mut events_open = true;
     loop {
+        if app.display.redraw {
+            execute!(
+                io::stdout(),
+                crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
+            )?;
+            let size = crossterm::terminal::size()?;
+            terminal.resize(ratatui::layout::Rect::new(0, 0, size.0, size.1))?;
+            app.display.redraw = false;
+        }
         terminal.draw(|frame| view::draw(frame, &mut app))?;
         tokio::select! {
             event = ui.events.recv(), if events_open => match event {
@@ -74,6 +84,12 @@ pub async fn run(mut ui: Ui) -> Result<()> {
         }
     }
     let _ = ui.commands.send(Command::Quit);
+    drop(input);
+    drop(terminal);
+    drop(_guard);
+    if app.update {
+        crate::launcher::update(false, false)?;
+    }
     Ok(())
 }
 
@@ -308,8 +324,16 @@ fn control_key(
 }
 
 fn enter(app: &mut App, commands: &tokio::sync::mpsc::UnboundedSender<Command>) -> bool {
+    let text = app.editor.text.trim().to_owned();
+    if display::command(app, &text) {
+        return false;
+    }
     match app.editor.text.trim() {
-        "/quit" | "/exit" | "/q" => return true,
+        "/update" if !app.busy => {
+            app.update = true;
+            return true;
+        }
+        "/quit" | "/exit" => return true,
         "/stop" | "/cancel" => {
             if app.busy {
                 send(commands, Command::Cancel, app);
@@ -322,6 +346,13 @@ fn enter(app: &mut App, commands: &tokio::sync::mpsc::UnboundedSender<Command>) 
                 .clone()
                 .unwrap_or_else(|| "New conversation".into());
             app.editor.clear();
+        }
+        text if app.busy && crate::bridge::during_turn(text) => {
+            let input = text.to_owned();
+            if send(commands, Command::interactive(input.clone()), app) {
+                app.prompt_history.record(&input);
+                app.editor.clear();
+            }
         }
         _ => submit(app, commands),
     }

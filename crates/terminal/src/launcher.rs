@@ -68,6 +68,8 @@ fn channel(root: &Path) -> Result<&'static str> {
     Ok(
         if source.contains(&format!("?branch={PREVIEW}#"))
             || source.contains("?branch=feat%2Fmercury-terminal#")
+            || source.contains("(path+file:")
+            || source.contains("?rev=")
         {
             PREVIEW
         } else {
@@ -83,7 +85,7 @@ fn install_command(root: &Path, branch: &str) -> Command {
     cmd.env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR")
         .current_dir(root)
-        .args(["install", "--quiet", "--locked", "--root"])
+        .args(["install", "--locked", "--root"])
         .arg(root)
         .args([
             "--git",
@@ -112,8 +114,7 @@ pub fn update(preview: bool, main: bool) -> Result<()> {
     eprintln!(
         "  ◈  Mercury  ·  updating from {branch}\n     Building the CLI and TUI together. This may take a few minutes."
     );
-    let status = install_command(root, branch)
-        .status()
+    let status = crate::progress::run(&mut install_command(root, branch))
         .context("Could not start Cargo. Check your Rust installation.")?;
     ensure!(
         status.success(),

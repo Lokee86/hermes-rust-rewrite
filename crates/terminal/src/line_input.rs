@@ -25,6 +25,62 @@ fn display() -> &'static Mutex<Display> {
     DISPLAY.get_or_init(|| Mutex::new(Display::default()))
 }
 
+pub fn context(model: &str, profile: &str) {
+    let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+    state.context = if model.is_empty() {
+        visible(&clean(profile))
+    } else {
+        visible(&clean(&format!("{profile} · {model}")))
+    };
+}
+
+pub fn status(message: &str) -> io::Result<()> {
+    let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+    let text = visible(&clean(message));
+    let text = if text.contains("F2 reviews") {
+        "Request pending".to_string()
+    } else {
+        text
+    };
+    if state.prefs.verbose == "off" || (state.prefs.verbose == "new" && text == state.last_status) {
+        return Ok(());
+    }
+    state.last_status = text.clone();
+    state.status = if state.prefs.compact {
+        clip(&text, 32)
+    } else {
+        text
+    };
+    let log = matches!(state.prefs.verbose.as_str(), "all" | "verbose");
+    let detail = state.status.clone();
+    drop(state);
+    if log {
+        write(&format!("\n{detail}\n"))
+    } else {
+        write("")
+    }
+}
+
+pub fn command(text: &str) -> io::Result<bool> {
+    let (name, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+    let reply = match name {
+        "/redraw" => {
+            drop(state);
+            write("")?;
+            return Ok(true);
+        }
+        "/palette" => state.editor.commands.join("  "),
+        _ => match state.prefs.setting(name, &arg.trim().to_lowercase()) {
+            Some(result) => result,
+            None => return Ok(false),
+        },
+    };
+    drop(state);
+    write(&format!("{reply}\n"))?;
+    Ok(true)
+}
+
 /// Refresh completion names from the real gateway command catalog.
 pub fn set_commands(commands: Vec<SlashCommand>) {
     let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
@@ -136,6 +192,13 @@ fn accept(event: Event) -> io::Result<Option<String>> {
     let line = match action {
         Action::Submit => {
             let line = state.editor.submit();
+            if state.prefs.timestamps {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                write!(out, "{} ", crate::tui::display::timestamp(now))?;
+            }
             write!(out, "❯ {}\r\n", visible(&line))?;
             Some(line)
         }
@@ -163,14 +226,23 @@ struct Display {
     editor: Editor,
     active: bool,
     pending: String,
+    bottom: bool,
     overlay: usize,
+    prefs: crate::tui::display::Display,
+    context: String,
+    status: String,
+    last_status: String,
 }
 impl Display {
     fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.bottom {
+            write!(out, "\x1b[1B\r\x1b[2K\x1b[1A")?;
+            self.bottom = false;
+        }
         if self.overlay > 0 {
             write!(out, "\r\x1b[2K")?;
         }
-        if self.overlay > 1 {
+        for _ in 1..self.overlay {
             write!(out, "\x1b[1A\r\x1b[2K")?;
         }
         self.overlay = 0;
@@ -189,8 +261,35 @@ impl Display {
         } else {
             self.overlay = 1;
         }
+        let bar = self.prefs.statusbar != "off" && !self.context.is_empty();
+        let bottom = bar && self.prefs.statusbar == "bottom";
+        let mut label = self.context.clone();
+        if self.prefs.footer && self.prefs.verbose != "off" && !self.status.is_empty() {
+            label.push_str(" · ");
+            label.push_str(&self.status);
+        }
+        let label = clip(&label, columns.saturating_sub(1));
+        if bar && !bottom {
+            write!(out, "{label}\r\n")?;
+            self.overlay += 1;
+        }
         let (draft, cursor) = self.editor.viewport(columns.saturating_sub(3));
-        write!(out, "❯ {draft}\r\x1b[{}C", cursor + 2)?;
+        let prompt = if std::env::var_os("NO_COLOR").is_some() {
+            "❯"
+        } else {
+            match self.prefs.skin.as_str() {
+                "light" => "\x1b[38;2;125;80;0m❯\x1b[0m",
+                "mint" => "\x1b[38;2;100;210;150m❯\x1b[0m",
+                "blue" => "\x1b[38;2;100;170;255m❯\x1b[0m",
+                _ => "\x1b[38;2;255;215;0m❯\x1b[0m",
+            }
+        };
+        write!(out, "{prompt} {draft}")?;
+        if bottom {
+            write!(out, "\r\n{label}\x1b[1A")?;
+        }
+        write!(out, "\r\x1b[{}C", cursor + 2)?;
+        self.bottom = bottom;
         out.flush()
     }
 }
@@ -474,6 +573,13 @@ fn clip(text: &str, width: usize) -> String {
             used <= width
         })
         .collect()
+}
+
+pub fn draft(text: &str) -> io::Result<()> {
+    let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+    state.editor.insert(&clean(text));
+    drop(state);
+    write("")
 }
 
 #[cfg(test)]

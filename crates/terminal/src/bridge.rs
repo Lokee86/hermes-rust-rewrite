@@ -3,6 +3,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
+    Intro,
     Discover,
     Send(String),
     Slash(String),
@@ -40,6 +41,8 @@ pub struct PendingRequest {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
+    Intro(crate::banner::Info),
+    Reset,
     Commands(Vec<SlashCommand>),
     Session(String),
     Delta(String),
@@ -48,6 +51,8 @@ pub enum Event {
     Done,
     Error(String),
     Status(String),
+    Notice(String),
+    Draft(String),
     History { user: bool, text: String },
 }
 
@@ -80,6 +85,13 @@ pub fn pair(profile: String, session: Option<String>) -> (Ui, Backend) {
     )
 }
 
+pub fn during_turn(text: &str) -> bool {
+    matches!(
+        text.split_whitespace().next(),
+        Some("/btw" | "/queue" | "/q" | "/steer" | "/s")
+    )
+}
+
 impl Command {
     // Only interactive input may invoke commands. Files, pipes and -q are data.
     pub fn interactive(text: String) -> Self {
@@ -99,6 +111,49 @@ pub struct SlashCommand {
 
 pub fn local_commands() -> Vec<SlashCommand> {
     [
+        ("/rewind", "List prompts or rewind to edit prompt N"),
+        ("/retry", "Retry the last text turn"),
+        (
+            "/init",
+            "Ask Mercury to create or update project instructions",
+        ),
+        ("/plan", "Ask Mercury for an implementation plan"),
+        ("/review", "Review the work just discussed"),
+        (
+            "/rollback",
+            "List workspace checkpoints or preview a restore",
+        ),
+        ("/update", "Exit and update the terminal"),
+        ("/image", "Attach an image or clear staged images"),
+        ("/btw", "Ask a side question outside conversation history"),
+        (
+            "/diff",
+            "Show Git changes, optionally staged, all or --stat",
+        ),
+        ("/worktree", "List worktrees or preview pruning"),
+        (
+            "/insights",
+            "Count sessions and messages over a time window",
+        ),
+        ("/debug", "Show local diagnostics without log text"),
+        ("/curator", "Show, pause or resume skill maintenance"),
+        ("/redraw", "Redraw the terminal"),
+        ("/palette", "Open the command palette"),
+        ("/footer", "Show or hide the footer"),
+        ("/timestamps", "Show or hide timestamps"),
+        ("/ts", "Show or hide timestamps"),
+        ("/statusbar", "Control the status bar"),
+        ("/sb", "Control the status bar"),
+        ("/skin", "List or select colors"),
+        ("/verbose", "Change tool detail"),
+        ("/copy", "Copy an assistant reply"),
+        ("/resume", "List chats or resume by title or ID"),
+        ("/branch", "Branch this conversation"),
+        ("/fork", "Branch this conversation"),
+        ("/undo", "Remove the last N turns"),
+        ("/save", "Save a redacted conversation"),
+        ("/reload", "Refresh skills"),
+        ("/agents", "List active terminal tasks"),
         ("/history", "Show conversation history"),
         ("/skills", "List installed skills"),
         ("/plugins", "List installed plugins"),

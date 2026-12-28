@@ -135,6 +135,17 @@ async fn help_and_version_are_available_offline() -> Result<()> {
         let (text, _) = invoke(binary(root.path(), "http://127.0.0.1:1/v1").arg(arg), None).await?;
         ensure!(text.to_lowercase().contains("mercury"), "{text}");
     }
+    for shell in ["bash", "zsh", "fish"] {
+        let (text, _) = invoke(
+            binary(root.path(), "http://127.0.0.1:1/v1").args(["completion", shell]),
+            None,
+        )
+        .await?;
+        ensure!(
+            text.contains("mercury-cli") && text.contains("sessions") && text.contains("gateway"),
+            "{shell}"
+        );
+    }
     ensure!(owner::discover(root.path()).await?.is_none());
     Ok(())
 }
@@ -147,15 +158,16 @@ async fn interactive_chat_restores_the_terminal() -> Result<()> {
     let result = tokio::task::spawn_blocking(move || {
         setup_pty(&root, false)?;
         setup_pty(&root, true)?;
-        chat_pty(&root, &url, true)?;
-        chat_pty(&root, &url, false)
+        chat_pty(&root, &url, true, false)?;
+        chat_pty(&root, &url, false, false)?;
+        chat_pty(&root, &url, false, true)
     })
     .await;
     stop(home.path()).await?;
     result?
 }
 
-fn chat_pty(root: &Path, url: &str, tui: bool) -> Result<()> {
+fn chat_pty(root: &Path, url: &str, tui: bool, seed: bool) -> Result<()> {
     let pair = native_pty_system().openpty(PtySize {
         rows: 28,
         cols: 94,
@@ -175,6 +187,10 @@ fn chat_pty(root: &Path, url: &str, tui: bool) -> Result<()> {
     // Bare launch honors saved TUI preference. Explicit chat overrides it.
     if !tui {
         cmd.arg("chat");
+        if seed {
+            cmd.arg("-q");
+            cmd.arg("from pipe");
+        }
     }
     let mut child = pair.slave.spawn_command(cmd)?;
     drop(pair.slave);
@@ -193,8 +209,19 @@ fn chat_pty(root: &Path, url: &str, tui: bool) -> Result<()> {
     let deadline = Instant::now() + LIMIT;
     let result = (|| -> Result<()> {
         for (expected, keys) in [
-            (if tui { "Connected to Mercury" } else { "❯" }, "/model\r"),
-            ("fixture-model", "from terminal\r"),
+            (
+                if tui {
+                    "Connected to Mercury"
+                } else if seed {
+                    "Hello pipe"
+                } else {
+                    "❯"
+                },
+                "/model\r",
+            ),
+            ("fixture-model (openai-compatible)", "/timestamps on\r"),
+            ("timestamps (UTC) on", "/insights 7\r"),
+            ("days                 7", "from terminal\r"),
             ("Hello terminal", "/title MercuryFixture\r"),
             ("MercuryFixture", "\x11"),
             ("", ""),
@@ -305,6 +332,50 @@ async fn a_piped_turn_can_be_listed_and_continued_by_a_new_process() -> Result<(
             answer.trim() == "Hello continued",
             "Conversation context missing: {answer:?}"
         );
+        anyhow::Ok(())
+    }
+    .await;
+    stop(root).await?;
+    result
+}
+
+#[tokio::test]
+async fn session_title_resumes_and_export_never_clobbers() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let url = fixture().await?;
+    let root = home.path();
+    let result = async {
+        let (_, log) = invoke(binary(root, &url).args(["chat", "from pipe"]), None).await?;
+        let sid = session_id(&log)?;
+        invoke(
+            binary(root, &url).args(["sessions", "rename", sid, "unique title"]),
+            None,
+        )
+        .await?;
+        let (answer, log) = invoke(
+            binary(root, &url).args(["resume", "unique title", "-q", "follow up"]),
+            None,
+        )
+        .await?;
+        ensure!(
+            session_id(&log)? == sid && answer.trim() == "Hello continued",
+            "{log:?} {answer:?}"
+        );
+        let path = root.join("session.md");
+        let args = [
+            "sessions",
+            "export",
+            "--session-id",
+            sid,
+            "--format",
+            "md",
+            path.to_str().unwrap(),
+        ];
+        invoke(binary(root, &url).args(args), None).await?;
+        ensure!(std::fs::read_to_string(&path)?.contains("Hello continued"));
+        std::fs::write(&path, "keep me")?;
+        let output = binary(root, &url).args(args).output().await?;
+        ensure!(!output.status.success() && std::fs::read_to_string(&path)? == "keep me");
         anyhow::Ok(())
     }
     .await;
@@ -561,7 +632,17 @@ async fn normal_commands_use_the_selected_profile_without_inference() -> Result<
             let (json, _) = invoke(binary(root, url).args([name, "list", "--json"]), None).await?;
             ensure!(serde_json::from_str::<Value>(&json)?.is_array(), "{name}");
         }
-        for name in ["doctor", "model", "cron", "config"] {
+        for name in [
+            "doctor",
+            "model",
+            "cron",
+            "config",
+            "insights",
+            "usage",
+            "debug",
+            "curator",
+            "connectors",
+        ] {
             let (raw, _) = invoke(binary(root, url).args([name, "--json"]), None).await?;
             let data = serde_json::from_str::<Value>(&raw)?;
             ensure!(
@@ -571,7 +652,16 @@ async fn normal_commands_use_the_selected_profile_without_inference() -> Result<
         }
         let (json, _) = invoke(binary(root, url).args(["commands", "--json"]), None).await?;
         let commands = serde_json::from_str::<Value>(&json)?;
-        for name in ["/help", "/history", "/memory", "/model", "/quit"] {
+        for name in [
+            "/help",
+            "/history",
+            "/memory",
+            "/model",
+            "/quit",
+            "/image",
+            "/btw",
+            "/insights",
+        ] {
             ensure!(
                 commands
                     .as_array()

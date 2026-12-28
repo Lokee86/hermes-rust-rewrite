@@ -10,14 +10,14 @@ use unicode_width::UnicodeWidthStr;
 
 use super::model::App;
 
-// The desktop's Mercury dark palette, adapted to terminal surfaces.
+// Default upstream dark terminal colors.
 const BG: Color = Color::Rgb(16, 16, 20);
 pub(super) const PANEL: Color = Color::Rgb(26, 26, 46);
-pub(super) const INK: Color = Color::Rgb(230, 237, 243);
+pub(super) const INK: Color = Color::Rgb(255, 248, 220);
 pub(super) const MUTED: Color = Color::Rgb(125, 133, 144);
 pub(super) const GOLD: Color = Color::Rgb(255, 215, 0);
 pub(super) const BORDER: Color = Color::Rgb(205, 127, 50);
-pub(super) const RED: Color = Color::Rgb(248, 81, 73);
+pub(super) const RED: Color = Color::Rgb(239, 83, 80);
 
 pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -53,19 +53,28 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     let header_height = u16::from(!app.messages.is_empty());
     let layout = Layout::vertical([
         Constraint::Length(header_height),
+        Constraint::Length(u16::from(app.display.statusbar == "top")),
         Constraint::Min(0),
-        Constraint::Length(1),
+        Constraint::Length(u16::from(app.display.statusbar == "bottom")),
         Constraint::Length(composer_height),
-        Constraint::Length(1),
+        Constraint::Length(u16::from(app.display.footer)),
     ])
     .split(area);
     header(frame, layout[0], app);
-    transcript(frame, layout[1], app);
-    status(frame, layout[2], app);
-    composer(frame, layout[3], app, draft, cursor);
-    footer(frame, layout[4]);
+    transcript(frame, layout[2], app);
+    if app.display.statusbar != "off" {
+        status(
+            frame,
+            layout[if app.display.statusbar == "top" { 1 } else { 3 }],
+            app,
+        );
+    }
+    composer(frame, layout[4], app, draft, cursor);
+    if app.display.footer {
+        footer(frame, layout[5]);
+    }
     if !app.help && !app.requests.open {
-        super::completion::draw(frame, layout[3], app);
+        super::completion::draw(frame, layout[4], app);
     }
     if app.requests.open {
         super::request_view::draw(frame, area, app);
@@ -73,6 +82,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     if app.help {
         help(frame, area);
     }
+    app.display.apply(frame.buffer_mut());
 }
 
 fn header(frame: &mut Frame, area: Rect, app: &App) {
@@ -104,13 +114,19 @@ fn transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         let (name, color) = if message.failed {
             ("NOTICE", RED)
+        } else if message.notice {
+            ("NOTICE", MUTED)
         } else if message.user {
             ("YOU", MUTED)
         } else {
             ("MERCURY", GOLD)
         };
         lines.push(Line::styled(
-            format!("  {name}"),
+            if app.display.timestamps && message.created > 0 {
+                format!("  {name}  {}", super::display::timestamp(message.created))
+            } else {
+                format!("  {name}")
+            },
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
         if message.text.is_empty() && app.busy {
@@ -123,7 +139,9 @@ fn transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                 ));
             }
         }
-        lines.push(Line::raw(""));
+        if !app.display.compact {
+            lines.push(Line::raw(""));
+        }
     }
     app.max_scroll = lines.len().saturating_sub(area.height as usize);
     if let Some(row) = command_row {
@@ -147,6 +165,7 @@ fn transcript(frame: &mut Frame, area: Rect, app: &mut App) {
 fn welcome(frame: &mut Frame, area: Rect, app: &App) {
     let palette = [GOLD, Color::Rgb(255, 191, 0), BORDER, MUTED, INK];
     let rows = crate::banner::rows(
+        &app.intro,
         &app.profile,
         app.session.as_deref(),
         area.width as usize,

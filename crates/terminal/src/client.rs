@@ -51,6 +51,9 @@ impl Connection {
     }
 
     pub async fn sessions(&self) -> Result<Vec<Value>> {
+        self.session_rows(false).await
+    }
+    pub async fn session_rows(&self, all: bool) -> Result<Vec<Value>> {
         let mut rows = Vec::new();
         let mut cursor = Value::Null;
         loop {
@@ -58,7 +61,7 @@ impl Connection {
                 .client
                 .request(
                     "session.list",
-                    json!({"scope":"stored","limit":200,"cursor":cursor}),
+                    json!({"scope":"stored","limit":200,"cursor":cursor,"archive":if all {"all"}else{"active"}}),
                 )
                 .await?;
             rows.extend(
@@ -291,10 +294,22 @@ struct Session {
     admission: Option<String>,
     running: bool,
     streamed: String,
+    staged: Vec<Value>,
+    questions: Vec<String>,
     segment: Option<u64>,
 }
 
 impl Session {
+    // Receipt reconciliation can finish a turn before its buffered stream
+    // reaches this client. Never reopen a completed turn with a late delta.
+    fn accepts_output(&self, frame: &Value) -> bool {
+        self.running
+            && self
+                .admission
+                .as_deref()
+                .is_none_or(|id| frame["admission_id"].as_str() == Some(id))
+    }
+
     fn snapshot(snapshot: &Value) -> Result<Self> {
         let generation = snapshot["execution_generation"].as_u64().unwrap_or(0);
         let admission = snapshot["pending"]
@@ -328,6 +343,8 @@ impl Session {
             } else {
                 String::new()
             },
+            staged: Vec::new(),
+            questions: Vec::new(),
             segment: None,
         })
     }
@@ -338,6 +355,14 @@ fn emit(backend: &Backend, event: Event) {
 }
 
 async fn attach(connection: &Connection, id: Option<&str>, backend: &Backend) -> Result<Session> {
+    open_chat(connection, id, backend, false).await
+}
+async fn open_chat(
+    connection: &Connection,
+    id: Option<&str>,
+    backend: &Backend,
+    reset: bool,
+) -> Result<Session> {
     let created;
     let id = match id {
         Some(id) => id,
@@ -363,6 +388,9 @@ async fn attach(connection: &Connection, id: Option<&str>, backend: &Backend) ->
         .context("Could not resume this session")?;
     let session = Session::snapshot(&snapshot)?;
     ensure!(session.id == id, "Gateway returned a different session");
+    if reset {
+        emit(backend, Event::Reset);
+    }
     emit(backend, Event::Session(session.id.clone()));
     for message in snapshot["messages"].as_array().into_iter().flatten() {
         let role = message["role"].as_str().unwrap_or_default();
@@ -424,19 +452,10 @@ async fn run_connected(
     let mut connection = Connection::connect(&root, provider).await?;
     emit(backend, Event::Status("Connected to Mercury".into()));
     let mut session = match selected.as_deref() {
-        Some("latest") => {
-            let page = connection
-                .client
-                .request("session.list", json!({"scope":"stored","limit":1}))
-                .await?;
-            let row = &page["sessions"][0];
-            let id = row["session_id"]
-                .as_str()
-                .or_else(|| row["id"].as_str())
-                .context("No previous conversations in this profile")?;
-            Some(attach(&connection, Some(id), backend).await?)
+        Some(query) => {
+            let id = crate::sessions::resolve(&connection, query).await?;
+            Some(attach(&connection, Some(&id), backend).await?)
         }
-        Some(id) => Some(attach(&connection, Some(id), backend).await?),
         None => None,
     };
     loop {
@@ -466,6 +485,9 @@ async fn local_output(
         .trim_start_matches('/')
         .strip_suffix(" list")
         .unwrap_or_else(|| command.trim_start_matches('/'));
+    if let Some(text) = extra_output(connection, session, command).await? {
+        return Ok(Some(text));
+    }
     if name == "history" {
         let Some(chat) = session else {
             return Ok(Some("No conversation yet.".into()));
@@ -480,6 +502,220 @@ async fn local_output(
     Ok(None)
 }
 
+async fn extra_output(
+    connection: &Connection,
+    session: Option<&Session>,
+    line: &str,
+) -> Result<Option<String>> {
+    if let Some(result) =
+        crate::recovery::slash(connection, session.map(|session| session.id.as_str()), line).await?
+    {
+        return Ok(Some(result));
+    }
+    if let Some(text) = crate::reports::slash(connection, line).await? {
+        return Ok(Some(text));
+    }
+    let output = match line {
+        "/copy" => {
+            return crate::operations::copy_reply(
+                connection,
+                session.context("No conversation yet")?.id.as_str(),
+                "",
+            )
+            .await
+            .map(Some);
+        }
+        _ if line.starts_with("/copy ") => {
+            return crate::operations::copy_reply(
+                connection,
+                session.context("No conversation yet")?.id.as_str(),
+                line[6..].trim(),
+            )
+            .await
+            .map(Some);
+        }
+        "/resume" => crate::sessions::titles(&connection.sessions().await?),
+        "/agents" => serde_json::to_string_pretty(
+            &connection.client.request("agents.list", json!({})).await?["processes"],
+        )?,
+        "/reload" | "/reload skills" => connection
+            .client
+            .request("skills.reload", json!({}))
+            .await?["output"]
+            .as_str()
+            .context("Missing skill status")?
+            .to_owned(),
+        "/save" => "Usage: /save json|jsonl|md|html [filename]".into(),
+        _ if line.starts_with("/save ") => {
+            let chat = session.context("No conversation yet")?;
+            let (format, path) = line[6..]
+                .trim()
+                .split_once(' ')
+                .map_or((line[6..].trim(), None), |(f, p)| (f, Some(p.trim())));
+            ensure!(
+                matches!(format, "json" | "jsonl" | "md" | "html"),
+                "Expected json, jsonl, md or html"
+            );
+            let fallback = format!("mercury-{}.{format}", uuid::Uuid::new_v4());
+            crate::sessions::export(
+                connection,
+                &chat.id,
+                format,
+                Some(std::path::Path::new(path.unwrap_or(&fallback))),
+            )
+            .await?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(output))
+}
+
+async fn image_command(c: &Connection, chat: &mut Session, arg: &str) -> Result<String> {
+    ensure!(
+        !chat.running,
+        "Finish the active turn before attaching images"
+    );
+    if arg == "clear" {
+        while let Some(item) = chat.staged.last() {
+            c.client
+                .request(
+                    "image.detach",
+                    json!({"session_id":chat.id,"path":item["path"]}),
+                )
+                .await?;
+            chat.staged.pop();
+        }
+        return Ok("Cleared pending images".into());
+    }
+    ensure!(!arg.is_empty(), "Usage: /image PATH or /image clear");
+    let path = std::path::absolute(arg)?;
+    ensure!(path.is_file(), "Select a local image file");
+    let reply = c
+        .client
+        .request("image.attach", json!({"session_id":chat.id,"path":path}))
+        .await?;
+    let name = reply["name"].as_str().context("Image name missing")?;
+    let staged = reply["path"].as_str().context("Image path missing")?;
+    let mime = match name
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_lowercase()
+        .as_str()
+    {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "png" => "image/png",
+        _ => bail!("Unsupported image type"),
+    };
+    chat.staged.push(json!({"path":staged,"mime":mime}));
+    Ok(format!(
+        "Attached {name} for the next prompt. Use /image clear to remove pending images."
+    ))
+}
+
+async fn side_question(c: &Connection, chat: &mut Session, arg: &str) -> Result<String> {
+    ensure!(!arg.is_empty(), "Usage: /btw QUESTION");
+    ensure!(chat.questions.len() < 8, "Wait for pending side questions");
+    let reply = c
+        .client
+        .request("prompt.btw", json!({"session_id":chat.id,"text":arg}))
+        .await?;
+    chat.questions.push(
+        reply["task_id"]
+            .as_str()
+            .context("Missing side question identifier")?
+            .to_owned(),
+    );
+    Ok("Side question submitted".into())
+}
+
+async fn ancillary(
+    c: &Connection,
+    session: &mut Option<Session>,
+    backend: &Backend,
+    line: &str,
+) -> Result<bool> {
+    let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
+    if !matches!(cmd, "/btw" | "/image")
+        && !session
+            .as_ref()
+            .is_some_and(|s| s.running && crate::bridge::during_turn(line))
+    {
+        return Ok(false);
+    }
+    if session.is_none() {
+        ensure!(
+            cmd == "/image" && !arg.trim().is_empty() && arg.trim() != "clear",
+            "Start a conversation first"
+        );
+        *session = Some(attach(c, None, backend).await?);
+    }
+    let chat = session.as_mut().context("Missing session")?;
+    let response = match cmd {
+        "/image" => image_command(c, chat, arg.trim()).await?,
+        "/btw" => side_question(c, chat, arg.trim()).await?,
+        _ => {
+            let reply = c
+                .client
+                .request("slash.exec", json!({"session_id":chat.id,"command":line}))
+                .await?;
+            reply["output"]
+                .as_str()
+                .context("Missing command output")?
+                .to_owned()
+        }
+    };
+    if chat.running {
+        emit(backend, Event::Notice(response));
+    } else {
+        emit(backend, Event::Delta(response));
+        emit(backend, Event::Done);
+    }
+    Ok(true)
+}
+
+async fn edit_history(
+    connection: &Connection,
+    session: &mut Option<Session>,
+    backend: &Backend,
+    name: &str,
+    args: &str,
+) -> Result<()> {
+    let chat = session.as_ref().context("Start a conversation first")?;
+    ensure!(
+        !chat.running && chat.staged.is_empty(),
+        "Finish the active turn and clear pending attachments first"
+    );
+    let sid = chat.id.clone();
+    let edit = crate::sessions::edit(connection, &sid, name, args).await?;
+    match edit {
+        crate::sessions::Edit::Preview(text) => {
+            emit(backend, Event::Delta(text));
+            emit(backend, Event::Done);
+        }
+        crate::sessions::Edit::Applied(prompt) => {
+            *session = Some(open_chat(connection, Some(&sid), backend, true).await?);
+            if let Some(text) = prompt {
+                if name == "/retry" {
+                    emit(
+                        backend,
+                        Event::History {
+                            user: true,
+                            text: text.clone(),
+                        },
+                    );
+                    submit_text(connection, session, backend, text).await?;
+                } else {
+                    emit(backend, Event::Draft(text));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_slash(
     connection: &Connection,
     session: &mut Option<Session>,
@@ -490,13 +726,39 @@ async fn run_slash(
         text.len() <= mercury_engine::MAX_PROMPT_BYTES,
         "Command too long"
     );
+    if let Some(prompt) = crate::sessions::instruction(text)? {
+        return submit_text(connection, session, backend, prompt).await;
+    }
+    if ancillary(connection, session, backend, text).await? {
+        return Ok(());
+    }
     let command = match text {
         "/" | "/commands" | "/?" => "/help",
+        "/q" => "/queue",
         _ => text,
     };
     if let Some(output) = local_output(connection, session.as_ref(), command).await? {
         emit(backend, Event::Delta(crate::cli::terminal_text(&output)));
         emit(backend, Event::Done);
+        return Ok(());
+    }
+    let (name, args) = command.split_once(' ').unwrap_or((command, ""));
+    if matches!(name, "/undo" | "/rewind" | "/retry") {
+        return edit_history(connection, session, backend, name, args.trim()).await;
+    }
+    if matches!(name, "/resume" | "/branch" | "/fork") {
+        ensure!(
+            session.as_ref().is_none_or(|chat| !chat.running),
+            "Finish the active turn first"
+        );
+        let sid = crate::sessions::change(
+            connection,
+            session.as_ref().map(|chat| chat.id.as_str()),
+            name,
+            args.trim(),
+        )
+        .await?;
+        *session = Some(open_chat(connection, Some(&sid), backend, true).await?);
         return Ok(());
     }
     if session.is_none() && command.split_whitespace().next() != Some("/help") {
@@ -524,6 +786,51 @@ async fn run_slash(
     Ok(())
 }
 
+async fn submit_text(
+    connection: &Connection,
+    session: &mut Option<Session>,
+    backend: &Backend,
+    text: String,
+) -> Result<()> {
+    ensure!(!text.trim().is_empty(), "Enter a message");
+    ensure!(
+        text.len() <= mercury_engine::MAX_PROMPT_BYTES,
+        "Message exceeds the gateway prompt limit"
+    );
+    if session.is_none() {
+        *session = Some(attach(connection, None, backend).await?);
+    }
+    let session = session.as_mut().context("No session")?;
+    ensure!(
+        !session.running,
+        "This session already has an active turn; cancel it or wait for completion"
+    );
+    session.streamed.clear();
+    session.segment = None;
+    let receipt = connection.client.request("prompt.submit", json!({
+                "session_id":session.id,"submission_id":uuid::Uuid::new_v4().to_string(),"text":text,"attachments":session.staged,
+            })).await.context("Could not submit the message")?;
+    session.staged.clear();
+    session.admission = receipt["admission_id"].as_str().map(str::to_owned);
+    session.generation = receipt["execution_generation"]
+        .as_u64()
+        .unwrap_or(session.generation);
+    ensure!(
+        session.admission.is_some(),
+        "Gateway did not return an admission ID; inspect this session before retrying"
+    );
+    session.running = true;
+    emit(backend, Event::Busy(true));
+    emit(
+        backend,
+        Event::Status(format!(
+            "Turn {}",
+            receipt["status"].as_str().unwrap_or("accepted")
+        )),
+    );
+    Ok(())
+}
+
 async fn command_received(
     command: Command,
     connection: &Connection,
@@ -531,6 +838,16 @@ async fn command_received(
     backend: &Backend,
 ) -> Result<()> {
     match command {
+        Command::Intro => {
+            if let Ok(data) = tokio::time::timeout(
+                std::time::Duration::from_millis(650),
+                crate::banner::Info::load(connection),
+            )
+            .await
+            {
+                emit(backend, Event::Intro(data));
+            }
+        }
         Command::Discover => {
             let params = session
                 .as_ref()
@@ -540,45 +857,15 @@ async fn command_received(
             }
         }
         Command::Slash(text) => {
-            run_slash(connection, session, backend, &text).await?;
-        }
-        Command::Send(text) => {
-            ensure!(!text.trim().is_empty(), "Enter a message");
-            ensure!(
-                text.len() <= mercury_engine::MAX_PROMPT_BYTES,
-                "Message exceeds the gateway prompt limit"
-            );
-            if session.is_none() {
-                *session = Some(attach(connection, None, backend).await?);
+            let active = session.as_ref().is_some_and(|s| s.running);
+            if let Err(error) = run_slash(connection, session, backend, &text).await {
+                if !active {
+                    return Err(error);
+                }
+                emit(backend, Event::Notice(format!("{error:#}")));
             }
-            let session = session.as_mut().context("No session")?;
-            ensure!(
-                !session.running,
-                "This session already has an active turn; cancel it or wait for completion"
-            );
-            session.streamed.clear();
-            session.segment = None;
-            let receipt = connection.client.request("prompt.submit", json!({
-                "session_id":session.id,"submission_id":uuid::Uuid::new_v4().to_string(),"text":text,
-            })).await.context("Could not submit the message")?;
-            session.admission = receipt["admission_id"].as_str().map(str::to_owned);
-            session.generation = receipt["execution_generation"]
-                .as_u64()
-                .unwrap_or(session.generation);
-            ensure!(
-                session.admission.is_some(),
-                "Gateway did not return an admission ID; inspect this session before retrying"
-            );
-            session.running = true;
-            emit(backend, Event::Busy(true));
-            emit(
-                backend,
-                Event::Status(format!(
-                    "Turn {}",
-                    receipt["status"].as_str().unwrap_or("accepted")
-                )),
-            );
         }
+        Command::Send(text) => submit_text(connection, session, backend, text).await?,
         Command::Cancel => {
             let session = session.as_mut().context("No active session")?;
             ensure!(session.running, "No active turn to cancel");
@@ -690,11 +977,20 @@ async fn session_event(
     backend: &Backend,
 ) -> Result<()> {
     let payload = &frame["payload"];
-    let own_turn = session
-        .admission
-        .as_deref()
-        .is_none_or(|id| frame["admission_id"].as_str() == Some(id));
+    let own_turn = session.accepts_output(frame);
     match frame["type"].as_str().unwrap_or_default() {
+        "btw.complete" => {
+            if let Some(index) = session
+                .questions
+                .iter()
+                .position(|id| payload["task_id"] == *id)
+            {
+                session.questions.remove(index);
+                let question = payload["question"].as_str().unwrap_or_default();
+                let answer = payload["text"].as_str().unwrap_or("No side reply");
+                emit(backend, Event::Notice(format!("↳ {question}\n{answer}")));
+            }
+        }
         "message.delta" if own_turn => delta(payload, session, backend),
         "message.interim" if own_turn => interim(payload, session, backend),
         "message.correction" if own_turn => {
@@ -849,6 +1145,23 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn late_delta_cannot_reopen_or_duplicate_a_completed_turn() {
+        let mut chat = active();
+        let (mut ui, backend) = crate::bridge::pair("default".into(), None);
+        let frame = json!({"admission_id":"current"});
+        assert!(chat.accepts_output(&frame));
+        assert!(!chat.accepts_output(&json!({"admission_id":"other"})));
+        complete(
+            &json!({"status":"complete","text":"done"}),
+            &mut chat,
+            &backend,
+        );
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Delta("done".into()));
+        assert!(!chat.accepts_output(&frame));
+        assert!(!chat.accepts_output(&json!({})));
     }
 
     #[test]

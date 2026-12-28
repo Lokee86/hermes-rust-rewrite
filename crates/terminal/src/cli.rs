@@ -21,11 +21,11 @@ struct Options {
     /// Open the full-screen interface.
     #[arg(long, global = true, conflicts_with = "query")]
     tui: bool,
-    /// Send one prompt and exit.
+    /// Start with a prompt. Use -Q to exit after the reply.
     #[arg(short = 'q', long, global = true)]
     query: Option<String>,
     /// Send a single prompt and exit.
-    #[arg(short='z',long,global=true,conflicts_with_all=["query","query_file","tui"])]
+    #[arg(short='z',long,conflicts_with_all=["query","query_file","tui"])]
     oneshot: Option<String>,
     /// Suppress session diagnostics for scripts.
     #[arg(short = 'Q', long, global = true)]
@@ -57,6 +57,31 @@ struct Options {
 
 #[derive(Subcommand, Debug)]
 enum Action {
+    /// Generate completions for bash, zsh or fish.
+    Completion {
+        #[arg(default_value="bash",value_parser=["bash","zsh","fish"])]
+        shell: String,
+    },
+    /// Inspect a workspace checkpoint or restore a reviewed diff.
+    Checkpoints {
+        #[command(subcommand)]
+        action: Option<crate::recovery::Action>,
+    },
+    /// Start and manage the native gateway. Put gateway before its options.
+    #[command(disable_help_flag = true)]
+    Gateway {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    #[command(flatten)]
+    Report(crate::reports::Report),
+    /// Resume a conversation by ID, title or prefix. Defaults to the latest.
+    Resume {
+        #[arg(default_value = "latest")]
+        target: String,
+    },
+    /// Audit Git worktrees and preview cleanup.
+    Worktree(crate::worktree::WorktreeArgs),
     /// Choose how Mercury opens and set a provider for new chats.
     Setup,
     /// Update both terminal modes from the official Git repository.
@@ -73,6 +98,9 @@ enum Action {
     /// Send a prompt and stream the response; also accepts piped UTF-8 input.
     #[command(visible_alias = "cli")]
     Chat {
+        /// Exit after the first reply, including in an interactive terminal.
+        #[arg(long = "oneshot")]
+        once: bool,
         /// Prompt text. With no prompt or pipe, open an interactive conversation.
         #[arg(num_args = 0.., allow_hyphen_values = false)]
         prompt: Vec<String>,
@@ -80,7 +108,7 @@ enum Action {
     /// List stored sessions for this profile.
     Sessions {
         #[command(subcommand)]
-        action: Option<crate::operations::Listing>,
+        action: Option<crate::sessions::Action>,
         /// Print the gateway session records as JSON.
         #[arg(long, global = true)]
         json: bool,
@@ -169,6 +197,13 @@ pub async fn run() -> Result<()> {
             crate::providers::list()?;
             return Ok(());
         }
+        Some(Action::Completion { shell }) => {
+            use clap::CommandFactory;
+            let mut command = Options::command();
+            command.build();
+            output_line!("{}", crate::shell_completion::render(&command, shell));
+            return Ok(());
+        }
         Some(Action::Version) => {
             output_line!("Mercury CLI {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -202,7 +237,10 @@ fn resolve_launch(
         if defaults.tui && io::stdin().is_terminal() && io::stdout().is_terminal() {
             Action::Tui
         } else {
-            Action::Chat { prompt: Vec::new() }
+            Action::Chat {
+                prompt: Vec::new(),
+                once: false,
+            }
         }
     });
     let provider = options
@@ -215,11 +253,48 @@ fn resolve_launch(
     Ok((command, provider))
 }
 
+async fn launch_chat(
+    options: Options,
+    root: PathBuf,
+    provider: Option<mercury_engine::Config>,
+    explicit: bool,
+    prompt: Vec<String>,
+    once: bool,
+) -> Result<()> {
+    let prompt = read_prompt(prompt, explicit)?;
+    ensure!(
+        !once || prompt.is_some(),
+        "chat --oneshot requires a prompt"
+    );
+    let (ui, backend) = bridge::pair(options.profile, options.session.clone());
+    let worker = tokio::spawn(client::run(root, options.session, backend, provider));
+    let seeded = explicit
+        && !once
+        && !options.quiet
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal();
+    let result = if seeded {
+        interactive(ui, prompt).await
+    } else if let Some(prompt) = prompt {
+        chat_once(ui, prompt, options.quiet).await
+    } else {
+        interactive(ui, None).await
+    };
+    finish(worker, result).await
+}
+
 async fn launch(mut options: Options, root: PathBuf, explicit: bool) -> Result<()> {
     let (command, provider) = resolve_launch(&mut options, &root)?;
     match command {
+        Action::Resume { .. } => unreachable!("normalized into chat"),
+        Action::Report(report) => report.run(&root).await,
+        Action::Gateway { .. } => anyhow::bail!("Use mercury gateway followed by gateway options"),
+        Action::Checkpoints { action } => {
+            crate::recovery::shell(&root, options.session.as_deref(), action).await
+        }
+        Action::Worktree(args) => crate::worktree::run(args),
         Action::Status { json } => show_status(&root, json).await,
-        Action::Sessions { json, .. } => show_sessions(&root, json).await,
+        Action::Sessions { json, action } => crate::sessions::run(&root, action, json).await,
         Action::Pending { json } => {
             let session = options
                 .session
@@ -260,16 +335,8 @@ async fn launch(mut options: Options, root: PathBuf, explicit: bool) -> Result<(
             let worker = tokio::spawn(client::run(root, options.session, backend, provider));
             finish(worker, follow_session(ui).await).await
         }
-        Action::Chat { prompt } => {
-            let prompt = read_prompt(prompt, explicit)?;
-            let (ui, backend) = bridge::pair(options.profile, options.session.clone());
-            let worker = tokio::spawn(client::run(root, options.session, backend, provider));
-            let result = if let Some(prompt) = prompt {
-                chat_once(ui, prompt, options.quiet).await
-            } else {
-                interactive(ui).await
-            };
-            finish(worker, result).await
+        Action::Chat { prompt, once } => {
+            launch_chat(options, root, provider, explicit, prompt, once).await
         }
         Action::Tui => {
             ensure!(
@@ -279,6 +346,7 @@ async fn launch(mut options: Options, root: PathBuf, explicit: bool) -> Result<(
             let (ui, backend) = bridge::pair(options.profile, options.session.clone());
             let commands = ui.commands.clone();
             let worker = tokio::spawn(client::run(root, options.session, backend, provider));
+            let _ = commands.send(Command::Intro);
             let _ = commands.send(Command::Discover);
             let result = crate::tui::run(ui).await;
             let _ = commands.send(Command::Quit);
@@ -288,7 +356,11 @@ async fn launch(mut options: Options, root: PathBuf, explicit: bool) -> Result<(
             let (name, json) = inventory_args(&inventory);
             crate::operations::shell(&root, name, json).await
         }
-        Action::Setup | Action::Update { .. } | Action::Version | Action::Providers => {
+        Action::Completion { .. }
+        | Action::Setup
+        | Action::Update { .. }
+        | Action::Version
+        | Action::Providers => {
             unreachable!("handled before profile lookup")
         }
     }
@@ -452,27 +524,6 @@ async fn show_status(root: &std::path::Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn show_sessions(root: &std::path::Path, json: bool) -> Result<()> {
-    let connection = client::Connection::open(root).await?;
-    let sessions = connection.sessions().await?;
-    if json {
-        output_line!("{}", serde_json::to_string_pretty(&sessions)?);
-        return Ok(());
-    }
-    if sessions.is_empty() {
-        output_line!("No Mercury sessions yet.");
-    }
-    for session in sessions {
-        let id = session["session_id"]
-            .as_str()
-            .or(session["id"].as_str())
-            .unwrap_or("?");
-        let title = clean_line(session["title"].as_str().unwrap_or("Untitled"));
-        output_line!("{}\t{title}", clean_line(id));
-    }
-    Ok(())
-}
-
 fn show_pending(pending: serde_json::Value, json: bool) -> Result<()> {
     if json {
         output_line!("{}", serde_json::to_string_pretty(&pending)?);
@@ -525,7 +576,7 @@ async fn chat_once(mut ui: Ui, prompt: String, quiet: bool) -> Result<()> {
                 eprintln!("Mercury: cancelling turn (Ctrl-C again to detach)");
             }
             event = ui.events.recv() => match event {
-                Some(Event::Commands(_)) => {}
+                Some(Event::Draft(_) | Event::Intro(_) | Event::Notice(_) | Event::Reset | Event::Commands(_)) => {}
                 Some(Event::Session(id)) => if !quiet {eprintln!("Session: {}", terminal_text(&id));},
                 Some(Event::Delta(text)) => write_output(&text)?,
                 Some(Event::Error(error)) => break Err(anyhow::anyhow!(error)),
@@ -562,7 +613,7 @@ async fn follow_session(mut ui: Ui) -> Result<()> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break Ok(()),
             event = ui.events.recv() => match event {
-                Some(Event::Commands(_)) => {}
+                Some(Event::Draft(_) | Event::Intro(_) | Event::Notice(_) | Event::Reset | Event::Commands(_)) => {}
                 Some(Event::Session(id)) => eprintln!("Session: {}", terminal_text(&id)),
                 Some(Event::History { user, text }) => write_output(&format!("{}: {}\n", if user { "You" } else { "Mercury" }, text))?,
                 Some(Event::Delta(text)) => write_output(&text)?,
@@ -582,40 +633,72 @@ async fn follow_session(mut ui: Ui) -> Result<()> {
     result
 }
 
-async fn interactive(mut ui: Ui) -> Result<()> {
+async fn interactive(mut ui: Ui, seed: Option<String>) -> Result<()> {
     ensure!(
         io::stdout().is_terminal(),
         "Use -q or a piped prompt when redirecting output"
     );
+    let mut startup = Vec::new();
+    let info = tokio::time::timeout(std::time::Duration::from_millis(750), async {
+        let _ = ui.commands.send(Command::Intro);
+        while let Some(event) = ui.events.recv().await {
+            if let Event::Intro(info) = event {
+                return info;
+            }
+            startup.push(event);
+        }
+        Default::default()
+    })
+    .await
+    .unwrap_or_default();
+    crate::line_input::context(&info.model, &ui.profile);
     crate::banner::print(
+        &info,
         &clean_line(&ui.profile),
         ui.session.as_deref().map(clean_line).as_deref(),
     );
     let (lines, mut input) = tokio::sync::mpsc::unbounded_channel();
     let reader = tokio::spawn(crate::line_input::read(lines));
     let _ = ui.commands.send(Command::Discover);
-    let result = conversation(&mut ui, &mut input).await;
+    let result = conversation(&mut ui, &mut input, startup, seed).await;
     drop(input);
     let _ = ui.commands.send(Command::Quit);
     reader
         .await
         .context("Terminal input stopped unexpectedly")??;
-    result
+    if result? {
+        crate::launcher::update(false, false)?;
+    }
+    Ok(())
 }
 
 async fn conversation(
     ui: &mut Ui,
     input: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
-) -> Result<()> {
+    startup: Vec<Event>,
+    seed: Option<String>,
+) -> Result<bool> {
     let mut busy = false;
+    for event in startup {
+        display_event(ui, &mut busy, event)?;
+    }
+    if let Some(text) = seed {
+        ensure!(!busy, "Cannot seed a conversation with an active turn");
+        crate::line_input::write(&format!("❯ {}\n☿ Mercury › ", terminal_text(&text)))?;
+        busy = true;
+        ui.commands
+            .send(Command::Send(text))
+            .context("Gateway disconnected")?;
+    }
     loop {
         tokio::select! {
             line=input.recv()=>{
-                let Some(line)=line else {return Ok(())};
-                if handle_line(ui,&mut busy,line)? {return Ok(())}
+                let Some(line)=line else {return Ok(false)};
+                if line.trim()=="/update" && !busy{return Ok(true)}
+                if handle_line(ui,&mut busy,line)? {return Ok(false)}
             }
             _=tokio::signal::ctrl_c()=>{
-                if handle_line(ui,&mut busy,"\u{3}".into())? {return Ok(())}
+                if handle_line(ui,&mut busy,"\u{3}".into())? {return Ok(false)}
             }
             event=ui.events.recv()=>display_event(ui,&mut busy,event.context("Gateway connection ended")?)?,
         }
@@ -632,7 +715,7 @@ fn handle_line(ui: &mut Ui, busy: &mut bool, line: String) -> Result<bool> {
                 .map(clean_line)
                 .unwrap_or_else(|| "New conversation".into())
         ))?,
-        "/quit" | "/exit" | "/q" => return Ok(true),
+        "/quit" | "/exit" => return Ok(true),
         "\u{3}" if !*busy => return Ok(true),
         "/cancel" | "/stop" | "\u{3}" => {
             if *busy {
@@ -648,7 +731,19 @@ fn handle_line(ui: &mut Ui, busy: &mut bool, line: String) -> Result<bool> {
             let _ = ui.commands.send(Command::Discover);
             write("New conversation\n")?;
         }
+        _ => route_input(ui, busy, line)?,
+    }
+    Ok(false)
+}
+
+fn route_input(ui: &mut Ui, busy: &mut bool, line: String) -> Result<()> {
+    use crate::line_input::write;
+    match line.trim() {
         "" => {}
+        text if text.starts_with('/') && crate::line_input::command(text)? => {}
+        text if *busy && bridge::during_turn(text) => {
+            let _ = ui.commands.send(Command::interactive(line));
+        }
         _ if *busy => write("Wait for the turn or use /cancel\n")?,
         _ => {
             *busy = true;
@@ -658,12 +753,17 @@ fn handle_line(ui: &mut Ui, busy: &mut bool, line: String) -> Result<bool> {
             let _ = ui.commands.send(Command::interactive(line));
         }
     }
-    Ok(false)
+    Ok(())
 }
 
 fn display_event(ui: &mut Ui, busy: &mut bool, event: Event) -> Result<()> {
     use crate::line_input::write;
     match event {
+        Event::Intro(data) => crate::line_input::context(&data.model, &ui.profile),
+        Event::Reset => {
+            ui.session = None;
+            crate::line_input::clear()?;
+        }
         Event::Commands(rows) => crate::line_input::set_commands(rows),
         Event::Session(id) => {
             ui.session = Some(id);
@@ -683,7 +783,9 @@ fn display_event(ui: &mut Ui, busy: &mut bool, event: Event) -> Result<()> {
             *busy = false;
             write(&format!("Mercury: {}\n", terminal_text(&error)))?;
         }
-        Event::Status(_) => {}
+        Event::Draft(text) => crate::line_input::draft(&text)?,
+        Event::Notice(text) => write(&format!("\n{}\n", terminal_text(&text)))?,
+        Event::Status(status) => crate::line_input::status(&status)?,
         Event::Busy(active) => *busy = active,
         Event::Requests(requests) => {
             for request in requests {
@@ -704,6 +806,14 @@ fn display_event(ui: &mut Ui, busy: &mut bool, event: Event) -> Result<()> {
 }
 
 fn normalize(options: &mut Options) -> Result<()> {
+    if let Some(Action::Resume { target }) = &options.command {
+        ensure!(
+            options.session.is_none() && !options.latest && options.model.is_none(),
+            "Use one session selector and keep its model"
+        );
+        options.session = Some(target.clone());
+        options.command = None;
+    }
     if options.tui {
         ensure!(
             matches!(options.command, None | Some(Action::Tui)),
@@ -715,7 +825,7 @@ fn normalize(options: &mut Options) -> Result<()> {
         ensure!(
             match &options.command {
                 None => true,
-                Some(Action::Chat { prompt }) => prompt.is_empty(),
+                Some(Action::Chat { prompt, .. }) => prompt.is_empty(),
                 _ => false,
             },
             "Use -q or --query-file by itself or with chat and no positional prompt"
@@ -726,6 +836,7 @@ fn normalize(options: &mut Options) -> Result<()> {
         };
         ensure!(!query.trim().is_empty(), "Enter a query");
         options.command = Some(Action::Chat {
+            once: matches!(&options.command, Some(Action::Chat { once: true, .. })),
             prompt: vec![query],
         });
     }
@@ -775,7 +886,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(parsed.session.as_deref(), Some("chat-1"));
-        let Some(Action::Chat { prompt }) = parsed.command else {
+        let Some(Action::Chat { prompt, .. }) = parsed.command else {
             panic!("chat expected")
         };
         assert_eq!(prompt, ["hello", "Mercury"]);

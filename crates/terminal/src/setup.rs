@@ -39,13 +39,13 @@ impl Preferences {
 
 pub fn brand(section: &str) {
     let color = io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    let (green, reset) = if color {
-        ("\x1b[1;38;5;78m", "\x1b[0m")
+    let (gold, reset) = if color {
+        ("\x1b[1;38;2;255;215;0m", "\x1b[0m")
     } else {
         ("", "")
     };
     eprintln!(
-        "\n  {green}◈  Mercury{reset}   ·   {section}   ·   v{}\n",
+        "\n  {gold}☿  Mercury{reset}   ·   {section}   ·   v{}\n",
         env!("CARGO_PKG_VERSION")
     );
 }

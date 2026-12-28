@@ -147,3 +147,27 @@ pub async fn shell(root: &std::path::Path, name: &str, json_output: bool) -> Res
     }
     Ok(())
 }
+
+pub async fn copy_reply(connection: &Connection, id: &str, arg: &str) -> Result<String> {
+    let reply = connection
+        .client
+        .request("session.history", json!({"session_id":id}))
+        .await?;
+    let rows = reply["messages"].as_array().context("Invalid history")?;
+    let mut replies = rows
+        .iter()
+        .filter(|r| r["role"] == "assistant" && r["display_kind"] != "hidden")
+        .filter_map(|r| r["text"].as_str())
+        .filter(|s| !s.is_empty());
+    let text = if arg.is_empty() {
+        replies.next_back()
+    } else {
+        let index = arg
+            .parse::<usize>()?
+            .checked_sub(1)
+            .context("Reply numbers start at 1")?;
+        replies.nth(index)
+    }
+    .context("No matching reply")?;
+    Ok(crate::tui::display::clipboard(text))
+}

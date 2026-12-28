@@ -18,9 +18,15 @@ mod client;
 mod launcher;
 mod line_input;
 mod operations;
+mod progress;
 mod providers;
+mod recovery;
+mod reports;
+mod sessions;
 mod setup;
+mod shell_completion;
 mod tui;
+mod worktree;
 
 fn main() -> std::process::ExitCode {
     if let Some(code) = mercury_gateway::owner::dispatch_role() {
