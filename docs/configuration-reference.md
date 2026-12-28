@@ -12,7 +12,7 @@ Start with [first chat](first-chat.md) or [switch from Hermes](migrate-to-mercur
 
 ## About the downloads
 
-Mercury’s updater is in **Settings › About**. When enabled, automatic checks run at startup and every six hours, including scheduled prereleases if selected. The app checks the downloaded package’s SHA-256 before opening it; you finish installation. See [upgrade and recovery](local-runtime.md#upgrade-an-existing-installation).
+Mercury’s updater is in **Settings › About**. When enabled, automatic checks run at startup and every six hours. Stable installs receive stable releases only. Builds of main can also receive newer scheduled builds. When you choose **Update now**, Mercury verifies the package’s SHA-256 before starting the update. See [upgrade and recovery](local-runtime.md#upgrade-an-existing-installation).
 
 Every build comes from [the CI workflow](../.github/workflows/build.yml), which runs the test suite on all three platforms, then starts each packaged app and requires its window. Windows and macOS signing depend on the release credentials available to CI. macOS notarization also requires a notary key. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 

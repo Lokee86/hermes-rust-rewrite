@@ -22,6 +22,9 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 
 ## Upgrade an existing installation
 
+Stable installs receive only newer stable releases. Builds of main also receive
+newer scheduled `-main.<run>` builds.
+
 Mercury offers a direct download when the release page, version tag, platform
 asset and published SHA-256 agree. Choosing **Update now** downloads the release
 (if not already saved), re-verifies the file handle against the published
