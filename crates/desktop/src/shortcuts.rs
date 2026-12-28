@@ -101,20 +101,6 @@ const ACTIONS: &[Spec] = &[
         Composer,
         &["mod+shift+m"]
     ),
-    spec!(
-        ApprovePending,
-        "approval.allow",
-        "Allow pending tool call",
-        Approval,
-        &["mod+alt+enter"]
-    ),
-    spec!(
-        DenyPending,
-        "approval.deny",
-        "Deny pending tool call",
-        Approval,
-        &["mod+alt+backspace"]
-    ),
     spec!(NewTab,"session.newTab","New tab",Session,&["mod+t"]),
     spec!(NextSession,"session.next","Next session tab",Session,&["ctrl+tab","ctrl+pagedown"]),
     spec!(PreviousSession,"session.prev","Previous session tab",Session,&["ctrl+shift+tab","ctrl+pageup"]),
@@ -232,6 +218,21 @@ const ACTIONS: &[Spec] = &[
     spec!(ZoomIn, "view.zoomIn", "Zoom in", View, &["mod+=", "mod+shift+="]),
     spec!(ZoomOut, "view.zoomOut", "Zoom out", View, &["mod+-"]),
     spec!(ZoomReset, "view.zoomReset", "Reset zoom", View, &["mod+0"]),
+    // Existing custom shortcuts win collisions with new approval defaults.
+    spec!(
+        ApprovePending,
+        "approval.allow",
+        "Allow pending tool call",
+        Approval,
+        &["mod+alt+enter"]
+    ),
+    spec!(
+        DenyPending,
+        "approval.deny",
+        "Deny pending tool call",
+        Approval,
+        &["mod+alt+backspace"]
+    ),
 ];
 
 #[derive(Clone)]
@@ -1178,6 +1179,9 @@ fn approval_shortcuts_are_listed_and_keep_composer_bindings_free() {
     for action in [Action::ApprovePending, Action::DenyPending] {
         assert!(ACTIONS.iter().any(|spec| spec.action == action && spec.category == Category::Approval));
     }
+    let mut custom = bindings.clone();
+    custom.overrides.insert(spec_for(Action::ZoomReset).id.into(), vec!["mod+alt+enter".into()]);
+    assert_eq!(custom.action_for_event(&approve, true), Some(Action::ZoomReset));
     // The composer keeps its own queue and resume chords.
     assert_eq!(bindings.action_for_event(&press(Named::Enter, Code::Enter, Modifiers::COMMAND), true), None);
     assert_eq!(bindings.action_for_event(&press(Named::Enter, Code::Enter, Modifiers::COMMAND | Modifiers::SHIFT), true), None);
