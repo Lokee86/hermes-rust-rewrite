@@ -397,6 +397,9 @@ The preview checks platform sections in `config.yaml` and legacy
 `.env` variable names. The same package names work in lists and under
 `plugins/`, including `platforms/lark`, `weixin-platform` and `qqbot`.
 Feishu and Lark share one review row that lists each detected location.
+The reviewed plan binds both `config.yaml` and legacy `gateway.json` to their
+original bytes. Changing a private binding value after review requires a new
+preview even if its redacted field summary stays the same.
 For each catalog package, the preview and pending report flag conflicting
 `account_id`, `app_id`, `domain` and `home_channel` settings by field name.
 If the destination's catalog withdrawal record is unreadable or its installation

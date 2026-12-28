@@ -534,7 +534,7 @@ fn file_items(root: &Path, digests: &mut BTreeMap<String, String>) -> Result<Vec
     let config = config_bytes
         .and_then(|bytes| serde_yaml::from_slice::<serde_yaml::Value>(&bytes).ok())
         .unwrap_or_default();
-    items.extend(messaging::items(root, &config)?);
+    items.extend(messaging::items(root, &config, digests)?);
     for path in walk(&root.join("attachments"), 4)? {
         let relative = relative(root, &path);
         items.push(file(
