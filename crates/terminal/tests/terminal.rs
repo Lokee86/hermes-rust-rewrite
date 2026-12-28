@@ -144,12 +144,18 @@ async fn interactive_chat_restores_the_terminal() -> Result<()> {
     let home = tempfile::tempdir()?;
     let url = fixture().await?;
     let root = home.path().to_owned();
-    let result = tokio::task::spawn_blocking(move || chat_pty(&root, &url)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        setup_pty(&root, false)?;
+        setup_pty(&root, true)?;
+        chat_pty(&root, &url, true)?;
+        chat_pty(&root, &url, false)
+    })
+    .await;
     stop(home.path()).await?;
     result?
 }
 
-fn chat_pty(root: &Path, url: &str) -> Result<()> {
+fn chat_pty(root: &Path, url: &str, tui: bool) -> Result<()> {
     let pair = native_pty_system().openpty(PtySize {
         rows: 28,
         cols: 94,
@@ -166,7 +172,10 @@ fn chat_pty(root: &Path, url: &str) -> Result<()> {
     cmd.env("MERCURY_MODEL", "fixture-model");
     cmd.arg("--data-dir");
     cmd.arg(root);
-    cmd.arg("tui");
+    // Bare launch honors saved TUI preference. Explicit chat overrides it.
+    if !tui {
+        cmd.arg("chat");
+    }
     let mut child = pair.slave.spawn_command(cmd)?;
     drop(pair.slave);
     let mut input = pair.master.take_writer()?;
@@ -184,10 +193,15 @@ fn chat_pty(root: &Path, url: &str) -> Result<()> {
     let deadline = Instant::now() + LIMIT;
     let result = (|| -> Result<()> {
         for (expected, keys) in [
-            ("Mercury", "from terminal\r"),
-            ("Hello terminal", "\x11"),
+            (if tui { "Connected to Mercury" } else { "❯" }, "/model\r"),
+            ("fixture-model", "from terminal\r"),
+            ("Hello terminal", "/title MercuryFixture\r"),
+            ("MercuryFixture", "\x11"),
             ("", ""),
         ] {
+            if expected.is_empty() && !tui {
+                break;
+            }
             loop {
                 let bytes = rx
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -202,13 +216,16 @@ fn chat_pty(root: &Path, url: &str) -> Result<()> {
                     if !vt.screen().alternate_screen() {
                         break;
                     }
-                } else if vt.screen().alternate_screen()
+                } else if vt.screen().alternate_screen() == tui
                     && vt
                         .screen()
                         .contents()
                         .to_lowercase()
                         .contains(&expected.to_lowercase())
                 {
+                    if expected.is_empty() && !tui {
+                        break;
+                    }
                     input.write_all(keys.as_bytes())?;
                     input.flush()?;
                     break;
@@ -251,6 +268,34 @@ async fn a_piped_turn_can_be_listed_and_continued_by_a_new_process() -> Result<(
         );
         let (list, _) = invoke(binary(root, &url).arg("sessions"), None).await?;
         ensure!(list.contains(sid), "Session missing in {list:?}");
+        std::fs::write(
+            root.join("terminal-preferences.json"),
+            r#"{"tui":true,"route":["invalid","invalid"]}"#,
+        )?;
+        let query = root.join("prompt.txt");
+        std::fs::write(&query, "follow up")?;
+        for args in [
+            vec!["--continue", "-q", "follow up"],
+            vec![
+                "--resume",
+                "latest",
+                "chat",
+                "--query-file",
+                query.to_str().unwrap(),
+            ],
+            vec!["-r", sid, "--query-file", "-"],
+        ] {
+            let input = if args.last() == Some(&"-") {
+                "follow up"
+            } else {
+                "unrelated input"
+            };
+            let (reply, log) = invoke(binary(root, &url).args(args), Some(input)).await?;
+            ensure!(
+                reply.trim() == "Hello continued" && session_id(&log)? == sid,
+                "Resume failed {reply:?} {log:?}"
+            );
+        }
         let (answer, _) = invoke(
             binary(root, &url).args(["--session", sid, "chat", "follow up"]),
             None,
@@ -404,3 +449,159 @@ async fn model_failure_does_not_print_a_successful_reply() -> Result<()> {
 
 #[path = "terminal/providers.rs"]
 mod providers;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bare_command_accepts_pipes_even_with_full_screen_default() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    std::fs::write(
+        root.join("terminal-preferences.json"),
+        r#"{"tui":true,"route":null}"#,
+    )?;
+    let url = fixture().await?;
+    let result = invoke(&mut binary(root, &url), Some("from pipe")).await;
+    stop(root).await?;
+    let (answer, diagnostics) = result?;
+    ensure!(answer.trim() == "Hello pipe" && diagnostics.contains("Session:"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn setup_and_update_fail_safely_outside_their_expected_environment() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    for cmd in ["setup", "update"] {
+        let output = binary(root, "http://127.0.0.1:1/v1")
+            .arg(cmd)
+            .output()
+            .await?;
+        ensure!(!output.status.success());
+        ensure!(output.stdout.is_empty());
+    }
+    ensure!(!root.join("terminal-preferences.json").exists());
+    ensure!(owner::discover(root).await?.is_none());
+    Ok(())
+}
+
+fn setup_pty(root: &Path, save: bool) -> Result<()> {
+    let pair = native_pty_system().openpty(PtySize {
+        rows: 34,
+        cols: 96,
+        ..Default::default()
+    })?;
+    let mut cmd = CommandBuilder::new(EXE);
+    cmd.env_clear();
+    cmd.env("HOME", root);
+    cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    cmd.env("ANTHROPIC_API_KEY", "fixture-private-key");
+    cmd.arg("--data-dir");
+    cmd.arg(root);
+    cmd.arg("setup");
+    let mut child = pair.slave.spawn_command(cmd)?;
+    drop(pair.slave);
+    let mut input = pair.master.take_writer()?;
+    let mut reader = pair.master.try_clone_reader()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = [0; 4096];
+        while let Ok(n) = reader.read(&mut bytes) {
+            if n == 0 || tx.send(bytes[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + LIMIT;
+    let result = (|| -> Result<()> {
+        let mut screen = String::new();
+        for (label, reply) in [
+            ("Launch mode [1]", "2\r"),
+            ("Provider [1]", "1\r"),
+            ("Save settings", if save { "y\r" } else { "n\r" }),
+            (if save { "Ready" } else { "Cancelled" }, ""),
+        ] {
+            while !screen.contains(label) {
+                let chunk = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+                screen.push_str(&String::from_utf8_lossy(&chunk));
+            }
+            ensure!(!screen.contains("fixture-private-key"));
+            input.write_all(reply.as_bytes())?;
+            input.flush()?;
+        }
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                ensure!(status.success());
+                let path = root.join("terminal-preferences.json");
+                ensure!(path.exists() == save);
+                if save {
+                    let data: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                    ensure!(data == json!({"tui":true,"route":null}));
+                }
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        anyhow::bail!("setup did not exit")
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn normal_commands_use_the_selected_profile_without_inference() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let url = "http://127.0.0.1:1/v1";
+    let result = async {
+        for name in [
+            "sessions", "tools", "skills", "plugins", "mcp", "memory", "profile",
+        ] {
+            let (json, _) = invoke(binary(root, url).args([name, "list", "--json"]), None).await?;
+            ensure!(serde_json::from_str::<Value>(&json)?.is_array(), "{name}");
+        }
+        for name in ["doctor", "model", "cron", "config"] {
+            let (raw, _) = invoke(binary(root, url).args([name, "--json"]), None).await?;
+            let data = serde_json::from_str::<Value>(&raw)?;
+            ensure!(
+                data.is_object() || data.is_array(),
+                "Expected structured {name} response"
+            );
+        }
+        let (json, _) = invoke(binary(root, url).args(["commands", "--json"]), None).await?;
+        let commands = serde_json::from_str::<Value>(&json)?;
+        for name in ["/help", "/history", "/memory", "/model", "/quit"] {
+            ensure!(
+                commands
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["name"] == name),
+                "missing {name}"
+            );
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    stop(root).await?;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oneshot_ignores_unrelated_stdin_and_has_no_session_banner() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let url = fixture().await?;
+    let result = invoke(
+        binary(home.path(), &url).args(["-p", "default", "-m", "fixture-model", "-z", "from pipe"]),
+        Some("extra"),
+    )
+    .await;
+    stop(home.path()).await?;
+    let (answer, diagnostic) = result?;
+    ensure!(
+        answer.trim() == "Hello pipe" && !diagnostic.contains("Session:"),
+        "{answer} {diagnostic}"
+    );
+    Ok(())
+}

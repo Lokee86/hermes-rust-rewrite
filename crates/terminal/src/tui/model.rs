@@ -1,3 +1,4 @@
+use super::completion::{Completion, PromptHistory};
 use super::editor::{Editor, clean};
 use super::requests::Requests;
 use crate::bridge::Event;
@@ -13,6 +14,8 @@ pub(super) struct App {
     pub session: Option<String>,
     pub messages: Vec<Message>,
     pub editor: Editor,
+    pub completion: Completion,
+    pub prompt_history: PromptHistory,
     pub requests: Requests,
     pub busy: bool,
     pub connected: bool,
@@ -23,6 +26,7 @@ pub(super) struct App {
     pub max_scroll: usize,
     pub viewport_height: usize,
     pub follow: bool,
+    pub command_output: Option<usize>,
     response: Option<usize>,
 }
 
@@ -33,6 +37,8 @@ impl App {
             session: session.map(clean),
             messages: Vec::new(),
             editor: Editor::default(),
+            completion: Completion::default(),
+            prompt_history: PromptHistory::default(),
             requests: Requests::default(),
             busy: false,
             connected: true,
@@ -43,11 +49,13 @@ impl App {
             max_scroll: 0,
             viewport_height: 1,
             follow: true,
+            command_output: None,
             response: None,
         }
     }
 
     pub fn begin(&mut self, text: String) {
+        self.prompt_history.record(&text);
         self.messages.push(Message {
             user: true,
             text,
@@ -59,6 +67,10 @@ impl App {
             failed: false,
         });
         self.response = Some(self.messages.len() - 1);
+        self.command_output = self.messages[self.messages.len() - 2]
+            .text
+            .starts_with('/')
+            .then_some(self.messages.len() - 1);
         self.busy = true;
         self.status = "Thinking…".into();
         self.follow = true;
@@ -66,6 +78,7 @@ impl App {
 
     pub fn receive(&mut self, event: Event) {
         match event {
+            Event::Commands(commands) => self.completion.update(commands),
             Event::Session(session) => self.session = Some(clean(&session)),
             Event::Delta(text) => self.delta(&text),
             Event::Busy(busy) => {
@@ -88,6 +101,7 @@ impl App {
 
     fn history(&mut self, user: bool, text: &str) {
         if user {
+            self.prompt_history.record(text);
             self.close_segment();
         }
         self.messages.push(Message {
@@ -152,6 +166,7 @@ impl App {
     }
 
     pub fn new_chat(&mut self) {
+        self.command_output = None;
         self.requests = Requests::default();
         self.messages.clear();
         self.session = None;
@@ -163,7 +178,7 @@ impl App {
     }
 
     pub fn scroll_up(&mut self, amount: usize) {
-        self.follow = false;
+        self.follow = self.max_scroll == 0;
         self.scroll = self.scroll.saturating_sub(amount);
     }
 

@@ -1,6 +1,6 @@
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
@@ -11,12 +11,12 @@ use unicode_width::UnicodeWidthStr;
 use super::model::App;
 
 // The desktop's Mercury dark palette, adapted to terminal surfaces.
-const BG: Color = Color::Rgb(13, 17, 23);
-pub(super) const PANEL: Color = Color::Rgb(22, 27, 34);
+const BG: Color = Color::Rgb(16, 16, 20);
+pub(super) const PANEL: Color = Color::Rgb(26, 26, 46);
 pub(super) const INK: Color = Color::Rgb(230, 237, 243);
 pub(super) const MUTED: Color = Color::Rgb(125, 133, 144);
-pub(super) const GREEN: Color = Color::Rgb(79, 158, 94);
-pub(super) const BORDER: Color = Color::Rgb(48, 54, 61);
+pub(super) const GOLD: Color = Color::Rgb(255, 215, 0);
+pub(super) const BORDER: Color = Color::Rgb(205, 127, 50);
 pub(super) const RED: Color = Color::Rgb(248, 81, 73);
 
 pub(super) fn draw(frame: &mut Frame, app: &mut App) {
@@ -28,7 +28,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     if area.width < 12 || area.height < 6 {
         frame.render_widget(
             Paragraph::new("Mercury\nResize to chat\nCtrl+Q exits")
-                .style(Style::default().fg(GREEN)),
+                .style(Style::default().fg(GOLD)),
             area,
         );
         return;
@@ -50,7 +50,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     let composer_height = (draft.len() as u16)
         .saturating_add(2)
         .clamp(3, max_composer);
-    let header_height = if area.height >= 12 { 3 } else { 1 };
+    let header_height = u16::from(!app.messages.is_empty());
     let layout = Layout::vertical([
         Constraint::Length(header_height),
         Constraint::Min(0),
@@ -64,6 +64,9 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     status(frame, layout[2], app);
     composer(frame, layout[3], app, draft, cursor);
     footer(frame, layout[4]);
+    if !app.help && !app.requests.open {
+        super::completion::draw(frame, layout[3], app);
+    }
     if app.requests.open {
         super::request_view::draw(frame, area, app);
     }
@@ -73,37 +76,14 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
 }
 
 fn header(frame: &mut Frame, area: Rect, app: &App) {
-    let brand = Line::from(vec![
-        Span::styled(" ◈ ", Style::default().fg(GREEN)),
-        Span::styled(
-            "M E R C U R Y",
-            Style::default().fg(INK).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  /  terminal", Style::default().fg(MUTED)),
-    ]);
-    frame.render_widget(
-        Paragraph::new(brand),
-        Rect::new(area.x, area.y, area.width, 1),
-    );
-    if area.height < 3 {
-        return;
+    if area.height > 0 {
+        let label = format!(
+            " Mercury  ·  {}  ·  {}",
+            app.profile,
+            app.session.as_deref().unwrap_or("New conversation")
+        );
+        frame.render_widget(Paragraph::new(label).style(Style::default().fg(GOLD)), area);
     }
-    let session = app
-        .session
-        .as_deref()
-        .map(|s| short(s, 22))
-        .unwrap_or_else(|| "new conversation".into());
-    let context = format!(" {}  ·  {}", short(&app.profile, 24), session);
-    frame.render_widget(
-        Paragraph::new(context).style(Style::default().fg(MUTED)),
-        Rect::new(area.x, area.y + 1, area.width, 1),
-    );
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(BORDER)),
-        area,
-    );
 }
 
 fn transcript(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -112,18 +92,22 @@ fn transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     if app.messages.is_empty() {
-        welcome(frame, area);
+        welcome(frame, area, app);
         return;
     }
     let width = area.width.saturating_sub(4).max(1) as usize;
     let mut lines = Vec::new();
-    for message in &app.messages {
+    let mut command_row = None;
+    for (index, message) in app.messages.iter().enumerate() {
+        if app.command_output == Some(index) && !message.text.is_empty() && !app.busy {
+            command_row = Some(lines.len());
+        }
         let (name, color) = if message.failed {
             ("NOTICE", RED)
         } else if message.user {
             ("YOU", MUTED)
         } else {
-            ("MERCURY", GREEN)
+            ("MERCURY", GOLD)
         };
         lines.push(Line::styled(
             format!("  {name}"),
@@ -142,6 +126,11 @@ fn transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         lines.push(Line::raw(""));
     }
     app.max_scroll = lines.len().saturating_sub(area.height as usize);
+    if let Some(row) = command_row {
+        app.scroll = row.min(app.max_scroll);
+        app.follow = app.scroll == app.max_scroll;
+        app.command_output = None;
+    }
     app.scroll = if app.follow {
         app.max_scroll
     } else {
@@ -155,36 +144,19 @@ fn transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(visible), area);
 }
 
-fn welcome(frame: &mut Frame, area: Rect) {
-    let top = area.y + area.height.saturating_sub(8) / 2;
-    let mut lines = vec![
-        Line::styled("◈", Style::default().fg(GREEN).add_modifier(Modifier::BOLD)),
-        Line::raw(""),
-        Line::styled(
-            "Welcome to Mercury",
-            Style::default().fg(INK).add_modifier(Modifier::BOLD),
-        ),
-        Line::styled(
-            "A thoughtful assistant, right here.",
-            Style::default().fg(MUTED),
-        ),
-    ];
-    if area.width >= 42 && area.height >= 9 {
-        lines.extend([
-            Line::raw(""),
-            Line::styled("Ask a question. Explore an idea.", Style::default().fg(INK)),
-            Line::styled("Make something worth sharing.", Style::default().fg(MUTED)),
-            Line::raw(""),
-            Line::styled(
-                "Type below to begin  ·  F1 for help",
-                Style::default().fg(GREEN),
-            ),
-        ]);
-    }
-    frame.render_widget(
-        Paragraph::new(lines).alignment(Alignment::Center),
-        Rect::new(area.x, top, area.width, area.bottom().saturating_sub(top)),
+fn welcome(frame: &mut Frame, area: Rect, app: &App) {
+    let palette = [GOLD, Color::Rgb(255, 191, 0), BORDER, MUTED, INK];
+    let rows = crate::banner::rows(
+        &app.profile,
+        app.session.as_deref(),
+        area.width as usize,
+        area.height as usize,
     );
+    let lines: Vec<_> = rows
+        .into_iter()
+        .map(|(tone, text)| Line::styled(text, Style::default().fg(palette[tone])))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn status(frame: &mut Frame, area: Rect, app: &App) {
@@ -194,7 +166,7 @@ fn status(frame: &mut Frame, area: Rect, app: &App) {
                 " ! {} pending request(s) · F2 to review",
                 app.requests.items.len()
             ))
-            .style(Style::default().fg(GREEN)),
+            .style(Style::default().fg(GOLD)),
             area,
         );
         return;
@@ -206,7 +178,7 @@ fn status(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         "○"
     };
-    let color = if app.connected { GREEN } else { RED };
+    let color = if app.connected { GOLD } else { RED };
     let mut spans = vec![
         Span::styled(format!(" {icon} "), Style::default().fg(color)),
         Span::styled(
@@ -214,33 +186,26 @@ fn status(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(MUTED),
         ),
     ];
-    if !app.follow && area.width >= 52 {
+    if !app.follow && app.max_scroll > 0 && area.width >= 52 {
         spans = vec![Span::styled(
             " ↑ Reading history  ·  Ctrl+End to follow",
-            Style::default().fg(GREEN),
+            Style::default().fg(GOLD),
         )];
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn composer(frame: &mut Frame, area: Rect, app: &App, draft: Vec<String>, cursor: (usize, usize)) {
-    let title = if app.busy {
-        " Draft · waiting for response "
-    } else {
-        " Message "
-    };
     let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if app.connected { GREEN } else { BORDER }))
-        .style(Style::default().bg(PANEL))
-        .title(title);
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_style(Style::default().fg(BORDER));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(" ❯").style(Style::default().fg(GOLD)), inner);
     let inner = Rect::new(
-        inner.x + u16::from(inner.width > 1),
+        inner.x + 3,
         inner.y,
-        inner.width.saturating_sub(2).max(1),
+        inner.width.saturating_sub(4).max(1),
         inner.height,
     );
     let first = cursor
@@ -254,7 +219,7 @@ fn composer(frame: &mut Frame, area: Rect, app: &App, draft: Vec<String>, cursor
         .collect();
     if app.editor.text.is_empty() {
         frame.render_widget(
-            Paragraph::new("Ask Mercury anything…").style(Style::default().fg(MUTED)),
+            Paragraph::new("Type a message or / for commands").style(Style::default().fg(MUTED)),
             inner,
         );
     } else {
@@ -270,7 +235,7 @@ fn composer(frame: &mut Frame, area: Rect, app: &App, draft: Vec<String>, cursor
 
 fn footer(frame: &mut Frame, area: Rect) {
     let text = if area.width >= 78 {
-        " Enter send   Alt+Enter newline   Esc cancel   Ctrl+N new   F1 help   Ctrl+Q quit"
+        " / commands   Alt+Enter newline   Esc cancel   F1 for help   Ctrl+Q quit"
     } else if area.width >= 48 {
         " Enter send · Alt+Enter newline · F1 help · Ctrl+Q quit"
     } else {
@@ -292,7 +257,7 @@ fn help(frame: &mut Frame, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(GREEN))
+        .border_style(Style::default().fg(GOLD))
         .style(Style::default().bg(PANEL).fg(INK))
         .title(" Mercury · keyboard guide ");
     let lines = [

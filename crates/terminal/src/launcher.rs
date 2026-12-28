@@ -1,0 +1,189 @@
+//! Cargo owns the long command. A short link follows upgrades without replacing Desktop.
+use anyhow::{Context, Result, ensure};
+use std::{env, fs, path::Path, process::Command};
+
+const REPO: &str = "https://github.com/itsflownium/mercury-hermes-rust-rewrite.git";
+const PREVIEW: &str = "feat/mercury-terminal";
+
+fn executable(name: &str) -> String {
+    format!("{name}{}", env::consts::EXE_SUFFIX)
+}
+
+fn installed_root(exe: &Path) -> Option<&Path> {
+    let bin = exe.parent()?;
+    if bin.file_name()? != "bin" || exe.file_name()? != executable("mercury-cli").as_str() {
+        return None;
+    }
+    let root = bin.parent()?;
+    root.join(".crates2.json").is_file().then_some(root)
+}
+
+fn short_link(exe: &Path, path: &std::ffi::OsStr) -> Result<bool> {
+    let alias = exe.with_file_name(executable("mercury"));
+    for dir in env::split_paths(path) {
+        let found = dir.join(executable("mercury"));
+        if found.try_exists()? {
+            return Ok(found.canonicalize()? == exe);
+        }
+    }
+    if alias.symlink_metadata().is_ok() {
+        return Ok(alias.canonicalize().is_ok_and(|p| p == exe));
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        exe.file_name().context("Missing terminal filename")?,
+        &alias,
+    )?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(exe, &alias)?;
+    Ok(cfg!(any(unix, windows)))
+}
+
+pub fn link() -> &'static str {
+    if let Ok(exe) = env::current_exe().and_then(fs::canonicalize)
+        && installed_root(&exe).is_some()
+        && short_link(&exe, &env::var_os("PATH").unwrap_or_default()).unwrap_or(false)
+    {
+        return "mercury";
+    }
+    "mercury-cli"
+}
+
+fn channel(root: &Path) -> Result<&'static str> {
+    let data = fs::read(root.join(".crates2.json"))?;
+    let records: serde_json::Value = serde_json::from_slice(&data)?;
+    let installs = records["installs"]
+        .as_object()
+        .context("Missing Cargo install records")?;
+    let source = installs
+        .iter()
+        .find(|(id, meta)| {
+            id.starts_with("mercury-cli ")
+                && meta["bins"]
+                    .as_array()
+                    .is_some_and(|bins| bins.iter().any(|bin| bin == &executable("mercury-cli")))
+        })
+        .context("Cargo does not manage this installation")?
+        .0;
+    Ok(
+        if source.contains(&format!("?branch={PREVIEW}#"))
+            || source.contains("?branch=feat%2Fmercury-terminal#")
+        {
+            PREVIEW
+        } else {
+            "main"
+        },
+    )
+}
+
+fn install_command(root: &Path, branch: &str) -> Command {
+    let mut cmd = Command::new("cargo");
+    // A shared target directory can reuse an older git checkout at the same
+    // package version. Give Cargo its normal per-install target instead.
+    cmd.env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .current_dir(root)
+        .args(["install", "--quiet", "--locked", "--root"])
+        .arg(root)
+        .args([
+            "--git",
+            REPO,
+            "--branch",
+            branch,
+            "--bin",
+            "mercury-cli",
+            "mercury-cli",
+        ]);
+    cmd
+}
+
+pub fn update(preview: bool, main: bool) -> Result<()> {
+    let exe = env::current_exe()?.canonicalize()?;
+    let root = installed_root(&exe)
+        .context("Update requires a Cargo installation. See the terminal install guide.")?;
+    let current = channel(root)?;
+    let branch = if preview {
+        PREVIEW
+    } else if main {
+        "main"
+    } else {
+        current
+    };
+    eprintln!(
+        "  ◈  Mercury  ·  updating from {branch}\n     Building the CLI and TUI together. This may take a few minutes."
+    );
+    let status = install_command(root, branch)
+        .status()
+        .context("Could not start Cargo. Check your Rust installation.")?;
+    ensure!(
+        status.success(),
+        "Update failed. Check the build output and your network connection."
+    );
+    eprintln!("  ✓  Mercury is up to date.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cargo_only_updates_the_terminal_from_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cmd = install_command(tmp.path(), "main");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(cmd.get_current_dir(), Some(tmp.path()));
+        assert!(args.contains(&std::ffi::OsStr::new("--locked")));
+        assert!(args.contains(&std::ffi::OsStr::new(REPO)));
+        assert!(!args.contains(&std::ffi::OsStr::new("--force")));
+        assert_eq!(args.last().unwrap().to_str(), Some("mercury-cli"));
+    }
+    #[test]
+    fn leaves_an_existing_desktop_command_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let desktop = tmp.path().join(executable("mercury"));
+        fs::write(&desktop, "desktop").unwrap();
+        assert!(
+            !short_link(
+                &tmp.path().join(executable("mercury-cli")),
+                tmp.path().as_os_str()
+            )
+            .unwrap()
+        );
+        assert_eq!(fs::read_to_string(desktop).unwrap(), "desktop");
+    }
+}
+
+#[cfg(test)]
+mod installation_tests {
+    use super::*;
+
+    #[test]
+    fn preview_updates_stay_on_the_official_preview_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        for (query, branch) in [
+            ("?branch=feat/mercury-terminal", PREVIEW),
+            ("?branch=feat%2Fmercury-terminal", PREVIEW),
+            ("?branch=main", "main"),
+        ] {
+            let key = format!("mercury-cli 0.5.0 (git+{REPO}{query}#abc123)");
+            let records =
+                serde_json::json!({"installs":{(key):{"bins":[executable("mercury-cli")]}}});
+            fs::write(temp.path().join(".crates2.json"), records.to_string()).unwrap();
+            assert_eq!(channel(temp.path()).unwrap(), branch);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_is_repeatable_and_follows_an_upgrade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let exe = dir.join("mercury-cli");
+        fs::write(&exe, "first").unwrap();
+        assert!(short_link(&exe, dir.as_os_str()).unwrap());
+        assert!(short_link(&exe, dir.as_os_str()).unwrap());
+        fs::write(dir.join("next"), "second").unwrap();
+        fs::rename(dir.join("next"), &exe).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("mercury")).unwrap(), "second");
+    }
+}

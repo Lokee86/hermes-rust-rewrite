@@ -5683,6 +5683,7 @@ dependencies = [
  "portable-pty",
  "ratatui",
  "reqwest",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

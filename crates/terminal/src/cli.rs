@@ -15,33 +15,63 @@ use std::{
     name = "mercury-cli",
     version,
     about = "Mercury agent for your terminal",
-    after_help = "Provider settings use MERCURY_BASE_URL, MERCURY_MODEL and MERCURY_API_KEY.\nThe terminal connects to the selected profile's native Mercury gateway."
+    after_help = "Provider settings use MERCURY_BASE_URL, MERCURY_MODEL and MERCURY_API_KEY.\nUse mercury gateway --help for gateway and service commands."
 )]
 struct Options {
+    /// Open the full-screen interface.
+    #[arg(long, global = true, conflicts_with = "query")]
+    tui: bool,
+    /// Send one prompt and exit.
+    #[arg(short = 'q', long, global = true)]
+    query: Option<String>,
+    /// Send a single prompt and exit.
+    #[arg(short='z',long,global=true,conflicts_with_all=["query","query_file","tui"])]
+    oneshot: Option<String>,
+    /// Suppress session diagnostics for scripts.
+    #[arg(short = 'Q', long, global = true)]
+    quiet: bool,
+    /// Read one UTF-8 prompt from a file or use - for stdin.
+    #[arg(long, global = true, conflicts_with_all = ["query","tui"])]
+    query_file: Option<PathBuf>,
+    /// Resume the most recent conversation.
+    #[arg(short='c',long="continue",global=true,conflicts_with_all=["session","provider"])]
+    latest: bool,
     /// Configure the profile gateway for a new chat or TUI. See providers for API billing.
     #[arg(long, global = true, requires = "model", conflicts_with = "session")]
     provider: Option<String>,
     /// Model ID for this provider.
-    #[arg(long, global = true, requires = "provider")]
+    #[arg(short = 'm', long, global = true, conflicts_with_all=["session","latest"])]
     model: Option<String>,
     /// Mercury profile registry directory (defaults to Mercury's data directory).
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
     /// Existing profile name within the data directory.
-    #[arg(long, global = true, default_value = "default")]
+    #[arg(short = 'p', long, global = true, default_value = "default")]
     profile: String,
     /// Resume a stored Mercury session.
-    #[arg(long, global = true)]
+    #[arg(short = 'r', long, visible_alias = "resume", global = true)]
     session: Option<String>,
     #[command(subcommand)]
-    command: Action,
+    command: Option<Action>,
 }
 
 #[derive(Subcommand, Debug)]
 enum Action {
+    /// Choose how Mercury opens and set a provider for new chats.
+    Setup,
+    /// Update both terminal modes from the official Git repository.
+    Update {
+        /// Follow the terminal preview branch.
+        #[arg(long, conflicts_with = "main")]
+        preview: bool,
+        /// Switch to the main branch.
+        #[arg(long)]
+        main: bool,
+    },
     /// List terminal provider names and key variables offline.
     Providers,
     /// Send a prompt and stream the response; also accepts piped UTF-8 input.
+    #[command(visible_alias = "cli")]
     Chat {
         /// Prompt text. With no prompt or pipe, open an interactive conversation.
         #[arg(num_args = 0.., allow_hyphen_values = false)]
@@ -49,10 +79,14 @@ enum Action {
     },
     /// List stored sessions for this profile.
     Sessions {
+        #[command(subcommand)]
+        action: Option<crate::operations::Listing>,
         /// Print the gateway session records as JSON.
-        #[arg(long)]
+        #[arg(long, global = true)]
         json: bool,
     },
+    #[command(flatten)]
+    Inventory(Inventory),
     /// Review pending approvals and questions in the selected --session.
     Pending {
         #[arg(long)]
@@ -110,29 +144,82 @@ async fn profile_root(options: &Options) -> Result<PathBuf> {
 }
 
 pub async fn run() -> Result<()> {
-    let options = Options::parse();
+    let mut options = Options::parse();
+
+    if options.oneshot.is_some() {
+        options.query = options.oneshot.take();
+        options.quiet = true;
+    }
+    let explicit = options.query.is_some() || options.query_file.is_some();
+    if options.model.is_some() && options.provider.is_none() {
+        options.provider = Some("configured".into());
+    }
+    normalize(&mut options)?;
     ensure!(
-        options.provider.is_none() || matches!(options.command, Action::Chat { .. } | Action::Tui),
+        options.provider.is_none()
+            || matches!(
+                options.command,
+                None | Some(Action::Chat { .. } | Action::Tui)
+            ),
         "Provider selection requires a new chat or tui"
     );
-    if matches!(options.command, Action::Providers) {
-        crate::providers::list();
-        return Ok(());
-    }
-    if matches!(options.command, Action::Version) {
-        println!("Mercury CLI {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+    match &options.command {
+        Some(Action::Update { preview, main }) => return crate::launcher::update(*preview, *main),
+        Some(Action::Providers) => {
+            crate::providers::list();
+            return Ok(());
+        }
+        Some(Action::Version) => {
+            println!("Mercury CLI {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
     }
     let root = profile_root(&options).await?;
+    if options.latest {
+        options.session = Some("latest".into());
+    }
+    if matches!(options.command, Some(Action::Setup)) {
+        return crate::setup::run(&root, &clean_line(&options.profile));
+    }
+    launch(options, root, explicit).await
+}
+
+fn resolve_launch(
+    options: &mut Options,
+    root: &std::path::Path,
+) -> Result<(Action, Option<mercury_engine::Config>)> {
+    let defaults = if matches!(
+        options.command,
+        None | Some(Action::Chat { .. } | Action::Tui)
+    ) && options.provider.is_none()
+    {
+        crate::setup::Preferences::read(root)?
+    } else {
+        Default::default()
+    };
+    let command = options.command.take().unwrap_or_else(|| {
+        if defaults.tui && io::stdin().is_terminal() && io::stdout().is_terminal() {
+            Action::Tui
+        } else {
+            Action::Chat { prompt: Vec::new() }
+        }
+    });
     let provider = options
         .provider
-        .as_deref()
-        .zip(options.model.as_deref())
-        .map(|(name, model)| crate::providers::select(&root, name, model))
+        .take()
+        .zip(options.model.take())
+        .or(defaults.route.filter(|_| options.session.is_none()))
+        .map(|(name, model)| crate::providers::select(root, &name, &model))
         .transpose()?;
-    match options.command {
+    Ok((command, provider))
+}
+
+async fn launch(mut options: Options, root: PathBuf, explicit: bool) -> Result<()> {
+    let (command, provider) = resolve_launch(&mut options, &root)?;
+    match command {
         Action::Status { json } => show_status(&root, json).await,
-        Action::Sessions { json } => show_sessions(&root, json).await,
+        Action::Sessions { json, .. } => show_sessions(&root, json).await,
         Action::Pending { json } => {
             let session = options
                 .session
@@ -174,11 +261,11 @@ pub async fn run() -> Result<()> {
             finish(worker, follow_session(ui).await).await
         }
         Action::Chat { prompt } => {
-            let prompt = read_prompt(prompt)?;
+            let prompt = read_prompt(prompt, explicit)?;
             let (ui, backend) = bridge::pair(options.profile, options.session.clone());
             let worker = tokio::spawn(client::run(root, options.session, backend, provider));
             let result = if let Some(prompt) = prompt {
-                chat_once(ui, prompt).await
+                chat_once(ui, prompt, options.quiet).await
             } else {
                 interactive(ui).await
             };
@@ -192,11 +279,114 @@ pub async fn run() -> Result<()> {
             let (ui, backend) = bridge::pair(options.profile, options.session.clone());
             let commands = ui.commands.clone();
             let worker = tokio::spawn(client::run(root, options.session, backend, provider));
+            let _ = commands.send(Command::Discover);
             let result = crate::tui::run(ui).await;
             let _ = commands.send(Command::Quit);
             finish(worker, result).await
         }
-        Action::Version | Action::Providers => unreachable!("handled before profile lookup"),
+        Action::Inventory(inventory) => {
+            let (name, json) = inventory_args(&inventory);
+            crate::operations::shell(&root, name, json).await
+        }
+        Action::Setup | Action::Update { .. } | Action::Version | Action::Providers => {
+            unreachable!("handled before profile lookup")
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum Inventory {
+    /// List installed skills.
+    Skills {
+        #[command(subcommand)]
+        action: Option<crate::operations::Listing>,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// List available toolsets.
+    Tools {
+        #[command(subcommand)]
+        action: Option<crate::operations::Listing>,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// List profiles.
+    Profile {
+        #[command(subcommand)]
+        action: Option<crate::operations::Listing>,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// List installed plugins.
+    Plugins {
+        #[command(subcommand)]
+        action: Option<crate::operations::Listing>,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// List MCP servers.
+    Mcp {
+        #[command(subcommand)]
+        action: Option<crate::operations::Listing>,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// List profile memory notes.
+    Memory {
+        #[command(subcommand)]
+        action: Option<crate::operations::Listing>,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Check profile and provider readiness without sending a message.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the active gateway model and profile.
+    Model {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read the gateway's safe configuration summary.
+    Config {
+        #[command(subcommand)]
+        action: Option<Show>,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// List scheduled jobs for the current profile.
+    Cron {
+        #[command(subcommand)]
+        action: Option<crate::operations::Listing>,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Discover native commands and plugin aliases.
+    Commands {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum Show {
+    Show,
+}
+
+fn inventory_args(command: &Inventory) -> (&'static str, bool) {
+    match command {
+        Inventory::Skills { json, .. } => ("skills", *json),
+        Inventory::Tools { json, .. } => ("tools", *json),
+        Inventory::Profile { json, .. } => ("profile", *json),
+        Inventory::Plugins { json, .. } => ("plugins", *json),
+        Inventory::Mcp { json, .. } => ("mcp", *json),
+        Inventory::Memory { json, .. } => ("memory", *json),
+        Inventory::Doctor { json } => ("doctor", *json),
+        Inventory::Model { json } => ("model", *json),
+        Inventory::Config { json, .. } => ("config", *json),
+        Inventory::Cron { json, .. } => ("cron", *json),
+        Inventory::Commands { json } => ("commands", *json),
     }
 }
 
@@ -208,9 +398,9 @@ async fn finish(worker: tokio::task::JoinHandle<Result<()>>, result: Result<()>)
     result
 }
 
-fn read_prompt(parts: Vec<String>) -> Result<Option<String>> {
+fn read_prompt(parts: Vec<String>, explicit: bool) -> Result<Option<String>> {
     let mut text = parts.join(" ");
-    if !io::stdin().is_terminal() {
+    if !explicit && !io::stdin().is_terminal() {
         let mut piped = String::new();
         io::stdin()
             .take(mercury_engine::MAX_PROMPT_BYTES as u64 + 1)
@@ -321,7 +511,7 @@ pub(crate) fn terminal_text(text: &str) -> String {
         .collect()
 }
 
-async fn chat_once(mut ui: Ui, prompt: String) -> Result<()> {
+async fn chat_once(mut ui: Ui, prompt: String, quiet: bool) -> Result<()> {
     ui.commands
         .send(Command::Send(prompt))
         .context("Gateway task is unavailable")?;
@@ -335,7 +525,8 @@ async fn chat_once(mut ui: Ui, prompt: String) -> Result<()> {
                 eprintln!("Mercury: cancelling turn (Ctrl-C again to detach)");
             }
             event = ui.events.recv() => match event {
-                Some(Event::Session(id)) => eprintln!("Session: {}", terminal_text(&id)),
+                Some(Event::Commands(_)) => {}
+                Some(Event::Session(id)) => if !quiet {eprintln!("Session: {}", terminal_text(&id));},
                 Some(Event::Delta(text)) => write_output(&text)?,
                 Some(Event::Error(error)) => break Err(anyhow::anyhow!(error)),
                 Some(Event::Done) => {
@@ -371,6 +562,7 @@ async fn follow_session(mut ui: Ui) -> Result<()> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break Ok(()),
             event = ui.events.recv() => match event {
+                Some(Event::Commands(_)) => {}
                 Some(Event::Session(id)) => eprintln!("Session: {}", terminal_text(&id)),
                 Some(Event::History { user, text }) => write_output(&format!("{}: {}\n", if user { "You" } else { "Mercury" }, text))?,
                 Some(Event::Delta(text)) => write_output(&text)?,
@@ -391,68 +583,180 @@ async fn follow_session(mut ui: Ui) -> Result<()> {
 }
 
 async fn interactive(mut ui: Ui) -> Result<()> {
-    eprintln!("Mercury — /new starts a session, /cancel stops a turn, /quit exits.");
+    ensure!(
+        io::stdout().is_terminal(),
+        "Use -q or a piped prompt when redirecting output"
+    );
+    crate::banner::print(
+        &clean_line(&ui.profile),
+        ui.session.as_deref().map(clean_line).as_deref(),
+    );
     let (lines, mut input) = tokio::sync::mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if io::stdin()
-                .read_line(&mut line)
-                .ok()
-                .filter(|n| *n > 0)
-                .is_none()
-            {
-                break;
-            }
-            if lines
-                .send(line.trim_end_matches(['\r', '\n']).to_owned())
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    let mut busy = false;
-    eprint!("You: ");
-    let result = loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                if busy { let _ = ui.commands.send(Command::Cancel); }
-                else { break Ok(()); }
-            }
-            line = input.recv() => {
-                let Some(line) = line else { break Ok(()) };
-                match line.as_str() {
-                    "/quit" | "/exit" => break Ok(()),
-                    "/cancel" => { let _ = ui.commands.send(Command::Cancel); }
-                    "/new" => { let _ = ui.commands.send(Command::New); }
-                    "" => {}
-                    _ if busy => eprintln!("Mercury: wait for the turn or use /cancel"),
-                    _ => { busy = true; let _ = ui.commands.send(Command::Send(line)); }
-                }
-            }
-            event = ui.events.recv() => match event {
-                Some(Event::Session(id)) => eprintln!("Session: {}", terminal_text(&id)),
-                Some(Event::Delta(text)) => write_output(&text)?,
-                Some(Event::History { user, text }) => write_output(&format!("{}: {}\n", if user {"You"} else {"Mercury"}, text))?,
-                Some(Event::Done) => { busy = false; write_output("\n")?; eprint!("You: "); }
-                Some(Event::Error(error)) => { busy = false; eprintln!("Mercury: {}", terminal_text(&error)); eprint!("You: "); }
-                Some(Event::Status(_)) => {}
-                Some(Event::Busy(active)) => busy = active,
-                Some(Event::Requests(requests)) => {
-                    for request in requests {
-                        eprintln!("Mercury request {} (generation {}): {}", terminal_text(&request.id), request.generation, terminal_text(&request.title));
-                        eprintln!("{}", terminal_text(&request.details));
-                        eprintln!("Use 'mercury-cli --session ID respond --prompt-id {} --generation {} --choice once|deny' or --answer TEXT.", terminal_text(&request.id), request.generation);
-                    }
-                }
-                None => break Err(anyhow::anyhow!("Gateway connection ended")),
-            }
-        }
-    };
+    let reader = tokio::spawn(crate::line_input::read(lines));
+    let _ = ui.commands.send(Command::Discover);
+    let result = conversation(&mut ui, &mut input).await;
+    drop(input);
     let _ = ui.commands.send(Command::Quit);
+    reader
+        .await
+        .context("Terminal input stopped unexpectedly")??;
     result
+}
+
+async fn conversation(
+    ui: &mut Ui,
+    input: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> Result<()> {
+    let mut busy = false;
+    loop {
+        tokio::select! {
+            line=input.recv()=>{
+                let Some(line)=line else {return Ok(())};
+                if handle_line(ui,&mut busy,line)? {return Ok(())}
+            }
+            _=tokio::signal::ctrl_c()=>{
+                if handle_line(ui,&mut busy,"\u{3}".into())? {return Ok(())}
+            }
+            event=ui.events.recv()=>display_event(ui,&mut busy,event.context("Gateway connection ended")?)?,
+        }
+    }
+}
+
+fn handle_line(ui: &mut Ui, busy: &mut bool, line: String) -> Result<bool> {
+    use crate::line_input::write;
+    match line.trim() {
+        "/session" | "/status" => write(&format!(
+            "{}\n",
+            ui.session
+                .as_deref()
+                .map(clean_line)
+                .unwrap_or_else(|| "New conversation".into())
+        ))?,
+        "/quit" | "/exit" | "/q" => return Ok(true),
+        "\u{3}" if !*busy => return Ok(true),
+        "/cancel" | "/stop" | "\u{3}" => {
+            if *busy {
+                let _ = ui.commands.send(Command::Cancel);
+            }
+        }
+        "/clear" | "/new" | "/reset" if !*busy => {
+            if line.trim() == "/clear" {
+                crate::line_input::clear()?;
+            }
+            ui.session = None;
+            let _ = ui.commands.send(Command::New);
+            let _ = ui.commands.send(Command::Discover);
+            write("New conversation\n")?;
+        }
+        "" => {}
+        _ if *busy => write("Wait for the turn or use /cancel\n")?,
+        _ => {
+            *busy = true;
+            if !line.trim_start().starts_with('/') {
+                write("☿ Mercury › ")?;
+            }
+            let _ = ui.commands.send(Command::interactive(line));
+        }
+    }
+    Ok(false)
+}
+
+fn display_event(ui: &mut Ui, busy: &mut bool, event: Event) -> Result<()> {
+    use crate::line_input::write;
+    match event {
+        Event::Commands(rows) => crate::line_input::set_commands(rows),
+        Event::Session(id) => {
+            ui.session = Some(id);
+            let _ = ui.commands.send(Command::Discover);
+        }
+        Event::Delta(text) => write(&terminal_text(&text))?,
+        Event::History { user, text } => write(&format!(
+            "{}: {}\n",
+            if user { "You" } else { "Mercury" },
+            terminal_text(&text)
+        ))?,
+        Event::Done => {
+            *busy = false;
+            write("\n")?;
+        }
+        Event::Error(error) => {
+            *busy = false;
+            write(&format!("Mercury: {}\n", terminal_text(&error)))?;
+        }
+        Event::Status(_) => {}
+        Event::Busy(active) => *busy = active,
+        Event::Requests(requests) => {
+            for request in requests {
+                write(&format!(
+                    "{}\n{}\n",
+                    terminal_text(&request.title),
+                    terminal_text(&request.details)
+                ))?;
+                write(&format!(
+                    "Use 'mercury-cli --session ID respond --prompt-id {} --generation {} --choice once|deny' or --answer TEXT.\n",
+                    clean_line(&request.id),
+                    request.generation
+                ))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize(options: &mut Options) -> Result<()> {
+    if options.tui {
+        ensure!(
+            matches!(options.command, None | Some(Action::Tui)),
+            "Use --tui without another command"
+        );
+        options.command = Some(Action::Tui);
+    }
+    if options.query.is_some() || options.query_file.is_some() {
+        ensure!(
+            match &options.command {
+                None => true,
+                Some(Action::Chat { prompt }) => prompt.is_empty(),
+                _ => false,
+            },
+            "Use -q or --query-file by itself or with chat and no positional prompt"
+        );
+        let query = match options.query_file.take() {
+            Some(path) => read_query(&path)?,
+            None => options.query.take().context("Missing query")?,
+        };
+        ensure!(!query.trim().is_empty(), "Enter a query");
+        options.command = Some(Action::Chat {
+            prompt: vec![query],
+        });
+    }
+    if options.latest || options.session.as_deref() == Some("latest") {
+        ensure!(
+            matches!(
+                options.command,
+                None | Some(Action::Chat { .. } | Action::Tui | Action::Follow)
+            ),
+            "Use a specific session ID for this command"
+        );
+    }
+    Ok(())
+}
+
+fn read_query(path: &std::path::Path) -> Result<String> {
+    let reader: Box<dyn Read> = if path == std::path::Path::new("-") {
+        Box::new(io::stdin())
+    } else {
+        Box::new(std::fs::File::open(path).context("Open query file")?)
+    };
+    let mut query = String::new();
+    reader
+        .take(mercury_engine::MAX_PROMPT_BYTES as u64 + 1)
+        .read_to_string(&mut query)
+        .context("Read UTF-8 query")?;
+    ensure!(
+        query.len() <= mercury_engine::MAX_PROMPT_BYTES,
+        "Query exceeds the gateway prompt limit"
+    );
+    Ok(query)
 }
 
 #[cfg(test)]
@@ -471,7 +775,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(parsed.session.as_deref(), Some("chat-1"));
-        let Action::Chat { prompt } = parsed.command else {
+        let Some(Action::Chat { prompt }) = parsed.command else {
             panic!("chat expected")
         };
         assert_eq!(prompt, ["hello", "Mercury"]);

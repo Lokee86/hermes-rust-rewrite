@@ -424,6 +424,18 @@ async fn run_connected(
     let mut connection = Connection::connect(&root, provider).await?;
     emit(backend, Event::Status("Connected to Mercury".into()));
     let mut session = match selected.as_deref() {
+        Some("latest") => {
+            let page = connection
+                .client
+                .request("session.list", json!({"scope":"stored","limit":1}))
+                .await?;
+            let row = &page["sessions"][0];
+            let id = row["session_id"]
+                .as_str()
+                .or_else(|| row["id"].as_str())
+                .context("No previous conversations in this profile")?;
+            Some(attach(&connection, Some(id), backend).await?)
+        }
         Some(id) => Some(attach(&connection, Some(id), backend).await?),
         None => None,
     };
@@ -444,6 +456,74 @@ async fn run_connected(
     }
 }
 
+async fn local_output(
+    connection: &Connection,
+    session: Option<&Session>,
+    command: &str,
+) -> Result<Option<String>> {
+    use crate::operations;
+    let name = command
+        .trim_start_matches('/')
+        .strip_suffix(" list")
+        .unwrap_or_else(|| command.trim_start_matches('/'));
+    if name == "history" {
+        let Some(chat) = session else {
+            return Ok(Some("No conversation yet.".into()));
+        };
+        return Ok(Some(operations::history(connection, &chat.id).await?));
+    }
+    if operations::listing(name).is_some() {
+        return Ok(Some(operations::format_rows(
+            &operations::inventory(connection, name).await?,
+        )?));
+    }
+    Ok(None)
+}
+
+async fn run_slash(
+    connection: &Connection,
+    session: &mut Option<Session>,
+    backend: &Backend,
+    text: &str,
+) -> Result<()> {
+    ensure!(
+        text.len() <= mercury_engine::MAX_PROMPT_BYTES,
+        "Command too long"
+    );
+    let command = match text {
+        "/" | "/commands" | "/?" => "/help",
+        _ => text,
+    };
+    if let Some(output) = local_output(connection, session.as_ref(), command).await? {
+        emit(backend, Event::Delta(crate::cli::terminal_text(&output)));
+        emit(backend, Event::Done);
+        return Ok(());
+    }
+    if session.is_none() && command.split_whitespace().next() != Some("/help") {
+        *session = Some(attach(connection, None, backend).await?);
+    }
+    let mut params = json!({"command":command});
+    if let Some(chat) = session.as_ref() {
+        params["session_id"] = json!(chat.id);
+    }
+    let reply = connection.client.request("slash.exec", params).await?;
+    if command == "/help" {
+        let lines = crate::bridge::catalog(&reply["result"])
+            .into_iter()
+            .map(|row| format!("{:20} {}", row.name, row.description))
+            .collect::<Vec<_>>();
+        emit(backend, Event::Delta(lines.join("\n")));
+        emit(backend, Event::Done);
+        return Ok(());
+    }
+    let output = reply["output"]
+        .as_str()
+        .context("The command did not return terminal output")?;
+    emit(backend, Event::Delta(crate::cli::terminal_text(output)));
+    emit(backend, Event::Done);
+    Ok(())
+}
+
 async fn command_received(
     command: Command,
     connection: &Connection,
@@ -451,6 +531,17 @@ async fn command_received(
     backend: &Backend,
 ) -> Result<()> {
     match command {
+        Command::Discover => {
+            let params = session
+                .as_ref()
+                .map_or_else(|| json!({}), |chat| json!({"session_id":chat.id}));
+            if let Ok(manifest) = connection.client.request("commands.catalog", params).await {
+                emit(backend, Event::Commands(crate::bridge::catalog(&manifest)));
+            }
+        }
+        Command::Slash(text) => {
+            run_slash(connection, session, backend, &text).await?;
+        }
         Command::Send(text) => {
             ensure!(!text.trim().is_empty(), "Enter a message");
             ensure!(

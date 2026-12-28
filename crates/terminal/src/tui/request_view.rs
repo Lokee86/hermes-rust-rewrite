@@ -1,6 +1,6 @@
 use super::{
     model::App,
-    view::{BORDER, GREEN, INK, MUTED, PANEL, RED, wrap},
+    view::{BORDER, GOLD, INK, MUTED, PANEL, RED, wrap},
 };
 use crate::bridge::RequestKind;
 use ratatui::{
@@ -38,7 +38,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(GREEN))
+        .border_style(Style::default().fg(GOLD))
         .style(Style::default().bg(PANEL).fg(INK))
         .title(title);
     let inner = block.inner(modal);
@@ -119,7 +119,7 @@ fn choices(frame: &mut Frame, area: Rect, app: &App) {
         return;
     };
     let deny = button_style(!app.requests.approve, *allow_deny, RED);
-    let approve = button_style(app.requests.approve, *allow_once, GREEN);
+    let approve = button_style(app.requests.approve, *allow_once, GOLD);
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
@@ -151,7 +151,7 @@ fn button_style(selected: bool, enabled: bool, color: ratatui::style::Color) -> 
 fn answer(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(GREEN))
+        .border_style(Style::default().fg(GOLD))
         .title(" Your answer ");
     let inner = block.inner(area);
     frame.render_widget(block, area);

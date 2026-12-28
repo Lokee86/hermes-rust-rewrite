@@ -207,8 +207,8 @@ fn welcome_help_and_transcript_fit_small_and_large_terminals() {
 fn welcome_uses_mercury_brand_and_keyboard_discovery() {
     let mut app = App::new("work", None);
     let text = screen(&mut app, 100, 30);
-    assert!(text.contains("M E R C U R Y"));
-    assert!(text.contains("Welcome to Mercury"));
+    assert!(text.contains("Mercury v"));
+    assert!(text.contains("Reliquary"));
     assert!(text.contains("F1 for help"));
     assert!(text.contains("Alt+Enter newline"));
 }
@@ -569,4 +569,42 @@ fn request_modals_render_on_small_screens_and_pending_updates_close_them() {
         app.receive(Event::Requests(Vec::new()));
         assert!(!app.requests.open);
     }
+}
+
+#[test]
+fn command_results_start_at_their_first_lines_and_allow_paging() {
+    let mut app = App::new("default", None);
+    app.begin("/commands".into());
+    app.receive(Event::Delta(format!(
+        "/model - choose model\n{}",
+        "other command\n".repeat(80)
+    )));
+    app.receive(Event::Done);
+    let top = screen(&mut app, 80, 24);
+    assert!(top.contains("/model - choose model"));
+    assert!(!app.follow);
+    let first = app.scroll;
+    app.scroll_down(10);
+    screen(&mut app, 80, 24);
+    assert!(app.scroll > first);
+}
+
+#[test]
+fn fully_typed_model_command_is_forwarded_even_with_completion_visible() {
+    let mut app = App::new("default", None);
+    app.receive(Event::Commands(vec![
+        crate::bridge::SlashCommand {
+            name: "/model".into(),
+            description: "Choose".into(),
+        },
+        crate::bridge::SlashCommand {
+            name: "/models".into(),
+            description: "List".into(),
+        },
+    ]));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.editor.insert("/model");
+    handle_event(key(KeyCode::Down, KeyModifiers::NONE), &mut app, &tx).unwrap();
+    handle_event(key(KeyCode::Enter, KeyModifiers::NONE), &mut app, &tx).unwrap();
+    assert_eq!(rx.try_recv().unwrap(), Command::Slash("/model".into()));
 }

@@ -4,15 +4,60 @@ Use `mercury-cli chat` for line-oriented conversations and scripts, or `mercury-
 
 ## Build and start
 
-Follow the [build prerequisites](../../docs/configuration-reference.md#build-from-source) for your platform, then run these commands from the repository root.
+Follow the [platform build prerequisites](../../docs/configuration-reference.md#build-from-source) and put Cargo's bin directory on your PATH. This preview builds both modes from source once. The first build downloads dependencies and can take several minutes. Quiet mode hides routine compilation lines.
 
 ```sh
-cargo build --locked -p mercury-cli
-cargo run --locked -p mercury-cli -- --help
-cargo run --locked -p mercury-cli -- tui
+echo 'Building Mercury CLI and TUI…'
+cargo install --quiet --locked --git https://github.com/itsflownium/mercury-hermes-rust-rewrite.git --branch feat/mercury-terminal mercury-cli && mercury-cli setup
 ```
 
-The examples below assume the built executable is on your path. The desktop executable keeps its existing name.
+Choose Chat or Full screen, choose the current gateway or a named provider, then confirm. Setup saves the mode and optional provider and model in the profile's `terminal-preferences.json`. It sends no prompts and stores no API keys. On supported systems it creates a `mercury` link beside the installed binary if that name is free. If Desktop already uses it or symlinks are unavailable, use `mercury-cli` for every command.
+
+```sh
+mercury                # open your preferred mode
+mercury chat           # line mode
+mercury --tui          # full screen
+mercury -c             # continue the latest stored conversation
+mercury --tui -r ID    # resume by session ID
+mercury providers      # list provider settings offline
+mercury setup          # change preferences
+mercury update         # update both modes from the installed Git branch
+```
+
+Updates use Cargo. The preview tracks `feat/mercury-terminal`. Use `mercury update --main` only after the terminal ships on main. For a smaller initial checkout, use the following alternative. Path installs need `mercury update --preview` to switch to preview tracking.
+
+```sh
+git clone --depth 1 --single-branch --branch feat/mercury-terminal https://github.com/itsflownium/mercury-hermes-rust-rewrite.git mercury-terminal
+cd mercury-terminal
+cargo install --quiet --locked --path crates/terminal && mercury-cli setup
+```
+
+Chat and full screen use the same native gateway and Reliquary integration as Desktop. Use the same profile and data directory on the same machine to share memory. A saved provider choice applies to new chats only. Sending a prompt may incur provider charges.
+
+## Terminal commands
+
+Use `mercury --help` for shell commands and `mercury commands` for the current gateway's slash commands and aliases. The catalog can change with profile permissions and plugins. The Rust port covers a subset of [the upstream terminal](https://github.com/NousResearch/hermes-agent/tree/d59eeca537cb6fa3390cc43ca44ecb84c211f355). See [the upstream license](../../LICENSE-UPSTREAM-AGENT).
+
+```sh
+mercury doctor
+mercury model
+mercury config show
+mercury profile list
+mercury sessions list --json
+mercury skills list
+mercury tools list
+mercury plugins list
+mercury mcp list
+mercury memory list
+mercury cron list
+mercury gateway --help
+```
+
+Profile commands can start the local gateway. Memory and configuration output can contain private profile data. Avoid sharing terminal logs without reviewing them.
+
+In either interactive mode, type `/` and use Tab for completion. Up and Down recall earlier prompts. Try `/commands`, `/history`, `/model` or `/title NAME`. Full screen also offers a command picker and F1 keyboard help. The gateway checks permissions for native and plugin commands. Unknown commands produce an error. Piped input, prompt files and one-shot queries remain literal text.
+
+Use `-z PROMPT` for a single reply without a session line. With `chat -q PROMPT`, add `-Q` to suppress that line. Both respect Mercury's approval policy. Use `-p NAME` for an existing profile and `-m MODEL` to override the model using the configured provider. Explicit named providers require a model.
 
 ## Pick a profile
 
@@ -41,17 +86,21 @@ An explicit choice configures the shared gateway for that profile and can restar
 ## Send and resume
 
 ```sh
-mercury-cli chat "Summarize the open questions in this project."
+mercury-cli chat -q "Summarize the open questions in this project."
 printf 'Sort these items\npear\napple\n' | mercury-cli chat
+mercury-cli chat --query-file prompt.txt
+mercury-cli chat --query-file - < prompt.txt
 mercury-cli sessions --json
 mercury-cli --session "$SESSION" chat "Explain the first one."
 mercury-cli --session "$SESSION" follow
 mercury-cli --session "$SESSION" tui
 ```
 
+Explicit queries ignore unrelated piped input. Use `--query-file -` to read stdin explicitly.
+
 Set `SESSION` to the identifier from the session list or the `Session` line on standard error. A one-shot chat writes the reply to standard output and sends diagnostics to standard error. Check the exit code before using streamed output. Use `follow` to inspect a turn after disconnecting without submitting the prompt again.
 
-Run `mercury-cli chat` in an interactive terminal for line-by-line input. Use `/new` to switch to a new conversation, `/cancel` to interrupt the current turn and `/quit` to leave.
+Run `mercury-cli chat` in an interactive terminal for line-by-line input. Type `/help` for commands or `/status` for the session. Use `/new` to switch to a new conversation, `/cancel` to interrupt the current turn and `/quit` to leave.
 
 ## Full-screen controls
 

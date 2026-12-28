@@ -1,0 +1,572 @@
+//! Native interactive line editing and draft-safe asynchronous terminal output.
+use crate::bridge::SlashCommand;
+use crossterm::{
+    event::{
+        DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
+        KeyEventKind, KeyModifiers,
+    },
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode},
+};
+use futures_util::StreamExt;
+use std::{
+    io::{self, Write},
+    sync::{Mutex, OnceLock},
+};
+use tokio::sync::mpsc::UnboundedSender;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+const LIMIT: usize = 128 * 1024;
+const HISTORY_LIMIT: usize = 500;
+static DISPLAY: OnceLock<Mutex<Display>> = OnceLock::new();
+
+fn display() -> &'static Mutex<Display> {
+    DISPLAY.get_or_init(|| Mutex::new(Display::default()))
+}
+
+/// Refresh completion names from the real gateway command catalog.
+pub fn set_commands(commands: Vec<SlashCommand>) {
+    let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+    state.editor.commands = commands.into_iter().map(|command| command.name).collect();
+    state.editor.commands.sort();
+    state.editor.commands.dedup();
+    state.editor.completion = None;
+}
+
+/// Print a notification or response chunk while preserving the active draft.
+pub fn write(text: &str) -> io::Result<()> {
+    let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = io::stdout().lock();
+    if !state.active {
+        out.write_all(clean(text).as_bytes())?;
+    } else {
+        state.clear(&mut out)?;
+        state.pending.push_str(&clean(text));
+        if let Some(end) = state.pending.rfind('\n') {
+            let ready: String = state.pending.drain(..=end).collect();
+            out.write_all(ready.replace('\n', "\r\n").as_bytes())?;
+        }
+        state.draw(&mut out)?;
+    }
+    out.flush()
+}
+
+/// Clear the interactive screen using trusted terminal commands and redraw the draft.
+pub fn clear() -> io::Result<()> {
+    let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = io::stdout().lock();
+    write!(out, "\x1b[2J\x1b[H")?;
+    state.overlay = 0;
+    if state.active {
+        state.draw(&mut out)?;
+    }
+    out.flush()
+}
+
+/// Read terminal events without polling; dropping the receiver stops the task.
+/// Ctrl-C is forwarded as "\u{3}" so the caller decides whether to cancel or exit.
+pub async fn read(lines: UnboundedSender<String>) -> io::Result<()> {
+    enable_raw_mode()?;
+    let _guard = Restore;
+    execute!(io::stdout(), EnableBracketedPaste)?;
+    {
+        let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+        state.active = true;
+        if state.editor.commands.is_empty() {
+            state.editor.commands = crate::bridge::local_commands()
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+            state.editor.commands.sort();
+        }
+        state.draw(&mut io::stdout().lock())?;
+    }
+    let mut events = EventStream::new();
+    loop {
+        let event = tokio::select! {
+            _ = lines.closed() => return Ok(()),
+            event = events.next() => match event {
+                Some(event) => event?,
+                None => return Ok(()),
+            }
+        };
+        if let Some(line) = accept(event)? {
+            let quit = line == "/quit";
+            if lines.send(line).is_err() || quit {
+                return Ok(());
+            }
+        }
+    }
+}
+
+struct Restore;
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = io::stdout().lock();
+        if state.active {
+            let _ = state.clear(&mut out);
+            if !state.pending.is_empty() {
+                let _ = write!(out, "{}\r\n", state.pending);
+                state.pending.clear();
+            }
+            state.active = false;
+            state.overlay = 0;
+        }
+        let _ = execute!(out, DisableBracketedPaste);
+        let _ = out.flush();
+        let _ = disable_raw_mode();
+    }
+}
+
+fn accept(event: Event) -> io::Result<Option<String>> {
+    let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+    let action = match event {
+        Event::Key(key) if key.kind != KeyEventKind::Release => state.editor.key(key),
+        Event::Paste(text) => {
+            state.editor.insert(&text);
+            Action::Edit
+        }
+        Event::Resize(_, _) => Action::Edit,
+        _ => return Ok(None),
+    };
+    let mut out = io::stdout().lock();
+    state.clear(&mut out)?;
+    let line = match action {
+        Action::Submit => {
+            let line = state.editor.submit();
+            write!(out, "❯ {}\r\n", visible(&line))?;
+            Some(line)
+        }
+        Action::Interrupt => {
+            write!(out, "^C\r\n")?;
+            Some("\u{3}".into())
+        }
+        Action::Quit => {
+            write!(out, "\r\n")?;
+            Some("/quit".into())
+        }
+        Action::Clear => {
+            write!(out, "\x1b[2J\x1b[H")?;
+            None
+        }
+        Action::Edit => None,
+    };
+    state.draw(&mut out)?;
+    out.flush()?;
+    Ok(line)
+}
+
+#[derive(Default)]
+struct Display {
+    editor: Editor,
+    active: bool,
+    pending: String,
+    overlay: usize,
+}
+impl Display {
+    fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.overlay > 0 {
+            write!(out, "\r\x1b[2K")?;
+        }
+        if self.overlay > 1 {
+            write!(out, "\x1b[1A\r\x1b[2K")?;
+        }
+        self.overlay = 0;
+        Ok(())
+    }
+
+    fn draw(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let columns = crossterm::terminal::size().map_or(80, |(width, _)| width.max(4)) as usize;
+        if !self.pending.is_empty() {
+            write!(
+                out,
+                "{}\r\n",
+                clip(&visible(&self.pending), columns.saturating_sub(1))
+            )?;
+            self.overlay = 2;
+        } else {
+            self.overlay = 1;
+        }
+        let (draft, cursor) = self.editor.viewport(columns.saturating_sub(3));
+        write!(out, "❯ {draft}\r\x1b[{}C", cursor + 2)?;
+        out.flush()
+    }
+}
+
+#[derive(Default)]
+struct Editor {
+    text: String,
+    cursor: usize,
+    history: Vec<String>,
+    browsing: Option<usize>,
+    saved: String,
+    killed: String,
+    commands: Vec<String>,
+    completion: Option<(Vec<String>, usize)>,
+}
+enum Action {
+    Edit,
+    Submit,
+    Interrupt,
+    Quit,
+    Clear,
+}
+
+impl Editor {
+    fn insert(&mut self, input: &str) {
+        let mut input = clean(input);
+        let mut end = input.len().min(LIMIT.saturating_sub(self.text.len()));
+        while !input.is_char_boundary(end) {
+            end -= 1;
+        }
+        input.truncate(end);
+        self.text.insert_str(self.cursor, &input);
+        self.cursor += input.len();
+        self.completion = None;
+    }
+
+    fn replace(&mut self, text: String) {
+        self.text = text;
+        self.cursor = self.text.len();
+    }
+
+    fn previous(&self) -> usize {
+        self.text[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(i, _)| i)
+    }
+
+    fn next(&self) -> usize {
+        self.text[self.cursor..]
+            .graphemes(true)
+            .next()
+            .map_or(self.cursor, |g| self.cursor + g.len())
+    }
+
+    fn left_word(&mut self) {
+        while self.cursor > 0
+            && self.text[..self.cursor]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace)
+        {
+            self.cursor = self.previous();
+        }
+        while self.cursor > 0
+            && self.text[..self.cursor]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_whitespace())
+        {
+            self.cursor = self.previous();
+        }
+    }
+
+    fn right_word(&mut self) {
+        while self.cursor < self.text.len()
+            && self.text[self.cursor..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        {
+            self.cursor = self.next();
+        }
+        while self.cursor < self.text.len()
+            && self.text[self.cursor..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace())
+        {
+            self.cursor = self.next();
+        }
+    }
+
+    fn history(&mut self, down: bool) {
+        if self.history.is_empty() {
+            return;
+        }
+        let position = match self.browsing {
+            None if down => return,
+            None => {
+                self.saved = self.text.clone();
+                self.history.len() - 1
+            }
+            Some(n) if down && n + 1 == self.history.len() => {
+                self.browsing = None;
+                self.replace(self.saved.clone());
+                return;
+            }
+            Some(n) if down => n + 1,
+            Some(n) => n.saturating_sub(1),
+        };
+        self.browsing = Some(position);
+        self.replace(self.history[position].clone());
+        self.completion = None;
+    }
+
+    fn submit(&mut self) -> String {
+        let text = std::mem::take(&mut self.text);
+        if !text.trim().is_empty() && self.history.last() != Some(&text) {
+            self.history.push(text.clone());
+            if self.history.len() > HISTORY_LIMIT {
+                self.history.remove(0);
+            }
+        }
+        self.cursor = 0;
+        self.browsing = None;
+        self.completion = None;
+        self.saved.clear();
+        text
+    }
+
+    fn tab(&mut self, reverse: bool) {
+        if !self.text.starts_with('/')
+            || self.cursor != self.text.len()
+            || self.text.contains(char::is_whitespace)
+        {
+            return;
+        }
+        if let Some((choices, index)) = &mut self.completion {
+            *index = if reverse {
+                (*index + choices.len() - 1) % choices.len()
+            } else {
+                (*index + 1) % choices.len()
+            };
+            let chosen = choices[*index].clone();
+            self.replace(chosen);
+            return;
+        }
+        let choices: Vec<_> = self
+            .commands
+            .iter()
+            .filter(|name| name.starts_with(&self.text))
+            .cloned()
+            .collect();
+        if choices.len() == 1 {
+            self.replace(format!("{} ", choices[0]));
+        } else if !choices.is_empty() {
+            self.replace(choices[0].clone());
+            self.completion = Some((choices, 0));
+        }
+    }
+
+    fn control(&mut self, code: KeyCode) -> Action {
+        match code {
+            KeyCode::Char('a') | KeyCode::Home => self.cursor = 0,
+            KeyCode::Char('e') | KeyCode::End => self.cursor = self.text.len(),
+            KeyCode::Char('b') => self.cursor = self.previous(),
+            KeyCode::Char('f') => self.cursor = self.next(),
+            KeyCode::Char('p') => self.history(false),
+            KeyCode::Char('n') => self.history(true),
+            KeyCode::Char('c') => return Action::Interrupt,
+            KeyCode::Char('q') => return Action::Quit,
+            KeyCode::Char('d') if self.text.is_empty() => return Action::Quit,
+            KeyCode::Char('d') => {
+                let end = self.next();
+                self.text.drain(self.cursor..end);
+            }
+            KeyCode::Char('h') => {
+                let start = self.previous();
+                self.text.drain(start..self.cursor);
+                self.cursor = start;
+            }
+            KeyCode::Char('k') => self.killed = self.text.split_off(self.cursor),
+            KeyCode::Char('u') => {
+                self.killed = self.text.drain(..self.cursor).collect();
+                self.cursor = 0;
+            }
+            KeyCode::Char('w') => {
+                let end = self.cursor;
+                self.left_word();
+                self.killed = self.text.drain(self.cursor..end).collect();
+            }
+            KeyCode::Char('y') => self.insert(&self.killed.clone()),
+            KeyCode::Char('l') => return Action::Clear,
+            KeyCode::Left => self.left_word(),
+            KeyCode::Right => self.right_word(),
+            _ => {}
+        }
+        Action::Edit
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Action {
+        if key.code != KeyCode::Tab && key.code != KeyCode::BackTab {
+            self.completion = None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return self.control(key.code);
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Char('b') | KeyCode::Left => self.left_word(),
+                KeyCode::Char('f') | KeyCode::Right => self.right_word(),
+                KeyCode::Char('d') => {
+                    let start = self.cursor;
+                    self.right_word();
+                    self.killed = self.text.drain(start..self.cursor).collect();
+                    self.cursor = start;
+                }
+                KeyCode::Backspace => {
+                    let end = self.cursor;
+                    self.left_word();
+                    self.killed = self.text.drain(self.cursor..end).collect();
+                }
+                _ => {}
+            }
+            return Action::Edit;
+        }
+        match key.code {
+            KeyCode::Enter => return Action::Submit,
+            KeyCode::Char(ch) => self.insert(&ch.to_string()),
+            KeyCode::Left => self.cursor = self.previous(),
+            KeyCode::Right => self.cursor = self.next(),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.text.len(),
+            KeyCode::Backspace => {
+                let start = self.previous();
+                self.text.drain(start..self.cursor);
+                self.cursor = start;
+            }
+            KeyCode::Delete => {
+                let end = self.next();
+                self.text.drain(self.cursor..end);
+            }
+            KeyCode::Up => self.history(false),
+            KeyCode::Down => self.history(true),
+            KeyCode::Tab => self.tab(false),
+            KeyCode::BackTab => self.tab(true),
+            _ => {}
+        }
+        Action::Edit
+    }
+
+    fn viewport(&self, width: usize) -> (String, usize) {
+        let mut start = 0;
+        while UnicodeWidthStr::width(visible(&self.text[start..self.cursor]).as_str()) > width {
+            start += self.text[start..]
+                .graphemes(true)
+                .next()
+                .map_or(0, str::len);
+        }
+        let cursor = UnicodeWidthStr::width(visible(&self.text[start..self.cursor]).as_str());
+        (clip(&visible(&self.text[start..]), width), cursor)
+    }
+}
+
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect()
+}
+
+fn visible(text: &str) -> String {
+    text.replace('\n', "↵").replace('\t', "    ")
+}
+
+fn clip(text: &str, width: usize) -> String {
+    let mut used = 0;
+    text.graphemes(true)
+        .take_while(|part| {
+            used += UnicodeWidthStr::width(*part);
+            used <= width
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn grapheme_cursor_edits_preserve_unicode() {
+        let mut editor = Editor::default();
+        editor.insert("a👩‍🚀e\u{301}");
+        editor.key(key(KeyCode::Left));
+        editor.key(key(KeyCode::Backspace));
+        assert_eq!(editor.text, "ae\u{301}");
+        assert_eq!(editor.cursor, 1);
+        editor.key(key(KeyCode::Delete));
+        assert_eq!(editor.text, "a");
+    }
+
+    #[test]
+    fn history_restores_the_unsubmitted_draft() {
+        let mut editor = Editor::default();
+        editor.insert("first");
+        editor.submit();
+        editor.insert("second");
+        editor.submit();
+        editor.insert("draft");
+        editor.history(false);
+        assert_eq!(editor.text, "second");
+        editor.history(false);
+        assert_eq!(editor.text, "first");
+        editor.history(true);
+        assert_eq!(editor.text, "second");
+        editor.history(true);
+        assert_eq!(editor.text, "draft");
+    }
+
+    #[test]
+    fn completions_cycle_catalog_names_and_do_not_submit() {
+        let mut editor = Editor {
+            commands: vec!["/clear".into(), "/commands".into()],
+            ..Default::default()
+        };
+        editor.insert("/c");
+        editor.tab(false);
+        assert_eq!(editor.text, "/clear");
+        editor.tab(false);
+        assert_eq!(editor.text, "/commands");
+        editor.tab(true);
+        assert_eq!(editor.text, "/clear");
+    }
+
+    #[test]
+    fn kill_and_yank_shortcuts_work_in_the_middle() {
+        let mut editor = Editor::default();
+        editor.insert("one two three");
+        editor.cursor = 7;
+        editor.control(KeyCode::Char('w'));
+        assert_eq!(editor.text, "one  three");
+        editor.control(KeyCode::Char('y'));
+        assert_eq!(editor.text, "one two three");
+    }
+
+    #[test]
+    fn pasted_newlines_never_submit_or_inject_controls() {
+        let mut editor = Editor::default();
+        editor.insert("hello\nworld\x1b[2J\u{7}");
+        assert_eq!(editor.text, "hello\nworld[2J");
+        assert_eq!(editor.history.len(), 0);
+    }
+
+    #[test]
+    fn viewport_is_bounded_by_terminal_cells() {
+        let mut editor = Editor::default();
+        editor.insert("ab界👩‍🚀xyz");
+        let (text, cursor) = editor.viewport(5);
+        assert!(UnicodeWidthStr::width(text.as_str()) <= 5);
+        assert!(cursor <= 5);
+    }
+
+    #[test]
+    fn control_c_is_an_interrupt_and_control_d_only_quits_empty_input() {
+        let mut editor = Editor::default();
+        assert!(matches!(
+            editor.control(KeyCode::Char('c')),
+            Action::Interrupt
+        ));
+        assert!(matches!(editor.control(KeyCode::Char('d')), Action::Quit));
+        editor.insert("x");
+        editor.cursor = 0;
+        assert!(matches!(editor.control(KeyCode::Char('d')), Action::Edit));
+        assert!(editor.text.is_empty());
+    }
+}

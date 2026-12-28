@@ -1,0 +1,149 @@
+//! Read the same inventory in shell commands and interactive sessions.
+use crate::client::Connection;
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Copy, clap::Subcommand)]
+pub enum Listing {
+    /// List entries in the current profile.
+    List,
+}
+
+pub fn listing(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "skills" => Some(("profiles.describe", "skills")),
+        "tools" | "toolsets" => Some(("tools.list", "toolsets")),
+        "profile" => Some(("profiles.list", "profiles")),
+        "plugins" => Some(("plugins.list", "plugins")),
+        "mcp" => Some(("mcp.servers.list", "servers")),
+        "memory" => Some(("memory.notes", "entries")),
+        _ => None,
+    }
+}
+
+pub async fn inventory(connection: &Connection, name: &str) -> Result<Value> {
+    let (method, field) = listing(name).context("Unknown inventory")?;
+    let params = if name == "memory" {
+        json!({"action":"list","target":"memory"})
+    } else {
+        json!({})
+    };
+    let mut result = connection.client.request(method, params).await?;
+    let entries = result
+        .get_mut(field)
+        .context("Gateway returned an incomplete inventory")?
+        .take();
+    Ok(entries)
+}
+
+pub fn format_rows(entries: &Value) -> Result<String> {
+    let rows = entries.as_array().context("Expected a list")?;
+    if rows.is_empty() {
+        return Ok("No entries.".into());
+    }
+    let mut lines = Vec::new();
+    for entry in rows {
+        let label = entry
+            .as_str()
+            .or_else(|| {
+                ["name", "id", "key", "slug"]
+                    .iter()
+                    .find_map(|key| entry[key].as_str())
+            })
+            .unwrap_or("•");
+        let detail = ["text", "content", "description", "model"]
+            .iter()
+            .find_map(|key| entry[key].as_str())
+            .unwrap_or_default();
+        let state = if entry["enabled"] == false {
+            " (disabled)"
+        } else {
+            ""
+        };
+        lines.push(format!("{label}{state}  {detail}").trim_end().to_owned());
+    }
+    Ok(lines.join("\n"))
+}
+
+pub async fn history(connection: &Connection, id: &str) -> Result<String> {
+    let reply = connection
+        .client
+        .request("session.history", json!({"session_id":id}))
+        .await?;
+    let rows = reply["messages"].as_array().context("Invalid history")?;
+    let mut lines = Vec::new();
+    for row in rows {
+        if row["display_kind"] == "hidden" {
+            continue;
+        }
+        let label = match row["role"].as_str() {
+            Some("user") => "You",
+            Some("assistant") => "Mercury",
+            _ => continue,
+        };
+        if let Some(text) = row["text"].as_str() {
+            lines.push(format!("{label}: {text}"));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+pub async fn shell(root: &std::path::Path, name: &str, json_output: bool) -> Result<()> {
+    let connection = Connection::open(root).await?;
+    if let Some(method) = match name {
+        "doctor" => Some("setup.status"),
+        "model" => Some("setup.runtime_check"),
+        "config" => Some("config.show"),
+        "cron" => Some("cron.manage"),
+        _ => None,
+    } {
+        let params = if name == "cron" {
+            json!({"action":"list"})
+        } else {
+            json!({})
+        };
+        let result = connection.client.request(method, params).await?;
+        if json_output || name == "config" || name == "cron" {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            println!(
+                "Profile  {}",
+                crate::cli::terminal_text(result["profile"].as_str().unwrap_or("default"))
+            );
+            if name == "doctor" {
+                println!(
+                    "Provider configured  {}",
+                    result["provider_configured"] == true
+                );
+            } else {
+                println!(
+                    "Model  {}",
+                    crate::cli::terminal_text(result["model"].as_str().unwrap_or("Unconfigured"))
+                );
+            }
+        }
+        return Ok(());
+    }
+    if name == "commands" {
+        let manifest = connection
+            .client
+            .request("commands.catalog", json!({}))
+            .await?;
+        let rows = crate::bridge::catalog(&manifest);
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        } else {
+            for row in rows {
+                println!("{:22} {}", row.name, row.description);
+            }
+        }
+        return Ok(());
+    }
+    let entries = inventory(&connection, name).await?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+    } else {
+        println!("{}", crate::cli::terminal_text(&format_rows(&entries)?));
+    }
+    Ok(())
+}

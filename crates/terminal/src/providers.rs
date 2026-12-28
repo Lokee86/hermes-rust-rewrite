@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use mercury_engine::{ANTHROPIC, Config, GOOGLE_AI_STUDIO, HARYAI, MARTLLM, OPENAI, OPENROUTER};
 use std::path::Path;
 
-const PRESETS: &[(&str, &str, &str)] = &[
+pub(crate) const PRESETS: &[(&str, &str, &str)] = &[
     ("anthropic", ANTHROPIC, "ANTHROPIC_API_KEY"),
     ("openai", OPENAI, "OPENAI_API_KEY"),
     ("openrouter", OPENROUTER, "OPENROUTER_API_KEY"),

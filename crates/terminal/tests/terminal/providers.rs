@@ -76,7 +76,7 @@ async fn provider_help_and_rejected_selections_never_start_an_owner() -> Result<
     for args in [
         &["chat", "--provider", "anthropic", "--model", "m", "test"][..],
         &["--provider", "openai", "chat", "test"],
-        &["--model", "m", "chat", "test"],
+        &["--model", "m", "--session", "existing", "chat", "test"],
         &[
             "--provider",
             "configured",

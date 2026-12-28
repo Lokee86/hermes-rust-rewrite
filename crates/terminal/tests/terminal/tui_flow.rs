@@ -181,7 +181,7 @@ async fn approval_defaults_to_deny_then_deliberate_once_and_next_chat_work() -> 
     let url = tracked_fixture(seen.clone()).await?;
     let result = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut tui = Tui::start(&root, &url)?;
-        tui.text("Welcome to Mercury")?;
+        tui.text("Mercury v")?;
         tui.send("check time\r")?;
         tui.text("Approval needed")?;
         tui.text("get_current_time")?;
@@ -282,7 +282,7 @@ async fn keyboard_help_draft_navigation_and_exit_restore_the_terminal() -> Resul
     let url = fixture().await?;
     let result = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut tui = Tui::start(&root, &url)?;
-        tui.text("Welcome to Mercury")?;
+        tui.text("Mercury v")?;
         tui.send("from termXinal\x01\x05\x1b[D\x1b[D\x1b[D\x1b[D\x7f")?;
         tui.text("from terminal")?;
         tui.send("\x1bOP")?;
@@ -299,7 +299,7 @@ async fn keyboard_help_draft_navigation_and_exit_restore_the_terminal() -> Resul
             text.contains("Hello terminal") && text.contains("Ready")
         })?;
         tui.send("\x0e")?;
-        tui.text("Welcome to Mercury")?;
+        tui.text("Mercury v")?;
         tui.send("\x1b[200~first\nsecond\x1b[201~")?;
         tui.text("second")?;
         tui.send("\x1b[A\x01A")?;
@@ -323,7 +323,7 @@ async fn native_messages_stream_reaches_the_terminal() -> Result<()> {
     let url = super::providers::messages_fixture().await?;
     let result = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut tui = Tui::start(&root, &url)?;
-        tui.text("Welcome to Mercury")?;
+        tui.text("Mercury v")?;
         tui.send("check provider\r")?;
         tui.until("complete Messages response", |screen| {
             let text = screen.contents();

@@ -1,4 +1,5 @@
 //! Mercury's terminal interface. Transport ownership stays in the bridge.
+mod completion;
 mod editor;
 mod model;
 mod request_view;
@@ -46,7 +47,15 @@ pub async fn run(mut ui: Ui) -> Result<()> {
         terminal.draw(|frame| view::draw(frame, &mut app))?;
         tokio::select! {
             event = ui.events.recv(), if events_open => match event {
-                Some(event) => app.receive(event),
+                Some(event) => {
+                    app.receive(event);
+                    // Coalesce queued stream fragments into one paint. Cap work per
+                    // frame so a busy provider cannot starve input or cancellation.
+                    for _ in 1..64 {
+                        let Ok(next) = ui.events.try_recv() else { break };
+                        app.receive(next);
+                    }
+                },
                 None => {
                     app.disconnect();
                     events_open = false;
@@ -133,6 +142,17 @@ fn handle_key(
     if control {
         return control_key(key.code, app, commands);
     }
+    if composer_navigation(key, app) {
+        return false;
+    }
+    draft_key(key, app, commands)
+}
+
+fn draft_key(
+    key: KeyEvent,
+    app: &mut App,
+    commands: &tokio::sync::mpsc::UnboundedSender<Command>,
+) -> bool {
     match key.code {
         KeyCode::F(1) => app.help = true,
         KeyCode::Esc if app.busy => {
@@ -145,7 +165,7 @@ fn handle_key(
         {
             app.editor.insert("\n")
         }
-        KeyCode::Enter => submit(app, commands),
+        KeyCode::Enter => return enter(app, commands),
         KeyCode::PageUp => app.scroll_up(app.viewport_height.saturating_sub(1).max(1)),
         KeyCode::PageDown => app.scroll_down(app.viewport_height.saturating_sub(1).max(1)),
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::ALT) => {
@@ -154,6 +174,23 @@ fn handle_key(
         _ => app.editor.key(key.code),
     }
     false
+}
+
+fn composer_navigation(key: KeyEvent, app: &mut App) -> bool {
+    if key
+        .modifiers
+        .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)
+    {
+        return false;
+    }
+    if app.completion.key(key.code, &mut app.editor) {
+        return true;
+    }
+    match key.code {
+        KeyCode::Up => app.prompt_history.navigate(&mut app.editor, true),
+        KeyCode::Down => app.prompt_history.navigate(&mut app.editor, false),
+        _ => false,
+    }
 }
 
 fn request_key(
@@ -270,6 +307,27 @@ fn control_key(
     false
 }
 
+fn enter(app: &mut App, commands: &tokio::sync::mpsc::UnboundedSender<Command>) -> bool {
+    match app.editor.text.trim() {
+        "/quit" | "/exit" | "/q" => return true,
+        "/stop" | "/cancel" => {
+            if app.busy {
+                send(commands, Command::Cancel, app);
+            }
+            app.editor.clear();
+        }
+        "/status" | "/session" => {
+            app.status = app
+                .session
+                .clone()
+                .unwrap_or_else(|| "New conversation".into());
+            app.editor.clear();
+        }
+        _ => submit(app, commands),
+    }
+    false
+}
+
 fn submit(app: &mut App, commands: &tokio::sync::mpsc::UnboundedSender<Command>) {
     if app.busy || !app.connected {
         return;
@@ -283,14 +341,14 @@ fn submit(app: &mut App, commands: &tokio::sync::mpsc::UnboundedSender<Command>)
             app.help = true;
             app.editor.clear();
         }
-        "/new" => {
+        "/new" | "/clear" | "/reset" => {
             if send(commands, Command::New, app) {
                 app.new_chat();
                 app.editor.clear();
             }
         }
         _ => {
-            if send(commands, Command::Send(text.clone()), app) {
+            if send(commands, Command::interactive(text.clone()), app) {
                 app.begin(text);
                 app.editor.clear();
             }
