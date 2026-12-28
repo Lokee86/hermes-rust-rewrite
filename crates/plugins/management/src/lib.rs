@@ -101,6 +101,12 @@ impl Fetch for Https {
             .map_err(reqwest::Error::without_url)
             .with_context(|| format!("Could not read the management feed at {origin}"))?;
         ensure!(response.status().is_success(), "The management feed at {origin} answered {}", response.status().as_u16());
+        // A fragment may parse as a valid feed with no profile pins.
+        ensure!(
+            response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                && !response.headers().contains_key(reqwest::header::CONTENT_RANGE),
+            "The management feed at {origin} returned partial content"
+        );
         feed_text(response)
     }
 }

@@ -183,6 +183,22 @@ fn the_feed_client_bounds_a_response_without_a_content_length() {
 }
 
 #[test]
+fn a_partial_response_cannot_replace_the_installed_layer_even_when_it_parses() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    refresh(root, "alpha", &feed_file(root, &feed_document()), &Https).unwrap();
+    let installed = root.join(managed::REMOTE_DOCUMENT);
+    let before = fs::read(&installed).unwrap();
+    for status in ["206 Partial Content", "200 OK\r\nContent-Range: bytes 0-12/40"] {
+        let url = serve(status, r#"{"version":1}"#);
+        let source = format!("{url}?key={SECRET}");
+        let error = refresh(root, "alpha", &source, &Https).unwrap_err();
+        assert_eq!(format!("{error:#}"), format!("The management feed at {} returned partial content", managed::source_label(&url)));
+        assert_eq!(fs::read(&installed).unwrap(), before);
+    }
+}
+
+#[test]
 fn the_https_fetcher_reads_a_successful_body_and_refuses_an_error_status() {
     let body = feed_document();
     let url = serve("200 OK", Box::leak(body.clone().into_boxed_str()));
