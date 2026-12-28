@@ -12,7 +12,7 @@ Start with [first chat](first-chat.md) or [switch from Hermes](migrate-to-mercur
 
 ## About the downloads
 
-Mercury’s updater is in **Settings › About**. When enabled, automatic checks run at startup and every six hours, including scheduled prereleases if selected. The app checks the downloaded package’s SHA-256 before opening it; you finish installation. See [upgrade and recovery](local-runtime.md#upgrade-an-existing-installation).
+Mercury’s updater is in **Settings › About**. When enabled, automatic checks run at startup and every six hours. Stable installs receive stable releases only. Builds of main can also receive newer scheduled builds. When you choose **Update now**, Mercury verifies the package’s SHA-256 before starting the update. See [upgrade and recovery](local-runtime.md#upgrade-an-existing-installation).
 
 Every build comes from [the CI workflow](../.github/workflows/build.yml), which runs the test suite on all three platforms, then starts each packaged app and requires its window. Windows and macOS signing depend on the release credentials available to CI. macOS notarization also requires a notary key. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 
@@ -137,6 +137,14 @@ CLIProxyAPI reads the profile’s `.env` each time it loads settings. The `reloa
 Native clients can list the current provider and saved CLIProxyAPI endpoints with `model.options`. Pass a provider or group handle from that response to `session.create` or the session model update. Clients can also use `generation_options.provider_group` to choose a group on the selected endpoint. Provider-admin clients save a provider key with `model.save_key` (sealed in the credential store, never echoed back; the reply carries the refreshed provider row and the at-rest storage policy) and clear one with `model.disconnect`, which refuses when nothing is stored for the slug. Both writes share `provider.set`'s provider-admin gate and, for the active provider, its busy gate.
 
 Mercury saves the catalog after discovery, including group membership, model limits, and routing metadata. Startup loads it from disk. A new billing route can reuse the source catalog when it shares the proxy URL, client key, and management key. Opening the model picker or calling `model.options` refreshes a catalog after 30 seconds, with the saved list available if the refresh fails. A successful empty catalog clears the old models. When moving from Python, run discovery once to warm Mercury's credential-scoped cache. Choose **Refresh** in the model picker or pass `{"refresh":true}` to `model.options` to reload immediately.
+
+## Claude API and native model providers
+
+Choose **Providers → API keys → Claude API (paid)**. Enter your [Claude Console](https://platform.claude.com/) API key, choose **Discover models**, select an available model and save. Discovery reads the model catalog. Sending prompts uses separate API billing. Existing saved Anthropic endpoints remain available with their original keys and routing settings.
+
+For the bundled gateway, select `MERCURY_PROVIDER_KIND=claude-api`, set `MERCURY_MODEL` to your model ID and provide `ANTHROPIC_API_KEY` through your secret manager. An explicit `MERCURY_API_KEY` takes precedence. Leave `MERCURY_BASE_URL` unset. Mercury pins discovery and inference to `https://api.anthropic.com/v1`, refuses redirects and rejects subscription tokens. Native provider plugins require explicit selection and cannot be used as automatic fallback routes. Failures stay on the selected provider.
+
+Mercury recognizes the v2 manifest for [Claude Subscription DirectSDK](https://github.com/NousResearch/hermes-official-plugins/tree/main/claude-subscription-directsdk). Installation stops before loading its Python entry point or running its commands. [Anthropic's authentication rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) prohibit routing third-party requests through consumer subscription credentials. Mercury does not sign in through Claude Code, read its credentials or convert a subscription selection into a paid request.
 
 ## Command Code
 

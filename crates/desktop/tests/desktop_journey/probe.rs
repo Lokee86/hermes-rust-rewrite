@@ -90,6 +90,8 @@ impl Probe {
                         "first_delta_us": first.as_micros(),
                         "stop_us": elapsed.as_micros(),
                         "source_revision": crate::statusbar::source_revision(),
+                        "os": std::env::consts::OS,
+                        "arch": std::env::consts::ARCH,
                         "debug_assertions": cfg!(debug_assertions),
                     })
                 )

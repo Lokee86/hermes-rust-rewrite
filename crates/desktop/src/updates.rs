@@ -7,9 +7,8 @@ use iced::Task;
 use serde::{Deserialize, Serialize};
 use std::{io::Write, path::PathBuf, time::Duration};
 
-/// The Mercury repository, by ID, which a rename does not change. Download addresses carry the
-/// current name. The list includes the daily `v<version>-main.<run>` prereleases offered as updates.
-const LIST: &str = "https://api.github.com/repositories/1468454330/releases?per_page=30";
+/// The repository ID survives renames. Download addresses carry the current name.
+const RELEASE_API: &str = "https://api.github.com/repositories/1468454330/releases";
 const OWNER: &str = "https://github.com/itsflownium/";
 pub(super) const RELEASES: &str = "https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases";
 const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
@@ -102,7 +101,7 @@ fn version(text: &str) -> Option<(u64, u64, u64, u64)> {
     }
     let text = text.trim_start_matches('v').split('+').next()?;
     let (core, suffix) = text.split_once('-').map_or((text, None), |(core, suffix)| (core, Some(suffix)));
-    let build = match suffix { None => 0, Some(suffix) => suffix.strip_prefix("main.")?.parse().ok()? };
+    let build = match suffix { None => 0, Some(suffix) => suffix.strip_prefix("main.")?.parse::<std::num::NonZeroU64>().ok()?.get() };
     let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
     let found = (parts.next()??, parts.next()??, parts.next()??, build);
     parts.next().is_none().then_some(found)
@@ -127,6 +126,7 @@ struct Release {
     tag_name: String,
     #[serde(default)]
     draft: bool,
+    prerelease: bool,
     html_url: String,
     #[serde(default)]
     assets: Vec<Asset>,
@@ -153,9 +153,22 @@ fn release_root(page: &str, tag: &str) -> Option<String> {
     Some(format!("{OWNER}{repo}/releases"))
 }
 
+impl Release {
+    fn channel_version(&self, main: bool) -> Option<(u64, u64, u64, u64)> {
+        if self.draft {
+            return None;
+        }
+        let key = version(&self.tag_name)?;
+        let eligible = if key.3 == 0 { !self.prerelease } else { main };
+        eligible.then_some(key)
+    }
+}
+
 fn newer(release: Release, current: &str, wanted: &str) -> Option<Update> {
     let root = release_root(&release.html_url, &release.tag_name)?;
-    if version(&release.tag_name)? <= version(current)? {
+    let current_version = version(current)?;
+    let release_version = release.channel_version(current_version.3 > 0)?;
+    if release_version <= current_version {
         return None;
     }
     let legacy = wanted.strip_prefix("Mercury-").map(|suffix| format!("Hermes-{suffix}"));
@@ -173,8 +186,12 @@ fn client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder().user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(60)).build()
 }
 
-async fn check() -> Result<Option<Update>, String> {
-    let response = client().map_err(|e| e.to_string())?.get(LIST).header("accept", "application/vnd.github+json").send().await
+async fn check(api: &str, current: String) -> Result<Option<Update>, String> {
+    let current = current.as_str();
+    // Scheduled builds can fill the entire first page between stable releases.
+    let main = version(current).is_some_and(|key| key.3 > 0);
+    let path = if main { "?per_page=30" } else { "/latest" };
+    let response = client().map_err(|e| e.to_string())?.get(format!("{api}{path}")).header("accept", "application/vnd.github+json").send().await
         .map_err(|_| tr("Could not reach GitHub to look for updates.").to_owned())?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
@@ -182,13 +199,21 @@ async fn check() -> Result<Option<Update>, String> {
     if !response.status().is_success() {
         return Err(crate::tr_format!("GitHub answered {} when asked for updates.", "检查更新时 GitHub 返回了 {}。", "檢查更新時 GitHub 傳回了 {}。", response.status()));
     }
-    let releases: Vec<Release> = response.json().await.map_err(|_| tr("The release information could not be read.").to_owned())?;
-    Ok(newest(releases).and_then(|release| newer(release, &current(), asset_name().unwrap_or_default())))
+    let candidate = if main {
+        response.json::<Vec<Release>>().await.map(|list| newest(list, current))
+    } else {
+        response.json::<Release>().await.map(Some)
+    }.map_err(|_| tr("The release information could not be read.").to_owned())?;
+    Ok(candidate.and_then(|release| newer(release, current, asset_name().unwrap_or_default())))
 }
 
-/// The newest published release, by version and then build.
-fn newest(releases: Vec<Release>) -> Option<Release> {
-    releases.into_iter().filter(|release| !release.draft).filter_map(|release| Some((version(&release.tag_name)?, release))).max_by_key(|(key, _)| *key).map(|(_, release)| release)
+/// The newest published release on this build's channel, by version and then build. A release
+/// install is offered releases only; a build of main also follows the scheduled `-main.<run>`
+/// builds.
+fn newest(releases: Vec<Release>, current: &str) -> Option<Release> {
+    let main = version(current)?.3 > 0;
+    releases.into_iter().filter_map(|release| Some((release.channel_version(main)?, release)))
+        .max_by_key(|(key, _)| *key).map(|(_, release)| release)
 }
 
 /// Where downloaded updates are saved: the person's Downloads folder, else their home folder.
@@ -638,11 +663,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
         Action::Check if !state.busy => {
             (state.busy, state.note) = (true, None);
-            return Task::perform(check(), |result| Message::Updates(Action::Checked(true, result)));
+            return Task::perform(check(RELEASE_API, current()), |result| Message::Updates(Action::Checked(true, result)));
         }
         Action::Recheck if state.at_startup && !state.busy && state.saved.is_none() => {
             state.busy = true;
-            return Task::perform(check(), |result| Message::Updates(Action::Checked(false, result)));
+            return Task::perform(check(RELEASE_API, current()), |result| Message::Updates(Action::Checked(false, result)));
         }
         Action::Checked(asked, result) => apply_check(app, asked, result),
         Action::Download if !state.busy => {
@@ -1044,7 +1069,7 @@ mod tests {
     }
 
     fn release(tag: &str, digest: &str, url: &str) -> Release {
-        serde_json::from_value(serde_json::json!({"tag_name":tag,"html_url":format!("{RELEASES}/tag/{tag}"),"assets":[
+        serde_json::from_value(serde_json::json!({"tag_name":tag,"prerelease":tag.contains("-main."),"html_url":format!("{RELEASES}/tag/{tag}"),"assets":[
             {"name":"Mercury-macOS.dmg","browser_download_url":url,"digest":digest}]})).unwrap()
     }
 
@@ -1137,13 +1162,73 @@ mod tests {
         assert!(version("v0.2.0-main.1") > version("v0.2.0"));
         assert!(version("v0.3.0") > version("v0.2.0-main.900"));
         assert_eq!((version("v0.3.0-rc.1"), version("linux-v0.2.0")), (None, None));
-        let mut draft = at("v9.0.0"); draft.draft = true;
-        let pick = newest(vec![at("v0.2.0"), at("v0.2.0-main.58"), at("v0.3.0-rc.1"), draft, at("v0.2.0-main.57"), at("linux-v0.2.0")]).unwrap();
+        let releases = || {
+            let mut draft = at("v9.0.0"); draft.draft = true;
+            vec![at("v0.2.0"), at("v0.2.0-main.58"), at("v0.3.0-rc.1"), draft, at("v0.2.0-main.57"), at("linux-v0.2.0")]
+        };
+        let pick = newest(releases(), "0.2.0-main.57").unwrap();
         assert_eq!(pick.tag_name, "v0.2.0-main.58");
         let found = newer(pick, "0.2.0-main.57", "Mercury-macOS.dmg").unwrap();
         assert_eq!((found.version.as_str(), found.url.is_empty()), ("0.2.0-main.58", false));
         assert!(newer(at("v0.2.0-main.57"), "0.2.0-main.57", "Mercury-macOS.dmg").is_none(), "the build already installed");
-        assert!(newer(at("v0.2.0-main.3"), "0.2.0", "Mercury-macOS.dmg").is_some(), "a release install takes later merges");
+        let release = newest(releases(), "0.2.0").unwrap();
+        assert_eq!(release.tag_name, "v0.2.0", "a release install stays on releases");
+        assert!(newest(vec![at("v0.2.0-main.58")], "0.2.0").is_none(), "a release install is not offered a main build");
+        assert!(newer(at("v0.2.0-main.3"), "0.2.0", "Mercury-macOS.dmg").is_none(), "a release install never takes a main build");
+        assert!(newer(at("v0.3.0"), "0.2.0-main.57", "Mercury-macOS.dmg").is_some(), "a main build takes a later release");
+    }
+
+    #[test]
+    fn stable_tags_must_be_published_and_main_runs_must_be_positive() {
+        let at = |tag| release(tag, "", "");
+        for bad in ["v1.2.3-main.0", "v1.2.3-main.000"] {
+            assert_eq!(version(bad), None);
+        }
+        for current in ["0.2.0", "0.2.0-main.58"] {
+            let mut preview = at("v0.4.0");
+            preview.prerelease = true;
+            let mut draft = at("v0.5.0");
+            draft.draft = true;
+            assert!(newer(draft, current, "").is_none());
+            assert!(newer(preview, current, "").is_none());
+            let mut preview = at("v0.4.0");
+            preview.prerelease = true;
+            let pick = newest(vec![preview, at("v0.3.0"), at("v0.6.0-main.0")], current).unwrap();
+            assert_eq!(pick.tag_name, "v0.3.0");
+        }
+        let mut mislabeled = at("v0.3.0-main.1");
+        mislabeled.prerelease = false;
+        assert!(newer(mislabeled, "0.2.0", "").is_none());
+        assert!(newer(at("v0.3.0"), "0.2.0", "").is_some());
+    }
+
+    #[tokio::test]
+    async fn stable_install_finds_the_release_beyond_a_page_of_scheduled_builds() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/releases", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let published = |tag: &str, prerelease| serde_json::json!({
+                "tag_name": tag, "html_url": format!("{RELEASES}/tag/{tag}"), "prerelease": prerelease
+            });
+            let builds: Vec<_> = (1..=30).map(|run| published(&format!("v0.3.0-main.{run}"), true)).collect();
+            for (path, body) in [
+                ("/latest", published("v0.3.0", false)),
+                ("?per_page=30", serde_json::json!(builds)),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                assert_eq!(lines.next().unwrap().unwrap(), format!("GET /releases{path} HTTP/1.1"));
+                for line in lines {
+                    if line.unwrap().is_empty() { break; }
+                }
+                let body = body.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        assert_eq!(check(&api, "0.2.0".into()).await.unwrap().unwrap().version, "0.3.0");
+        assert_eq!(check(&api, "0.3.0-main.1".into()).await.unwrap().unwrap().version, "0.3.0-main.30");
+        server.join().unwrap();
     }
 
     /// A published file is fetched, checked against its SHA-256 and kept; a file that does not match

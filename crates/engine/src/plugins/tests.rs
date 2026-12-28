@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn model_provider_manifest_is_inspected_before_python_installation() {
+    let root = tempfile::tempdir().unwrap();
+    let yaml = "name: claude-subscription-directsdk-experimental\nkind: model-provider\nmanifest_version: 2\nversion: 0.5.12\nexternal_dependencies: [never-run]\n";
+    fs::write(root.path().join("plugin.yaml"), yaml).unwrap();
+    fs::write(root.path().join("__init__.py"), "raise RuntimeError").unwrap();
+    let header = crate::model_provider::Manifest::discover(yaml).unwrap().unwrap();
+    assert_eq!(header.version, "0.5.12");
+    assert_eq!(header.name, "claude-subscription-directsdk-experimental");
+    let error = read_package(root.path()).err().unwrap().to_string();
+    assert_eq!(error, crate::model_provider::DIRECTSDK_NOTICE);
+    assert!(crate::model_provider::Manifest::discover(&yaml.replace("version: 2", "version: 3")).is_err());
+    assert!(crate::model_provider::Manifest::discover("kind: exclusive\n").unwrap().is_none());
+}
+
+#[test]
 fn a_package_the_host_cannot_receive_fails_the_install() {
     let dir = tempfile::tempdir().unwrap();
     assert!(install_python_dependencies(dir.path(), &["invalid\0package".into()]).is_err());

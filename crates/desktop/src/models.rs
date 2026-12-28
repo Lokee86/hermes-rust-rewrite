@@ -70,6 +70,7 @@ impl std::fmt::Debug for Action {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Preset {
+    Plugin(mercury_engine::model_provider::PluginId),
     Nous,
     OpenRouter,
     OpenAi,
@@ -90,6 +91,7 @@ pub(super) enum Preset {
 impl Preset {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Plugin(id) => id.provider().name,
             Self::Nous => "Nous Portal",
             Self::OpenRouter => "OpenRouter",
             Self::OpenAi => "OpenAI",
@@ -113,11 +115,21 @@ impl Preset {
         match self {
             Self::Nous => settings::View::Accounts,
             Self::Custom | Self::Ollama | Self::LmStudio | Self::LlamaCpp | Self::Vllm | Self::CliProxyApi => settings::View::CustomEndpoints,
-            Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::GoogleAiStudio | Self::MartLlm | Self::HaryAi | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
+            Self::Plugin(_) | Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::GoogleAiStudio | Self::MartLlm | Self::HaryAi | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
+        }
+    }
+    fn kind(self) -> ProviderKind {
+        match self {
+            Self::Plugin(id) => ProviderKind::Plugin(id),
+            Self::CliProxyApi => ProviderKind::CliProxyApi,
+            Self::OpenCodeGo => ProviderKind::OpenCodeGo,
+            Self::CommandCode => ProviderKind::CommandCode,
+            _ => ProviderKind::Auto,
         }
     }
     fn base(self) -> &'static str {
         match self {
+            Self::Plugin(id) => id.provider().base_url,
             Self::Nous => portal::INFERENCE,
             Self::OpenRouter => mercury_engine::OPENROUTER,
             Self::OpenAi => mercury_engine::OPENAI,
@@ -1238,12 +1250,7 @@ impl Mercury {
                 self.settings_view = preset.page();
                 self.screen = Screen::Provider;
                 self.config = Config {
-                    kind: match preset {
-                        Preset::CliProxyApi => ProviderKind::CliProxyApi,
-                        Preset::OpenCodeGo => ProviderKind::OpenCodeGo,
-                        Preset::CommandCode => ProviderKind::CommandCode,
-                        _ => ProviderKind::Auto,
-                    },
+                    kind: preset.kind(),
                     commandcode_env_zdr: None,
                     cliproxyapi: None,
                     base_url: preset.base().into(),
@@ -1971,6 +1978,9 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
     content.into()
 }
 pub(super) fn builtin_api_key_provider(kind: ProviderKind, base_url: &str) -> Option<&'static str> {
+    if let ProviderKind::Plugin(id) = kind {
+        return Some(id.provider().name);
+    }
     if kind == ProviderKind::OpenCodeGo {
         return Some("OpenCode Go");
     }
@@ -2903,6 +2913,37 @@ mod tests {
             assert_eq!(pick(&mut app, "unlisted", None), "seed");
             assert_eq!(pick(&mut app, portal::AUTO_MODEL, Some("team")), "seed", "Auto has no group");
             assert_eq!(pick(&mut app, portal::AUTO_MODEL, None), portal::AUTO_MODEL);
+        });
+    }
+
+    #[test]
+    fn model_provider_preset_requires_an_explicit_key_and_model() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            mercury_gateway::register_model_providers().unwrap();
+            let id = mercury_engine::model_provider::PluginId::lookup("claude-api").unwrap();
+            let (mut app, _) = crate::Mercury::new();
+            app.config.api_key = "other-provider".into();
+            let _ = app.update(Message::Models(Action::Preset(Preset::Plugin(id))));
+            assert_eq!(app.config.kind, ProviderKind::Plugin(id));
+            assert_eq!(app.config.base_url, mercury_engine::ANTHROPIC);
+            assert_eq!(app.models.endpoint_name, "Claude API (paid)");
+            assert!(app.config.api_key.is_empty());
+            assert!(app.config.model.is_empty());
+            assert_eq!(app.settings_view, settings::View::ApiKeys);
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            app.config.model = "claude-fixture".into();
+            app.config.api_key = "sk-ant-api03-fixture".into();
+            let old = Config { kind: ProviderKind::Auto, api_key: "old-key".into(), ..app.config.clone() };
+            let legacy = vault.save(None, "Anthropic", &old).unwrap();
+            let saved = vault.save(None, "Claude API", &app.config).unwrap();
+            let endpoints = vault.list().unwrap();
+            let mut restored = Config { api_key: String::new(), ..app.config.clone() };
+            let profile = restore_endpoint(&vault, &endpoints, &mut restored, Some(&legacy.id)).unwrap().unwrap();
+            assert_eq!(profile.id, saved.id);
+            assert_eq!(restored.api_key, "sk-ant-api03-fixture");
+            assert_eq!(restored.kind, ProviderKind::Plugin(id));
+            assert_eq!(vault.config(&legacy.id).unwrap().api_key, "old-key");
         });
     }
 

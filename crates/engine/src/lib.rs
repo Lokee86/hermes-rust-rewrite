@@ -79,6 +79,7 @@ mod context;
 mod turn_compaction;
 use turn_compaction::TurnCompaction;
 mod turn_controls;
+pub mod model_provider;
 pub mod models;
 pub mod credentials;
 pub mod secret;
@@ -475,7 +476,8 @@ impl Session {
         self.turn_with_options(config,models::GenerationOptions::default(),prompt,attachments,events,cancel).await
     }
     pub async fn turn_with_options(&mut self, config:Config, options:models::GenerationOptions, prompt:String, attachments:Vec<Attachment>, events:Sender<Event>, cancel:CancellationToken)->Result<()> {
-        self.execute(config, options, prompt, attachments, events, cancel, true, TurnControls::default()).await
+        // Keep the full execution future off callers’ stacks through the nested turn adapters.
+        Box::pin(self.execute(config, options, prompt, attachments, events, cancel, true, TurnControls::default())).await
     }
 
     /// The gateway commits the terminal snapshot and admission receipt together.

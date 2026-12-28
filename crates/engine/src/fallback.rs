@@ -511,6 +511,7 @@ impl Chain {
         options: GenerationOptions,
         routes: Vec<FallbackProvider>,
     ) -> Self {
+        let routes = if primary.kind.is_plugin() { Vec::new() } else { routes };
         Self {
             primary,
             options,
@@ -649,6 +650,10 @@ impl Chain {
                 continue;
             };
             let (mut config, named_group, native) = (resolved.config, resolved.group, resolved.native);
+            if config.kind.is_plugin() {
+                self.skipped.push(format!("{label}: select this provider explicitly"));
+                continue;
+            }
             let proxy = config.kind == ProviderKind::CliProxyApi;
             if !proxy && (route.api_mode.is_some() || route.provider_group.is_some() || route.base_url.is_some()) {
                 self.skipped.push(format!("{label}: proxy-only options on non-proxy route"));

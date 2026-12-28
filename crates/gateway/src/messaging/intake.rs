@@ -53,6 +53,7 @@ pub struct Preparation {
 pub enum PreparationPurpose {
     Body,
     Media,
+    SpokenAddressing,
     ProtectedContent,
     Context,
     Burst,
@@ -165,11 +166,14 @@ impl Ingress {
                 let advance = scope.scoped_advance(advance)?;
                 let mut candidates = Vec::with_capacity(items.len());
                 for item in items {
-                    let decision = scope.route_candidate(
-                        &state.policy,
-                        &item.event,
-                        item.preparation.is_some(),
-                    )?;
+                    let decision = match &item.preparation {
+                        Some(preparation) => scope.route_preparation(
+                            &state.policy,
+                            &item.event,
+                            &preparation.purpose,
+                        )?,
+                        None => scope.route_candidate(&state.policy, &item.event, false)?,
+                    };
                     let declared = item.preparation.as_ref().and_then(|p| p.protection.as_deref());
                     let mut candidate = scope.intake_candidate(&state.policy, item.event, decision, declared)?;
                     if let Some(preparation) = &item.preparation
@@ -249,9 +253,10 @@ impl Ingress {
                                    WHERE r.connection=?2 AND r.id=?3 AND r.session IS NULL AND r.blocked=0
                                      AND owner.session IS NULL AND owner.blocked=0)
                                AND event IN (SELECT event FROM messaging_preparation
-                                   WHERE connection=?2 AND purpose=?5 AND finished IS NULL)",
+                                   WHERE connection=?2 AND purpose IN (?5,?6) AND finished IS NULL)",
                             params![serde_json::to_string(&Disposition::Expired)?, connection, route.id,
-                                event.sender.id, serde_json::to_string(&PreparationPurpose::Media)?],
+                                event.sender.id, serde_json::to_string(&PreparationPurpose::Media)?,
+                                serde_json::to_string(&PreparationPurpose::SpokenAddressing)?],
                         )?;
                         if count == 0 { Disposition::Unsupported } else { Disposition::Coalesced }
                     }
@@ -326,6 +331,25 @@ impl Ingress {
         Ok(false)
     }
 
+    fn route_preparation(
+        &self,
+        policy: &AccessPolicy,
+        event: &InboundEvent,
+        purpose: &PreparationPurpose,
+    ) -> Result<Result<store::Route, Disposition>, GatewayError> {
+        if matches!(purpose, PreparationPurpose::SpokenAddressing)
+            && !event.mentioned
+            && policy.room_policy(&event.room).is_some_and(|room| {
+                room.mention_required && !room.spoken_addressing.is_empty()
+            })
+        {
+            let mut addressed = event.clone();
+            addressed.mentioned = true;
+            return self.route_candidate(policy, &addressed, true);
+        }
+        self.route_candidate(policy, event, true)
+    }
+
     fn allows_preparation(
         &self,
         state: &State,
@@ -337,7 +361,7 @@ impl Ingress {
             return self.quote_preparation_allowed(state, event, route, source);
         }
         Ok(self
-            .route_candidate(&state.policy, event, true)?
+            .route_preparation(&state.policy, event, purpose)?
             .is_ok_and(|current| current.id == route)
             && self.thread_source_allowed(state, &event.room, &event.sender, &event.id)?)
     }
@@ -389,6 +413,11 @@ impl Ingress {
                 let mut event = staged.event.ok_or(GatewayError::Invalid)?;
                 if !scope.thread_source_allowed(state, &event.room, &event.sender, &event_id)? {
                     return Err(GatewayError::Forbidden);
+                }
+                if staged.purpose == PreparationPurpose::SpokenAddressing
+                    && scope.spoken_addressed(state, &super::MediaSource::from(&event))?
+                {
+                    event.mentioned = true;
                 }
                 let expired = staged.expires_ms <= chrono::Utc::now().timestamp_millis();
                 if !expired {

@@ -5489,6 +5489,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-claude-api-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "mercury-engine",
+]
+
+[[package]]
 name = "mercury-cliproxyapi-launcher"
 version = "0.5.0"
 dependencies = [
@@ -5710,6 +5718,7 @@ dependencies = [
  "ring",
  "rusqlite",
  "rustix 1.1.6",
+ "same-file",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5733,6 +5742,7 @@ dependencies = [
  "futures-util",
  "mercury-a2a-plugin",
  "mercury-acp-plugin",
+ "mercury-claude-api-plugin",
  "mercury-codex-runtime-plugin",
  "mercury-computer-use-plugin",
  "mercury-discord-plugin",

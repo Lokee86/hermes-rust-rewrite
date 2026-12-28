@@ -240,6 +240,7 @@ fn toggling_a_folder_folds_it_and_toggling_again_unfolds_it() {
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    mercury_gateway::register_model_providers()?;
     if let Some(code) = mercury_gateway::owner::dispatch_role() { std::process::exit(code); }
     // Owner processes must reach their entry point before Iced creates a window.
     let command = std::env::args_os().nth(1);
@@ -1395,6 +1396,15 @@ impl Mercury {
         };
         self.update(Message::Appearance(zoom))
     }
+    fn focus_composer_shortcut(&mut self, event: &keyboard::Event) -> Task<Message> {
+        if self.screen != Screen::Chat || self.layout_menu || self.attach_menu { return Task::none(); }
+        if let keyboard::Event::KeyPressed { key: keyboard::Key::Character(character), modifiers, .. } = event
+            && character.as_str() == "/" && modifiers.is_empty() {
+            self.composer.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new("/".into()))));
+            if let Err(error) = self.save_draft() { self.error(error); }
+        }
+        widget::operation::focus(COMPOSER_ID)
+    }
     fn dispatch_keyboard(&mut self, event: keyboard::Event, status: iced::event::Status, window: iced::window::Id) -> Task<Message> {
         self.modifiers = match &event { keyboard::Event::KeyPressed { modifiers, .. } | keyboard::Event::KeyReleased { modifiers, .. } | keyboard::Event::ModifiersChanged(modifiers) => *modifiers };
         if self.shortcuts.is_capturing() { return self.shortcuts.update(shortcuts::Message::Capture(event)).map(Message::Shortcuts); }
@@ -1428,6 +1438,8 @@ impl Mercury {
                 Action::Files => self.update(Message::Navigate(Screen::Files)),
                 Action::Terminal => self.update(Message::Navigate(Screen::Terminal)),
                 Action::NewTerminal => self.palette_command(commands::Command::NewTerminal),
+                Action::ApprovePending => self.answer_pending_approval(true, window, &event),
+                Action::DenyPending => self.answer_pending_approval(false, window, &event),
                 Action::ToggleStatusbar=>self.update(Message::Statusbar(statusbar::Action::ToggleVisible)),
                 Action::Hud=>self.update(Message::Hud(hud::Action::Toggle)),
             Action::FlipPanes => self.update(Message::FlipPanes),
@@ -1436,15 +1448,7 @@ impl Mercury {
                 Action::PinSession => self.current.as_ref().map(|current| current.id.clone()).map(|id| self.update(Message::TogglePin(id))).unwrap_or_else(Task::none),
                 Action::ArchiveSession | Action::UndoArchive => archive_undo::shortcut(self, action),
                 Action::SearchSessions => { self.sidebar_open = true; self.chat_search = true; widget::operation::focus("mercury-session-search") }
-                Action::FocusComposer => {
-                    if self.screen != Screen::Chat || self.layout_menu || self.attach_menu { return Task::none(); }
-                    if let keyboard::Event::KeyPressed { key: keyboard::Key::Character(character), modifiers, .. } = &event
-                        && character.as_str() == "/" && modifiers.is_empty() {
-                        self.composer.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new("/".into()))));
-                        if let Err(error) = self.save_draft() { self.error(error); }
-                    }
-                    widget::operation::focus(COMPOSER_ID)
-                }
+                Action::FocusComposer => self.focus_composer_shortcut(&event),
             };
         }
         if let Some(task) = self.dispatch_escape(&event, status, window) { return task; }

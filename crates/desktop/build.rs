@@ -14,7 +14,7 @@ fn main() {
     for (key, legacy) in [
         ("MERCURY_BUILD", "HERMES_BUILD"),
         ("MERCURY_DESKTOP_VERSION", "HERMES_DESKTOP_VERSION"),
-        ("MERCURY_DESKTOP_SOURCE_REVISION", "HERMES_DESKTOP_SOURCE_REVISION"),
+        revision::SOURCE_REVISION_KEYS,
     ] {
         println!("cargo:rerun-if-env-changed={key}");
         println!("cargo:rerun-if-env-changed={legacy}");
@@ -27,10 +27,13 @@ fn main() {
             assert!(value.parse::<u64>().is_ok(), "Invalid {key}");
         }
         println!("cargo:rustc-env={key}={value}");
-        if key == "MERCURY_DESKTOP_SOURCE_REVISION" {
+        if key == revision::SOURCE_REVISION_KEYS.0 {
             return;
         }
     }
+    // Absolute Git paths below can still be valid in the last worktree that used
+    // this target directory. Recompute them when Cargo switches checkouts.
+    println!("cargo:rerun-if-env-changed=MERCURY_DESKTOP_BUILD_ROOT");
     let Some(root) = env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .and_then(|path| path.ancestors().nth(2).map(|path| path.to_owned()))

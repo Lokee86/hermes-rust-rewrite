@@ -110,6 +110,14 @@ pub(super) async fn stage(
     if !matches {
         return intake::refuse(ingress, incoming.event, Disposition::Conflict, advance).await;
     }
+    let purpose = if !incoming.event.mentioned
+        && matches!(incoming.files.as_slice(), [file] if file.voice && file.size.is_some())
+        && ingress.spoken_addressing_required(&incoming.event.room)?
+    {
+        PreparationPurpose::SpokenAddressing
+    } else {
+        PreparationPurpose::Media
+    };
     let token = db(storage::key("telegram-media", &incoming.event.id))?;
     // Handoffs pin their whole envelope. A provider retry can bring the same
     // event with a new checkpoint, so only that event's identity stays fixed.
@@ -124,7 +132,7 @@ pub(super) async fn stage(
                 event: incoming.event,
                 preparation: Some(Preparation {
                     token,
-                    purpose: PreparationPurpose::Media,
+                    purpose,
                     expires_ms,
                     protection: None,
                 }),
@@ -233,7 +241,7 @@ pub(super) async fn resume(connection: &Connection, ingress: &Ingress, cancel: &
             result = ingress.pending_preparations() => {
                 if let Ok(items) = result {
                     for item in items {
-                        if item.preparation.purpose == PreparationPurpose::Media {
+                        if matches!(item.preparation.purpose, PreparationPurpose::Media | PreparationPurpose::SpokenAddressing) {
                             tokio::select! {
                                 _ = cancel.cancelled() => return,
                                 _ = hydrate(connection, ingress, item, cancel) => {}
@@ -248,6 +256,33 @@ pub(super) async fn resume(connection: &Connection, ingress: &Ingress, cancel: &
             _ = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
     }
+}
+
+fn preparation_files(
+    ingress: &Ingress,
+    id: &str,
+    album: Vec<(String, String)>,
+    message: &mut Message,
+) -> Result<Vec<File>, GatewayError> {
+    let mut files: Vec<File> = Vec::new();
+    if album.is_empty() {
+        let manifest = ingress.checked(true, |_| db(ingress.storage().read(|conn| {
+            Ok(conn.query_row("SELECT files FROM messaging_telegram_media WHERE connection=?1 AND event=?2",
+                params![ingress.connection_name(),id], |r| r.get::<_, String>(0)).optional()?)
+        })))?.ok_or(GatewayError::Invalid)?;
+        files = serde_json::from_str(&manifest).map_err(|_| GatewayError::Invalid)?;
+    } else {
+        message.text.clear();
+        for (caption, manifest) in album {
+            if !caption.is_empty() {
+                append(message, &caption);
+            }
+            files.extend(
+                serde_json::from_str::<Vec<File>>(&manifest).map_err(|_| GatewayError::Invalid)?,
+            );
+        }
+    }
+    Ok(files)
 }
 
 async fn hydrate(
@@ -273,29 +308,22 @@ async fn hydrate(
         close_album(ingress, &id)?
     };
     let Some(album) = album else { return Ok(()) };
-    let mut files: Vec<File> = Vec::new();
-    if album.is_empty() {
-        let manifest = ingress.checked(true, |_| db(ingress.storage().read(|conn| {
-            Ok(conn.query_row("SELECT files FROM messaging_telegram_media WHERE connection=?1 AND event=?2",
-                params![ingress.connection_name(),id], |r| r.get::<_, String>(0)).optional()?)
-        })))?.ok_or(GatewayError::Invalid)?;
-        files = serde_json::from_str(&manifest).map_err(|_| GatewayError::Invalid)?;
-    } else {
-        message.text.clear();
-        for (caption, manifest) in album {
-            if !caption.is_empty() {
-                append(&mut message, &caption);
-            }
-            files.extend(
-                serde_json::from_str::<Vec<File>>(&manifest).map_err(|_| GatewayError::Invalid)?,
-            );
-        }
-    }
+    let files = preparation_files(ingress, &id, album, &mut message)?;
     let limit = if connection.settings.local_files.is_some() {
         MAX_ADAPTER_FILE
     } else {
         CLOUD_DOWNLOAD
     };
+    if item.preparation.purpose == PreparationPurpose::SpokenAddressing {
+        if let [file] = files.as_slice()
+            && file.voice && file.size.is_some()
+            && let Some(text) = check_spoken_addressing(connection, ingress, &source, file, limit.min(MAX_ADAPTER_INPUT_BYTES), cancel).await?
+        {
+            append(&mut message, &format!("Telegram voice note: {text}"));
+        }
+        ingress.complete_preparation(id, token, message).await?;
+        return Ok(());
+    }
     let mut budget = MAX_ADAPTER_INPUT_BYTES;
     for file in &files {
         ingress
@@ -386,6 +414,49 @@ async fn receive(
             .stage_attachment(grant, open)
             .await
             .map(PreparedAudio::Attachment)
+    }
+}
+
+async fn check_spoken_addressing(
+    connection: &Connection,
+    ingress: &Ingress,
+    source: &MediaSource,
+    file: &File,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, GatewayError> {
+    let manifest = AttachmentManifest {
+        name: file.name.clone(),
+        size: file.size,
+        sha256: None,
+    };
+    let grant = match ingress
+        .authorize_adapter_media(
+            source.clone(),
+            manifest,
+            MediaPurpose::SpokenAddressing,
+            MEDIA_GRANT,
+            limit,
+        )
+        .await
+    {
+        Ok(grant) => grant,
+        Err(GatewayError::Forbidden) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let open = || open_file(connection, file, cancel);
+    match ingress
+        .check_spoken_addressing_audio(
+            grant,
+            record_voice,
+            open,
+            mercury_gateway_core::messaging::voice_codec::decode_voice_note,
+        )
+        .await
+    {
+        Ok(text) => Ok(text),
+        Err(GatewayError::Invalid | GatewayError::Unsupported) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
