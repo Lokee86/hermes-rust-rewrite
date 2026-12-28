@@ -405,7 +405,9 @@ The reviewed plan binds both `config.yaml` and legacy `gateway.json` to their
 original bytes. Changing a private binding value after review requires a new
 preview even if its redacted field summary stays the same.
 For each catalog package, the preview and pending report flag conflicting
-`account_id`, `app_id`, `domain` and `home_channel` settings by field name.
+`account_id`, `app_id`, `domain`, `home_channel`, `dm_policy`, `group_policy`,
+`allowed_users` and `group_allowed_users` settings by field name. Allowlist
+comparisons ignore ordering and duplicates. Reports omit member identifiers.
 If the destination's catalog withdrawal record is unreadable or its installation
 index lists that package twice, the report asks for repair before review.
 A new profile without an update record uses the bundled catalog. The import
