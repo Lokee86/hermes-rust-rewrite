@@ -297,6 +297,27 @@ async fn hydrate(
         CLOUD_DOWNLOAD
     };
     let mut budget = MAX_ADAPTER_INPUT_BYTES;
+    if !item.event.mentioned && ingress.spoken_addressing_required(&item.event.room).await? {
+        let mut addressed = false;
+        for file in &files {
+            if file.voice && file.size.is_some() {
+                ingress
+                    .authorize_preparation(id.clone(), token.clone())
+                    .await?;
+                let max_file = limit.min(budget);
+                if check_spoken_addressing(connection, ingress, &source, file, max_file, cancel).await? {
+                    addressed = true;
+                    break;
+                }
+            }
+        }
+        if !addressed {
+            ingress
+                .complete_preparation(id.clone(), token.clone(), message.clone())
+                .await?;
+            return Ok(());
+        }
+    }
     for file in &files {
         ingress
             .authorize_preparation(id.clone(), token.clone())
@@ -386,6 +407,49 @@ async fn receive(
             .stage_attachment(grant, open)
             .await
             .map(PreparedAudio::Attachment)
+    }
+}
+
+async fn check_spoken_addressing(
+    connection: &Connection,
+    ingress: &Ingress,
+    source: &MediaSource,
+    file: &File,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<bool, GatewayError> {
+    let manifest = AttachmentManifest {
+        name: file.name.clone(),
+        size: file.size,
+        sha256: None,
+    };
+    let grant = match ingress
+        .authorize_adapter_media(
+            source.clone(),
+            manifest,
+            MediaPurpose::SpokenAddressing,
+            MEDIA_GRANT,
+            limit,
+        )
+        .await
+    {
+        Ok(grant) => grant,
+        Err(GatewayError::Forbidden) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let open = || open_file(connection, file, cancel);
+    match ingress
+        .check_spoken_addressing_audio(
+            grant,
+            open,
+            mercury_gateway_core::messaging::voice_codec::decode_voice_note,
+        )
+        .await
+    {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(GatewayError::Invalid | GatewayError::Unsupported) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

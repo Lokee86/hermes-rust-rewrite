@@ -501,6 +501,99 @@ async fn voice_note_uses_profile_speech_in_both_directions_and_sends_ogg_opus() 
     gateway.shutdown().await.unwrap();
 }
 
+struct WakeSpeech(&'static str);
+
+impl AudioService for WakeSpeech {
+    fn transcribe<'a>(
+        &'a self,
+        _: &'a std::path::Path,
+        wav: &'a [u8],
+    ) -> AdapterFuture<'a, Result<String, GatewayError>> {
+        Box::pin(async move {
+            assert!(wav.starts_with(b"RIFF"));
+            Ok(self.0.into())
+        })
+    }
+}
+
+fn group_voice_note(update: i64, voice: &[u8]) -> serde_json::Value {
+    let mut input = message(update, 42, "");
+    let raw = input["message"].as_object_mut().unwrap();
+    raw.remove("text");
+    raw.insert("chat".into(), json!({"id":-100123,"type":"supergroup"}));
+    raw.insert("voice".into(), json!({"file_id":"voice","file_size":voice.len()}));
+    input
+}
+
+#[tokio::test]
+async fn a_group_voice_note_with_the_spoken_wake_phrase_reaches_the_model() {
+    let root = tempfile::tempdir().unwrap();
+    let model = Model::new().await.with_stock_adapter(STOCK_ADAPTER);
+    let fixture = Fixture::start().await;
+    let gateway = model
+        .gateway_with_audio(
+            root.path(),
+            vec![],
+            Some(Arc::new(WakeSpeech("hey mercury, check this"))),
+        )
+        .await;
+    let mut settings = fixture.settings(false);
+    settings["access"]["rooms"]["-100123"]["spoken_addressing"] = json!(["hey mercury"]);
+    let voice = voice_codec::encode_voice_note(&voice_codec::pcm_wave(&[512; 320]))
+        .unwrap()
+        .bytes;
+    fixture
+        .api
+        .lock()
+        .unwrap()
+        .files
+        .insert("voice".into(), voice.clone());
+    fixture.queue(vec![group_voice_note(91, &voice)]);
+    fixture.create(&gateway, settings).await;
+    wait_for_sent_replies(&gateway, 1).await;
+    assert_eq!(model.requests().len(), 1);
+    assert!(model.requests()[0].to_string().contains("hey mercury, check this"));
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_group_voice_note_without_the_spoken_wake_phrase_stays_gated() {
+    let root = tempfile::tempdir().unwrap();
+    let model = Model::new().await.with_stock_adapter(STOCK_ADAPTER);
+    let fixture = Fixture::start().await;
+    let gateway = model
+        .gateway_with_audio(
+            root.path(),
+            vec![],
+            Some(Arc::new(WakeSpeech("something else"))),
+        )
+        .await;
+    let mut settings = fixture.settings(false);
+    settings["access"]["rooms"]["-100123"]["spoken_addressing"] = json!(["hey mercury"]);
+    let voice = voice_codec::encode_voice_note(&voice_codec::pcm_wave(&[512; 320]))
+        .unwrap()
+        .bytes;
+    fixture
+        .api
+        .lock()
+        .unwrap()
+        .files
+        .insert("voice".into(), voice.clone());
+    fixture.queue(vec![group_voice_note(92, &voice)]);
+    fixture.create(&gateway, settings).await;
+    status(&gateway, |s| {
+        s["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "telegram-update-0-92" && r["state"] == "refused")
+    })
+    .await;
+    assert_eq!(fixture.requests("getFile").len(), 1);
+    assert!(model.requests().is_empty());
+    gateway.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn previous_sqlite_inbox_prevents_the_stock_adapter_from_acknowledging_the_bot() {
     let (root, _model, fixture, gateway) = opening().await;

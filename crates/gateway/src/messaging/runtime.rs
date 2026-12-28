@@ -447,6 +447,30 @@ impl Ingress {
         event: &InboundEvent,
         preparing: bool,
     ) -> Result<Result<store::Route, Disposition>, GatewayError> {
+        self.route_candidate_with(policy, event, preparing, false)
+    }
+
+    pub(super) fn route_preparation(
+        &self,
+        policy: &AccessPolicy,
+        event: &InboundEvent,
+        purpose: &super::intake::PreparationPurpose,
+    ) -> Result<Result<store::Route, Disposition>, GatewayError> {
+        self.route_candidate_with(
+            policy,
+            event,
+            true,
+            matches!(purpose, super::intake::PreparationPurpose::Media),
+        )
+    }
+
+    fn route_candidate_with(
+        &self,
+        policy: &AccessPolicy,
+        event: &InboundEvent,
+        preparing: bool,
+        spoken_media: bool,
+    ) -> Result<Result<store::Route, Disposition>, GatewayError> {
         if !valid_id(&event.room.chat)
             || !valid_id(&event.sender.id)
             || event.room.thread.as_ref().is_some_and(|v| !valid_id(v))
@@ -490,7 +514,10 @@ impl Ingress {
                 if !message.attachments.is_empty() && !caps.attachments {
                     return Ok(Err(Disposition::Unsupported));
                 }
-                if room.mention_required && !event.mentioned {
+                if room.mention_required
+                    && !event.mentioned
+                    && !(spoken_media && !room.spoken_addressing.is_empty())
+                {
                     return Ok(Err(Disposition::Forbidden));
                 }
             }

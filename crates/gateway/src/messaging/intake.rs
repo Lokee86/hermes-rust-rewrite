@@ -165,11 +165,14 @@ impl Ingress {
                 let advance = scope.scoped_advance(advance)?;
                 let mut candidates = Vec::with_capacity(items.len());
                 for item in items {
-                    let decision = scope.route_candidate(
-                        &state.policy,
-                        &item.event,
-                        item.preparation.is_some(),
-                    )?;
+                    let decision = match &item.preparation {
+                        Some(preparation) => scope.route_preparation(
+                            &state.policy,
+                            &item.event,
+                            &preparation.purpose,
+                        )?,
+                        None => scope.route_candidate(&state.policy, &item.event, false)?,
+                    };
                     let declared = item.preparation.as_ref().and_then(|p| p.protection.as_deref());
                     let mut candidate = scope.intake_candidate(&state.policy, item.event, decision, declared)?;
                     if let Some(preparation) = &item.preparation
@@ -337,7 +340,7 @@ impl Ingress {
             return self.quote_preparation_allowed(state, event, route, source);
         }
         Ok(self
-            .route_candidate(&state.policy, event, true)?
+            .route_preparation(&state.policy, event, purpose)?
             .is_ok_and(|current| current.id == route)
             && self.thread_source_allowed(state, &event.room, &event.sender, &event.id)?)
     }
@@ -389,6 +392,9 @@ impl Ingress {
                 let mut event = staged.event.ok_or(GatewayError::Invalid)?;
                 if !scope.thread_source_allowed(state, &event.room, &event.sender, &event_id)? {
                     return Err(GatewayError::Forbidden);
+                }
+                if !event.mentioned && scope.spoken_addressed(state, &super::MediaSource::from(&event))? {
+                    event.mentioned = true;
                 }
                 let expired = staged.expires_ms <= chrono::Utc::now().timestamp_millis();
                 if !expired {
