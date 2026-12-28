@@ -1028,6 +1028,18 @@ mod tests {
             app.models.picker = true;
             assert!(!decide(app, main, false, allow));
             app.models.picker = false;
+            app.layout_menu = true;
+            assert!(!decide(app, main, false, allow));
+            app.layout_menu = false;
+            app.attach_menu = true;
+            assert!(!decide(app, main, false, allow));
+            app.attach_menu = false;
+            app.statusbar.menu = Some(crate::statusbar::Menu::Resources);
+            assert!(!decide(app, main, false, allow));
+            app.statusbar.menu = None;
+            app.reasoning.anchor = Some(iced::Rectangle::default());
+            assert!(!decide(app, main, false, allow));
+            app.reasoning.anchor = None;
         }
         assert!(decide(app, main, false, true));
         assert!(decide(app, main, false, false));

@@ -768,6 +768,7 @@ fn shortcut_search_matches_chinese_english_and_action_ids_but_displays_the_local
             (Language::Traditional, "設定", "開啟設定", "傳送訊息"),
         ] {
             activate(Some(language));
+            assert_eq!(Category::Approval.label(), if language == Language::Simplified { "审批" } else { "核准" });
             for query in [local, "OPEN SETTINGS", "nav.settings"] {
                 let _ = app.shortcuts.update(Message::Query(query.into()));
                 let labels = element_texts(view(&app));
@@ -1179,6 +1180,9 @@ fn approval_shortcuts_are_listed_and_keep_composer_bindings_free() {
     for action in [Action::ApprovePending, Action::DenyPending] {
         assert!(ACTIONS.iter().any(|spec| spec.action == action && spec.category == Category::Approval));
     }
+    let palette = State::default().palette_bindings();
+    assert!(palette.contains(&(commands::Command::Decide(true), vec!["mod+alt+enter".into()])));
+    assert!(palette.contains(&(commands::Command::Decide(false), vec!["mod+alt+backspace".into()])));
     let mut custom = bindings.clone();
     custom.overrides.insert(spec_for(Action::ZoomReset).id.into(), vec!["mod+alt+enter".into()]);
     assert_eq!(custom.action_for_event(&approve, true), Some(Action::ZoomReset));
