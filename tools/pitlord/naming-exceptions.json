@@ -213,7 +213,7 @@
   {"path": "crates/engine/src/plugins/updates/catalog_tests.rs", "literal": "kame-api-rotation-for-hermes", "count": 2, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
   {"path": "crates/engine/src/plugins/updates/catalog_tests.rs", "literal": "tripo-hermes-plugin", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
   {"path": "crates/engine/src/portal.rs", "literal": ".hermes", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
-  {"path": "crates/engine/src/portal.rs", "literal": "HERMES_HOME", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/portal.rs", "literal": "HERMES_HOME", "count": 3, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
   {"path": "crates/engine/src/portal.rs", "literal": "Hermes Cloud", "count": 5, "reason": "Stock cloud service name", "remove_when": "Service is renamed"},
   {"path": "crates/engine/src/portal.rs", "literal": "contains(\"hermes\")", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
   {"path": "crates/engine/src/portal.rs", "literal": "hermes-cli", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},

@@ -29,6 +29,8 @@ The interface language does not select a model region or change where your messa
 3. Choose **New session** in the sidebar, select the connected model from the model picker, and send a simple prompt such as **Say hello in one sentence**. A successful send shows your message followed by a streamed reply.
 4. Open the chat again from the sidebar. A stock gateway can return the unfinished reply alongside its saved transcript. While a turn is running, the chat shows its saved tool rounds and continues the live reply after the latest correction.
 
+A Nous Portal sign-in belongs to the profile that opened it. If that profile signs out or another sign-in replaces its account while the code is pending, start sign-in again. A normal credential refresh for the same account does not cancel the code.
+
 Long chats open at the latest exchange. Select **Show earlier messages** at the top to read back through the chat. **Show newer messages** moves forward a page and **Jump to latest** returns to the live reply. The window keeps a small section on screen while the full conversation stays saved.
 
 You can choose a different model or reasoning effort during a reply for your next message. While the model picker is open, Mercury batches incoming text behind it to keep the menu responsive. Closing the picker restores the usual update rate. Live voice stays immediate.
