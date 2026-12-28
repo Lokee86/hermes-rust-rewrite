@@ -1313,6 +1313,15 @@ impl Mercury {
         crate::tr_format!("Channel route on {provider}", "渠道路由：{provider}", "通路路由：{provider}", provider = channel.provider)
     }
 
+    fn connection_strip(&self, p: Palette) -> Option<Element<'_, Message>> {
+        let notice = self.connection_notice()?;
+        let mut strip = row![icon("warning", 12, p.muted), text(notice).size(11).color(p.muted)].spacing(6).align_y(Alignment::Center);
+        if self.chat.is_remote() && self.chat.session_id().is_some() {
+            strip = strip.push(button(text(crate::tr_format!("Retry", "重试", "重試")).size(11)).on_press(Message::RetryConnection).padding([3, 8]).style(quiet_button));
+        }
+        Some(strip.into())
+    }
+
     /// A messaging chat keeps the name of a `/model` pick it can no longer run, so the composer
     /// says why that name is not the profile's model.
     fn channel_notice(&self, p: Palette) -> Option<Element<'_, Message>> {
@@ -1337,7 +1346,7 @@ impl Mercury {
         let show_stop = shows_stop(self.running, self.chat.submitting, has_payload);
         let mut action = button(icon(if show_stop { "primitive-square" } else { "arrow-up" }, 14, p.background)).width(26).height(26).padding(6).style(send_button);
         if show_stop { action = action.on_press(Message::Stop); }
-        else if has_payload { action = action.on_press(Message::Send); }
+        else { action = action.on_press_maybe((has_payload && !self.connection_lost()).then_some(Message::Send)); }
         let shown = self.composer_config();
         let model = self.models.model_label(&shown);
         let pill = self.model_pill(&short(model, 24), p);
@@ -1389,6 +1398,7 @@ impl Mercury {
         if dictation_busy { dock=dock.push(self.dictation_status(p)); }
         if let Some(error)=&self.voice.error {dock=dock.push(text(error).size(11).color(p.muted));}
         dock = dock.extend(self.channel_notice(p));
+        dock = dock.extend(self.connection_strip(p));
         if let Some(current) = &self.current {
             for entry in &self.chat.pending_queue {
                 let mut item = row![text(format!("{} · {}", entry.status, short(&entry.text, 100))).size(12).color(p.muted), Space::new().width(Fill)].spacing(6);
@@ -1568,7 +1578,7 @@ fn shortcut_tooltip(label: &str, shortcut: Option<String>) -> String {
 impl Mercury {
     /// A draft can be queued behind a running reply or one that is continuing after a pause.
     pub(super) fn offers_queue(&self, has_payload: bool) -> bool {
-        (self.running || self.chat.pause.active()) && has_payload && !self.chat.held.blocks_queue()
+        (self.running || self.chat.pause.active()) && has_payload && !self.chat.held.blocks_queue() && !self.connection_lost()
     }
 }
 
