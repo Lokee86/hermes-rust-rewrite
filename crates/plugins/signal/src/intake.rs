@@ -174,9 +174,8 @@ impl LinkedDevice<'_> {
     }
 }
 
-fn parse_quote(message: &Value) -> Option<SignalQuote> {
-    let quote = message.get("quote")?;
-    let timestamp = quote["id"].as_i64()?;
+fn parse_quote(quote: &Value) -> Option<SignalQuote> {
+    let timestamp = quote["id"].as_i64().filter(|id| *id > 0)?;
     let author = canonical(&quote["authorUuid"], &quote["author"])?;
     Some(SignalQuote {
         author,
@@ -248,7 +247,10 @@ pub fn parse_envelope(
         sender,
         timestamp,
         message["message"].as_str().map(str::to_owned),
-        parse_quote(message),
+        match &message["quote"] {
+            Value::Null => None,
+            quote => Some(parse_quote(quote)?),
+        },
         parse_attachments(message)?,
     ))
 }
@@ -443,6 +445,44 @@ mod tests {
             let mut frame = valid.clone();
             *frame.pointer_mut(path).unwrap() = bad;
             assert!(parse_envelope(local(), &empty_echoes(), &frame).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_quote_cannot_turn_a_reply_into_an_unquoted_message() {
+        let frame = |quote: Value| json!({
+            "sourceUuid": PEER_ACI, "timestamp": 12,
+            "dataMessage": {"message": "yes", "quote": quote}
+        });
+        for quote in [
+            json!("broken"),
+            json!({"authorUuid": PEER_ACI}),
+            json!({"id": 10}),
+            json!({"id": 10, "authorUuid": "bad", "author": LOCAL}),
+            json!({"id": 0, "authorUuid": PEER_ACI}),
+            json!({"id": -1, "authorUuid": PEER_ACI}),
+        ] {
+            assert!(parse_envelope(local(), &empty_echoes(), &frame(quote)).is_none());
+        }
+        let plain = parse_envelope(local(), &empty_echoes(), &frame(Value::Null)).unwrap();
+        assert_eq!(plain.quote, None);
+        let reply = frame(json!({"id": 1, "author": LOCAL}));
+        let event = parse_envelope(local(), &empty_echoes(), &reply).unwrap();
+        assert_eq!(event.quote, Some(SignalQuote { author: LOCAL.into(), timestamp: 1, text: None }));
+    }
+
+    #[test]
+    fn a_group_or_self_reply_also_requires_an_identifiable_quote() {
+        let message = json!({"timestamp": 11, "message": "yes", "quote": {"id": 10}});
+        let mut group = message.clone();
+        group["groupInfo"] = json!({"groupId": "team"});
+        let mut sent = message;
+        sent["destinationUuid"] = json!(LOCAL_ACI);
+        for frame in [
+            json!({"sourceUuid": PEER_ACI, "timestamp": 11, "dataMessage": group}),
+            json!({"sourceUuid": LOCAL_ACI, "sourceDevice": 3, "syncMessage": {"sentMessage": sent}}),
+        ] {
+            assert!(parse_envelope(local(), &empty_echoes(), &frame).is_none());
         }
     }
 
