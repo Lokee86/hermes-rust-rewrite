@@ -36,7 +36,7 @@ impl ProviderContinuation {
                 ResponsePart::Timing { .. } => keep_timing,
                 _ => true,
             });
-            if saved.parts.is_empty() && saved.call_extra_content.is_empty() { *continuation = None; }
+            if saved.parts.is_empty() { *continuation = None; }
         }
     }
 }
