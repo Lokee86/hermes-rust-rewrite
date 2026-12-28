@@ -392,6 +392,47 @@ fn a_close_while_a_person_holds_the_screen_waits_for_the_hand_back() {
 }
 
 #[test]
+fn a_held_final_close_is_retried_without_waiting_for_idle() {
+    for idle_limit in [0.0, 60.0] {
+        let (_clock, policy, backends) = at(1000.0);
+        let profile = Path::new("/profiles/alpha");
+        let other_profile = Path::new("/profiles/beta");
+        let driver = Fake::new("closed", &policy);
+        let other = Fake::new("other", &policy);
+        let device = Fake::new("device", &policy);
+        backends.install("s1", Route::Screen, profile, idle_limit, 1, driver.clone());
+        backends.install("s1", Route::Screen, other_profile, 0.0, 1, other.clone());
+        backends.install("s1", Route::Device("desk".into()), profile, idle_limit, 1, device.clone());
+        policy.takeover();
+        assert_eq!(backends.close_viewer(profile, "s1"), 1);
+        assert!(backends.sweep().is_empty(), "the final close waits while a person holds control");
+        assert!(driver.attempts().is_empty());
+        policy.release();
+        assert_eq!(backends.sweep(), vec!["s1@/profiles/alpha".to_owned()], "a final close is independent of the idle window");
+        assert_eq!(driver.accepted(), vec![("closed".to_owned(), profile.to_owned(), policy.epoch())]);
+        assert!(backends.sweep().is_empty(), "the final close retires only once");
+        assert!(other.attempts().is_empty(), "a matching session in another profile stays live");
+        assert!(device.attempts().is_empty(), "a final close never retires a user device");
+    }
+}
+
+#[test]
+fn reopening_a_held_screen_cancels_the_final_close_before_handback() {
+    let (_clock, policy, backends) = at(1000.0);
+    let profile = Path::new("/profiles/alpha");
+    let driver = Fake::new("driver", &policy);
+    backends.install("s1", Route::Screen, profile, 0.0, 1, driver.clone());
+    policy.takeover();
+    assert_eq!(backends.close_viewer(profile, "s1"), 1);
+    assert_eq!(backends.reopen_viewer(profile, "s1"), 1);
+    policy.release();
+    assert!(backends.sweep().is_empty(), "the reopened viewer cancelled the held close");
+    assert!(driver.attempts().is_empty());
+    assert_eq!(backends.close_viewer(profile, "s1"), 1);
+    assert_eq!(driver.accepted(), vec![("driver".to_owned(), profile.to_owned(), policy.epoch())]);
+}
+
+#[test]
 fn shutdown_stops_running_screens_but_not_a_held_screen_or_a_device() {
     let (_clock, policy, backends) = at(1000.0);
     let first = Fake::new("first", &policy);
