@@ -10,6 +10,13 @@ fn main() -> anyhow::Result<ExitCode> {
             mercury_gateway_core::owner::uses_local_terminal,
         ));
     }
+    #[cfg(feature = "subscription-proxy")]
+    if let Some("subscription-proxy") =
+        std::env::args_os().nth(1).and_then(|arg| arg.into_string().ok()).as_deref()
+    {
+        return tokio::runtime::Runtime::new()?
+            .block_on(mercury_subscription_proxy_plugin::serve(std::env::args_os().skip(2)));
+    }
     #[cfg(feature = "relay")]
     if let Some("relay") = std::env::args().nth(1).as_deref() {
         return tokio::runtime::Runtime::new()?.block_on(mercury_relay_plugin::cli::run(
