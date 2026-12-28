@@ -5539,6 +5539,7 @@ dependencies = [
  "reqwest",
  "rfd",
  "ring",
+ "rustix 1.1.6",
  "same-file",
  "secret-service",
  "serde",

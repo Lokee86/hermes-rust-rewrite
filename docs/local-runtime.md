@@ -32,7 +32,7 @@ response and resolve pending approvals before starting the update.
 
 On Linux, when Mercury runs from a dedicated, user-writable per-user bundle
 (such as `~/.local/opt/mercury/bin/mercury`), **Update now** extracts directly
-from the verified file handle into a sibling staging folder, checks
+from a private copy of the hashed bytes into a sibling staging folder, checks
 `bin/mercury --version`, atomically exchanges the bundle directory via
 `renameat2(RENAME_EXCHANGE)` while preserving the prior install beside it, and
 relaunches Mercury. System-managed or shared-prefix installs (such as `/usr` or

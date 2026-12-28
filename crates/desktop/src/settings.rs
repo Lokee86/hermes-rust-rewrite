@@ -891,7 +891,7 @@ pub(super) fn icon(name: &str, size: f32, color: Color) -> Element<'static, Mess
 
 /// Port of about-settings.tsx: VersionHero (BrandMark, app name, version ·
 /// channel), the Updates section, and the VersionDetails card.
-fn about(app:&Mercury)->Element<'_,Message>{
+pub(super) fn about(app:&Mercury)->Element<'_,Message>{
     let p=ui::palette(app.dark);
     let revision=super::statusbar::source_revision();
     let version=crate::updates::current();
