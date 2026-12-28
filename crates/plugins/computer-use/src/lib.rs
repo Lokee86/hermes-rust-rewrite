@@ -252,7 +252,6 @@ impl Backends {
         let Some(entry) = entries.get_mut(&key) else { return };
         if !entry.pending_stop || entry.in_flight > 0 { return; }
         let Some(epoch) = self.policy.agent_epoch(profile) else { return };
-        entry.pending_stop = false;
         self.retire_locked(entries, &key, epoch);
     }
 
@@ -281,7 +280,7 @@ impl Backends {
             true
         } else {
             if let Some(kept) = entries.get_mut(key) {
-                kept.pending_stop = false;
+                // A stale lease cannot cancel a final close. Reopening the viewer can.
                 kept.epoch = self.policy.agent_epoch(&profile).unwrap_or(epoch);
             }
             false

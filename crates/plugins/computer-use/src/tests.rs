@@ -370,8 +370,7 @@ fn a_refused_retirement_keeps_the_session_live_for_the_next_decision() {
     set(&clock, 5000.0);
     assert_eq!(backends.close_viewer(profile, "s1"), 1, "a stale retirement leaves the entry live");
     assert!(!driver.stopped(), "the core refused the stop");
-    set(&clock, 5060.0);
-    assert_eq!(backends.sweep(), vec!["s1@/profiles/alpha".to_owned()], "a fresh decision retires it");
+    assert_eq!(backends.sweep(), vec!["s1@/profiles/alpha".to_owned()], "a fresh decision retries the close before idle expiry");
     assert_eq!(driver.accepted(), vec![("driver".to_owned(), profile.to_owned(), 1)]);
 }
 
@@ -414,6 +413,23 @@ fn a_held_final_close_is_retried_without_waiting_for_idle() {
         assert!(other.attempts().is_empty(), "a matching session in another profile stays live");
         assert!(device.attempts().is_empty(), "a final close never retires a user device");
     }
+}
+
+#[test]
+fn a_final_close_survives_a_call_settling_during_takeover() {
+    let (_clock, policy, backends) = at(1000.0);
+    let profile = Path::new("/profiles/alpha");
+    let driver = Fake::new("driver", &policy);
+    backends.install("s1", Route::Screen, profile, 0.0, 1, driver.clone());
+    let call = backends.call("s1", &Route::Screen, profile, 1).unwrap();
+    policy.takeover();
+    assert_eq!(backends.close_viewer(profile, "s1"), 1);
+    drop(call);
+    assert!(!driver.stopped());
+    policy.release();
+    assert_eq!(backends.sweep(), vec!["s1@/profiles/alpha".to_owned()]);
+    assert_eq!(driver.accepted(), vec![("driver".to_owned(), profile.to_owned(), policy.epoch())]);
+    assert!(backends.sweep().is_empty());
 }
 
 #[test]
