@@ -15,7 +15,7 @@ static ASSIGN:LazyLock<Regex>=LazyLock::new(||Regex::new(r#"(?im)(\b[A-Za-z0-9_.
 pub(crate) fn contains_secret(text:&str)->bool{
     BLOCK.is_match(text)||TOKEN.is_match(text)||BEARER.is_match(text)||ASSIGN.is_match(text)
 }
-pub(crate) fn redacted_request_error(
+pub fn redacted_request_error(
     context: &str,
     error: impl std::fmt::Display,
     secrets: &[&str],
