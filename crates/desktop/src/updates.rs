@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::{io::Write, path::PathBuf, time::Duration};
 
 /// The Mercury repository, by ID, which a rename does not change. Download addresses carry the
-/// current name. The list includes the daily `v<version>-main.<run>` prereleases offered as updates.
+/// current name. The list includes the daily `v<version>-main.<run>` prereleases; a release install
+/// is offered releases only, while a build of main follows main.
 const LIST: &str = "https://api.github.com/repositories/1468454330/releases?per_page=30";
 const OWNER: &str = "https://github.com/itsflownium/";
 pub(super) const RELEASES: &str = "https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases";
@@ -150,7 +151,12 @@ fn release_root(page: &str, tag: &str) -> Option<String> {
 
 fn newer(release: Release, current: &str, wanted: &str) -> Option<Update> {
     let root = release_root(&release.html_url, &release.tag_name)?;
-    if version(&release.tag_name)? <= version(current)? {
+    let current_version = version(current)?;
+    let release_version = version(&release.tag_name)?;
+    if current_version.3 == 0 && release_version.3 > 0 {
+        return None;
+    }
+    if release_version <= current_version {
         return None;
     }
     let legacy = wanted.strip_prefix("Mercury-").map(|suffix| format!("Hermes-{suffix}"));
@@ -178,12 +184,18 @@ async fn check() -> Result<Option<Update>, String> {
         return Err(crate::tr_format!("GitHub answered {} when asked for updates.", "检查更新时 GitHub 返回了 {}。", "檢查更新時 GitHub 傳回了 {}。", response.status()));
     }
     let releases: Vec<Release> = response.json().await.map_err(|_| tr("The release information could not be read.").to_owned())?;
-    Ok(newest(releases).and_then(|release| newer(release, &current(), asset_name().unwrap_or_default())))
+    let current = current();
+    Ok(newest(releases, &current).and_then(|release| newer(release, &current, asset_name().unwrap_or_default())))
 }
 
-/// The newest published release, by version and then build.
-fn newest(releases: Vec<Release>) -> Option<Release> {
-    releases.into_iter().filter(|release| !release.draft).filter_map(|release| Some((version(&release.tag_name)?, release))).max_by_key(|(key, _)| *key).map(|(_, release)| release)
+/// The newest published release on this build's channel, by version and then build. A release
+/// install is offered releases only; a build of main also follows the scheduled `-main.<run>`
+/// builds.
+fn newest(releases: Vec<Release>, current: &str) -> Option<Release> {
+    let main_build = version(current).is_some_and(|(_, _, _, build)| build > 0);
+    releases.into_iter().filter(|release| !release.draft).filter_map(|release| Some((version(&release.tag_name)?, release)))
+        .filter(|(key, _)| main_build || key.3 == 0)
+        .max_by_key(|(key, _)| *key).map(|(_, release)| release)
 }
 
 /// Where downloaded updates are saved: the person's Downloads folder, else their home folder.
@@ -839,13 +851,20 @@ mod tests {
         assert!(version("v0.2.0-main.1") > version("v0.2.0"));
         assert!(version("v0.3.0") > version("v0.2.0-main.900"));
         assert_eq!((version("v0.3.0-rc.1"), version("linux-v0.2.0")), (None, None));
-        let mut draft = at("v9.0.0"); draft.draft = true;
-        let pick = newest(vec![at("v0.2.0"), at("v0.2.0-main.58"), at("v0.3.0-rc.1"), draft, at("v0.2.0-main.57"), at("linux-v0.2.0")]).unwrap();
+        let releases = || {
+            let mut draft = at("v9.0.0"); draft.draft = true;
+            vec![at("v0.2.0"), at("v0.2.0-main.58"), at("v0.3.0-rc.1"), draft, at("v0.2.0-main.57"), at("linux-v0.2.0")]
+        };
+        let pick = newest(releases(), "0.2.0-main.57").unwrap();
         assert_eq!(pick.tag_name, "v0.2.0-main.58");
         let found = newer(pick, "0.2.0-main.57", "Mercury-macOS.dmg").unwrap();
         assert_eq!((found.version.as_str(), found.url.is_empty()), ("0.2.0-main.58", false));
         assert!(newer(at("v0.2.0-main.57"), "0.2.0-main.57", "Mercury-macOS.dmg").is_none(), "the build already installed");
-        assert!(newer(at("v0.2.0-main.3"), "0.2.0", "Mercury-macOS.dmg").is_some(), "a release install takes later merges");
+        let release = newest(releases(), "0.2.0").unwrap();
+        assert_eq!(release.tag_name, "v0.2.0", "a release install stays on releases");
+        assert!(newest(vec![at("v0.2.0-main.58")], "0.2.0").is_none(), "a release install is not offered a main build");
+        assert!(newer(at("v0.2.0-main.3"), "0.2.0", "Mercury-macOS.dmg").is_none(), "a release install never takes a main build");
+        assert!(newer(at("v0.3.0"), "0.2.0-main.57", "Mercury-macOS.dmg").is_some(), "a main build takes a later release");
     }
 
     /// A published file is fetched, checked against its SHA-256 and kept; a file that does not match

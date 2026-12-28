@@ -22,8 +22,9 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 
 ## Upgrade an existing installation
 
-Mercury offers a direct download when the release page, version tag, platform
-asset and published SHA-256 agree. The desktop checks the file again when you
+A release install is offered release updates only; a build of main also follows
+the scheduled `-main.<run>` builds. Mercury offers a direct download when the
+release page, version tag, platform asset and published SHA-256 agree. The desktop checks the file again when you
 choose **Quit and install** or **Show in folder**. If the file is missing,
 changed, or replaced by a link, download the update again. Mercury leaves
 existing files in place when this check fails. Finish any active response
