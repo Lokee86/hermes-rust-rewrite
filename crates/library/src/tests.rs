@@ -1239,3 +1239,85 @@ fn archiving_a_workspace_keeps_it_and_its_chats_and_restores() {
     assert!(library.set_project_archived("project-missing", true).is_err());
     assert!(library.set_project_archived("project-missing", false).is_err());
 }
+
+#[test]
+fn reimporting_an_upstream_session_appends_new_messages_and_preserves_native_turns() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("state.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(SCHEMA).unwrap();
+    add_session(&conn, "s1", "Mercury Desktop Install", None, None, None);
+    add_message(&conn, "s1", "user", "First Hermes question", 1_700_000_001.0);
+    add_message(&conn, "s1", "assistant", "First Hermes answer", 1_700_000_002.0);
+    add_message(&conn, "s1", "user", "In-flight Hermes question", 1_700_000_003.0);
+
+    let library = Library::open(temp.path().join("mercury")).unwrap();
+    let first_source = UpstreamHistory::open(&db_path).unwrap();
+    let first = library.import_upstream(&first_source, "s1", None).unwrap();
+    assert!(!first.already_imported);
+    assert_eq!(first.imported_messages, 3);
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap().turns.len(), 2);
+
+    // User chats in Mercury, adding a native turn after the initial import.
+    {
+        let (store, mut history) = mercury_engine::ConversationWriter::open(&first.session.directory).unwrap();
+        history.turns.push(mercury_engine::Turn {
+            attachments: vec![],
+            prompt: "Native Mercury follow-up".into(),
+            context: String::new(),
+            model: "gemini".into(),
+            entries: vec![mercury_engine::Entry::Assistant {
+                continuation: None,
+                text: "Native Mercury reply".into(),
+                calls: vec![],
+            }],
+            status: mercury_engine::Status::Complete,
+            message_times: vec![],
+        });
+        store.save(&history).unwrap();
+    }
+
+    // Later, in Hermes, the in-flight turn completes AND a brand-new turn arrives.
+    add_message(&conn, "s1", "assistant", "Completed Hermes answer", 1_700_000_010.0);
+    add_message(&conn, "s1", "user", "Today's new Hermes prompt", 1_700_000_020.0);
+    add_message(&conn, "s1", "assistant", "Today's new Hermes reply", 1_700_000_021.0);
+
+    // Holding session.lock (open chat) refuses the incremental update cleanly.
+    let updated_source = UpstreamHistory::open(&db_path).unwrap();
+    {
+        let (_open_store, _) = mercury_engine::ConversationWriter::open(&first.session.directory).unwrap();
+        assert!(library.import_upstream(&updated_source, "s1", None).is_err());
+    }
+
+    // Once closed, re-importing brings in the 3 new upstream messages while keeping the native turn.
+    let updated = library.import_upstream(&updated_source, "s1", None).unwrap();
+    assert!(!updated.already_imported);
+    assert_eq!(updated.session.id, first.session.id);
+    assert_eq!(updated.imported_messages, 3);
+    assert_eq!(library.sessions(None).unwrap().len(), 1);
+
+    let merged = mercury_engine::read_history(&first.session.directory).unwrap();
+    assert_eq!(merged.turns.len(), 4);
+    assert_eq!(merged.turns[0].prompt, "First Hermes question");
+    assert_eq!(merged.turns[1].prompt, "In-flight Hermes question");
+    assert_eq!(merged.turns[1].entries.len(), 1, "previously partial turn should receive its completed reply");
+    assert_eq!(merged.turns[2].prompt, "Native Mercury follow-up");
+    assert_eq!(merged.turns[3].prompt, "Today's new Hermes prompt");
+    assert_eq!(merged.turns[3].entries.len(), 1);
+
+    // Re-importing again with no further upstream messages is idempotent.
+    let repeat = library.import_upstream(&updated_source, "s1", None).unwrap();
+    assert!(repeat.already_imported);
+    assert_eq!(repeat.imported_messages, 0);
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap().turns.len(), 4);
+
+    // Batch import also picks up newly added upstream messages on an existing session.
+    add_message(&conn, "s1", "user", "Batch sync prompt", 1_700_000_030.0);
+    add_message(&conn, "s1", "assistant", "Batch sync reply", 1_700_000_031.0);
+    let batch_source = UpstreamHistory::open(&db_path).unwrap();
+    let batch = library.import_upstream_batch(&batch_source, ["s1"], None);
+    assert_eq!((batch.imported, batch.already_imported, batch.failed), (1, 0, 0));
+    let after_batch = mercury_engine::read_history(&first.session.directory).unwrap();
+    assert_eq!(after_batch.turns.len(), 5);
+    assert_eq!(after_batch.turns[4].prompt, "Batch sync prompt");
+}

@@ -458,6 +458,62 @@ impl Library {
                 if let Some(existing) = catalog.sessions.iter_mut().find(|session| matches!(&session.source,
                     SessionSource::Upstream { database, session_id, .. } if database == &source.database && upstream_ids.contains(session_id.as_str()))) {
                     let directory = self.checked_directory(&existing.id)?;
+                    let archive_path = upstream_archive_path(&directory);
+                    let prev_archive = fs::read(&archive_path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<UpstreamArchive>(&bytes).ok());
+                    let added_messages = prev_archive
+                        .as_ref()
+                        .map(|prev| count_new_visible_messages(prev, &archive))
+                        .unwrap_or(0);
+
+                    if added_messages > 0
+                        && let Some(prev) = prev_archive.as_ref()
+                    {
+                        let (store, mut native_history) = mercury_engine::ConversationWriter::open(&directory)
+                            .context("Close the imported chat before updating it with new upstream messages")?;
+                        let mut delta_history = History::default();
+                        let updated_last = merge_upstream_delta(
+                            prev,
+                            &history,
+                            &mut native_history,
+                            &mut delta_history,
+                        );
+                        if updated_last || !delta_history.turns.is_empty() {
+                            let mut copied = match attachment_plan {
+                                Some(plan) => attachments::already_captured(&directory, plan)?,
+                                None => HashSet::new(),
+                            };
+                            if let Some(plan) = attachment_plan {
+                                let root = source.database.parent().context("upstream database has no profile folder")?;
+                                if !delta_history.turns.is_empty() {
+                                    copied.extend(attachments::capture(root, &directory, &mut delta_history, plan, &mut warnings)?);
+                                }
+                            }
+                            native_history.turns.extend(delta_history.turns);
+                            store.save(&native_history)?;
+                            let target_archive = directory.join(ARCHIVE);
+                            atomic_json(&target_archive, &archive)?;
+                            if remap_existing && existing.project_id.as_deref() != project_id {
+                                existing.project_id = project_id.map(str::to_owned);
+                            }
+                            existing.source = SessionSource::Upstream {
+                                database: source.database.clone(),
+                                session_id: id.to_owned(),
+                                imported_at: archive.imported_at.clone(),
+                            };
+                            advance_recency(existing, &archive);
+                            let report = ImportReport {
+                                session: self.summary(existing),
+                                imported_messages: added_messages,
+                                archive_path: target_archive,
+                                already_imported: false,
+                                warnings: std::mem::take(&mut warnings),
+                            };
+                            return Ok(Some((report, copied)));
+                        }
+                    }
+
                     if remap_existing && existing.project_id.as_deref() != project_id {
                         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
                             .open(directory.join("session.lock"))?;
@@ -472,7 +528,7 @@ impl Library {
                     let report = ImportReport {
                         session: self.summary(existing),
                         imported_messages: 0,
-                        archive_path: upstream_archive_path(&directory),
+                        archive_path,
                         already_imported: true,
                         warnings: vec!["This upstream conversation has already been imported. The existing native copy was retained.".to_owned()],
                     };
@@ -1095,6 +1151,55 @@ fn convert_history(archive: &UpstreamArchive) -> (History, usize, Vec<String>) {
     warnings.sort();
     (history, count, warnings)
 }
+
+fn count_new_visible_messages(previous: &UpstreamArchive, current: &UpstreamArchive) -> usize {
+    let seen: HashSet<i64> = previous.messages.iter().map(|message| message.id).collect();
+    visible_messages(current)
+        .into_iter()
+        .filter(|message| !seen.contains(&message.id))
+        .count()
+}
+
+fn merge_upstream_delta(
+    previous: &UpstreamArchive,
+    current_history: &History,
+    native_history: &mut History,
+    delta_history: &mut History,
+) -> bool {
+    let (prev_history, _, _) = convert_history(previous);
+    let prev_len = prev_history.turns.len();
+    let new_len = current_history.turns.len();
+    let mut updated_last = false;
+    if prev_len > 0 && new_len >= prev_len {
+        let prev_last = &prev_history.turns[prev_len - 1];
+        let new_last = &current_history.turns[prev_len - 1];
+        if new_last.prompt == prev_last.prompt
+            && new_last.entries.len() > prev_last.entries.len()
+            && native_history.turns.get(prev_len - 1) == Some(prev_last)
+        {
+            native_history.turns[prev_len - 1] = new_last.clone();
+            updated_last = true;
+        }
+    }
+    if new_len > prev_len {
+        delta_history.turns.extend_from_slice(&current_history.turns[prev_len..]);
+    }
+    updated_last
+}
+
+fn advance_recency(record: &mut SessionRecord, archive: &UpstreamArchive) {
+    let mut probe = record.clone();
+    lineage::preserve_recency(&mut probe, archive);
+    if let Some(last) = probe.last_active {
+        if record.last_active.as_deref().is_none_or(|current| last.as_str() > current) {
+            record.last_active = Some(last.clone());
+        }
+        if last.as_str() > record.updated_at.as_str() {
+            record.updated_at = last;
+        }
+    }
+}
+
 #[cfg(test)]
 mod removal_projection_tests {
     use super::*;
