@@ -79,6 +79,7 @@ mod context;
 mod turn_compaction;
 use turn_compaction::TurnCompaction;
 mod turn_controls;
+pub mod model_provider;
 pub mod models;
 pub mod credentials;
 pub mod secret;

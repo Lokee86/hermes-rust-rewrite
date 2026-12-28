@@ -548,6 +548,9 @@ fn api_key_editor(app: &Mercury) -> Element<'_, Message> {
     } else {
         section = section.push(text(super::models::provider_label(app)).size(14).font(semibold()));
     }
+    if app.config.kind.is_plugin() {
+        section = section.push(text(tr("API usage is billed separately. Subscription logins and automatic fallback are disabled.")).size(12).color(p.muted));
+    }
     let key = text_input(tr("Paste API key"), &app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
     let model = text_input(tr("Model ID"), &app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
     let name = text_input(tr("Endpoint name"), &app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
@@ -577,7 +580,12 @@ fn api_keys(app: &Mercury) -> Element<'_, Message> {
     use super::models::{Action, Preset};
     let p=ui::palette(app.dark);
     let mut content=column![section_heading("key",tr("API keys"),app.dark)].spacing(12);
-    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::GoogleAiStudio,Preset::MartLlm,Preset::HaryAi,Preset::OpenCodeGo,Preset::CommandCode] {
+    let plugins = mercury_engine::model_provider::registered();
+    let has_claude_api = plugins.iter().any(|id| id.as_str() == "claude-api");
+    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::GoogleAiStudio,Preset::MartLlm,Preset::HaryAi,Preset::OpenCodeGo,Preset::CommandCode]
+        .into_iter().filter(|preset| *preset != Preset::Anthropic || !has_claude_api)
+        .chain(plugins.into_iter().map(Preset::Plugin))
+    {
         content=content.push(button(row![text(tr(preset.name())).size(14).font(semibold()),Space::new().width(Fill),icon("chevron",16.0,p.muted)].spacing(10)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(preset)))).padding([10,12]).width(Fill).style(button::text));
     }
     if app.is_portal() {

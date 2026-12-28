@@ -295,7 +295,7 @@ impl EndpointStore {
             .endpoints
             .into_iter()
             .find(|record| {
-                record.scope == wanted && scope(&record.base_url).is_ok_and(|s| s == wanted)
+                !record.kind.is_plugin() && record.scope == wanted && scope(&record.base_url).is_ok_and(|s| s == wanted)
             })
             .map(|record| crate::secret::unseal(&record.api_key))
             .transpose()

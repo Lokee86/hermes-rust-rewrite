@@ -54,9 +54,10 @@ pub fn nonempty(key: &str) -> Result<Option<String>> {
 }
 
 pub fn validate_provider() -> Result<()> {
-    if let Some(kind) = var("MERCURY_PROVIDER_KIND")? {
-        ensure!(matches!(kind.as_str(), "auto" | "cliproxyapi" | "opencode_go" | "commandcode"),
-            "Invalid MERCURY_PROVIDER_KIND. Expected auto, cliproxyapi, opencode_go or commandcode");
+    if let Some(kind) = var("MERCURY_PROVIDER_KIND")?
+        && !matches!(kind.as_str(), "auto" | "cliproxyapi" | "opencode_go" | "commandcode")
+    {
+        crate::model_provider::PluginId::lookup(&kind).map_err(anyhow::Error::msg)?;
     }
     if let Some(value) = var("MERCURY_COMMANDCODE_ZDR")? {
         ensure!(matches!(value.trim(), "0" | "1" | "true" | "false" | "on" | "off"), "Invalid MERCURY_COMMANDCODE_ZDR");
@@ -102,7 +103,8 @@ fn plugin_inherits(key: &str) -> bool {
 
 /// The app's own provider credential and settings, which no plugin process receives.
 fn app_owned(key: &str) -> bool {
-    ["MERCURY_API_KEY", crate::cliproxyapi::SETTINGS_ENV].into_iter().flat_map(|name| [Some(name), legacy(name)]).flatten()
+    crate::model_provider::registered().iter().any(|id| key.eq_ignore_ascii_case(id.provider().key_env))
+        || ["MERCURY_API_KEY", crate::cliproxyapi::SETTINGS_ENV].into_iter().flat_map(|name| [Some(name), legacy(name)]).flatten()
         .any(|name| if cfg!(windows) { key.eq_ignore_ascii_case(name) } else { key == name })
 }
 

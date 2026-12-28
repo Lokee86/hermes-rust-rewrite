@@ -239,6 +239,7 @@ fn toggling_a_folder_folds_it_and_toggling_again_unfolds_it() {
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    mercury_gateway::register_model_providers()?;
     if let Some(code) = mercury_gateway::owner::dispatch_role() { std::process::exit(code); }
     // Owner processes must reach their entry point before Iced creates a window.
     let command = std::env::args_os().nth(1);

@@ -4874,6 +4874,9 @@ fn provider_name(config: &Config, endpoint: Option<&str>, group: Option<&str>) -
 }
 
 fn provider_label(config: &Config) -> &'static str {
+    if config.kind.is_plugin() {
+        return config.kind.as_str();
+    }
     if config.kind == mercury_engine::ProviderKind::CliProxyApi {
         return config.kind.as_str();
     }

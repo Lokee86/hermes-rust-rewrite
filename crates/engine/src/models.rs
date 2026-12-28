@@ -717,7 +717,7 @@ where
         config.model = "catalog-discovery".into();
     }
     config.validate()?;
-    if config.kind == ProviderKind::CliProxyApi {
+    if config.kind == ProviderKind::CliProxyApi || config.kind.is_plugin() {
         return Ok(config);
     }
     accounts::resolve_with(portal::catalog_credentials(config).await?, token).await

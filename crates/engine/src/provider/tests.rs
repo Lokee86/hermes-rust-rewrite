@@ -1,4 +1,5 @@
 mod interrupted_batch;
+mod model_plugin;
 mod persistent;
 use super::*;
 use crate::usage::Meter;

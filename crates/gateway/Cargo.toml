@@ -33,6 +33,7 @@ timeline = ["dep:mercury-timeline-plugin", "dep:mercury-engine"]
 management = ["dep:mercury-management-plugin"]
 
 [dependencies]
+mercury-claude-api-plugin = { path = "../providers/claude-api" }
 mercury-handoff-plugin = { path = "../plugins/handoff", optional = true }
 mercury-local-prompt-history-plugin = { path = "../plugins/prompt-history", optional = true }
 mercury-openai-plugin = { path = "../plugins/openai", optional = true }
