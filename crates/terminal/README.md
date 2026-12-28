@@ -52,7 +52,7 @@ cd mercury-terminal
 rustc --edition 2024 crates/terminal/install.rs -o target-mercury-install && ./target-mercury-install
 ```
 
-Use Up and Down to move, type a name or number to filter, and press Enter to confirm. Esc cancels a menu. Choose Chat or Full screen, choose the current gateway or a named provider, then confirm. Setup saves the mode and optional provider and model in the profile's `terminal-preferences.json`. It sends no prompts and stores no API keys. On supported systems it creates a `mercury` link beside the installed binary if that name is free. If Desktop already uses it or symlinks are unavailable, use `mercury-cli` for every command.
+Use Up and Down to move, type a name or number to filter, and press Enter to confirm. Esc cancels a menu. Choose Chat or Full screen, choose the current gateway or a named provider, then confirm. Setup saves the mode and optional provider and model in the profile's `terminal-preferences.json`. Setup sends no chat prompts. When you enter a key, preferences contain only a reference to the saved endpoint and the selected model alongside the interface mode. On supported systems it creates a `mercury` link beside the installed binary if that name is free. If Desktop already uses it or symlinks are unavailable, use `mercury-cli` for every command.
 
 ```sh
 mercury                # open your preferred mode
@@ -128,9 +128,14 @@ For a new owner, set `MERCURY_BASE_URL` to the provider's API base URL and `MERC
 
 ## Choose a provider
 
-Run `mercury-cli providers` offline to list supported names, endpoints and key variables. Setup, chat and full screen use the same catalog. A highlighted row shows the selection. “Key detected” means the environment variable is nonempty. Setup never checks a key with the provider or selects a paid route based on a detected key. On a first run, Enter keeps the current gateway.
+Run `mercury-cli providers` offline to list provider names, endpoints and key variables. Run `mercury setup` to choose one for both chat and full screen. Enter keeps the current gateway on a first run. A detected key never selects a paid provider.
 
-Choose Nous Portal to use the profile’s existing sign-in. Ollama, LM Studio, llama.cpp and vLLM use local defaults without cloud keys. Use the custom option for another compatible endpoint, including a local server with a key. It requires an explicit `MERCURY_BASE_URL` and reads only `MERCURY_API_KEY`. For a configured proxy with its own routing or billing settings, keep the current gateway. The CLIProxyAPI preset targets the default local port with `CLIPROXYAPI_API_KEY`.
+- **API keys** — Select a service to use its environment variable or enter a key at the hidden prompt. Mercury saves typed keys only after confirmation in the profile's Desktop provider store. Setup warns when that store uses owner-only files without encryption. Choose the saved endpoint to reuse it. A key supplied through the environment must remain available on subsequent launches.
+- **Device sign-in** — Select Nous Portal or an account marked Device sign-in. Mercury offers to reuse an existing login. Otherwise it prints a verification link and code and tries to open a local browser. Over SSH, open the link on your own device and enter the code there. Approval saves the login immediately in the selected profile, even if you later cancel setup.
+- **Local servers** — Start Ollama, LM Studio, llama.cpp or vLLM before setup. These presets use local defaults without cloud keys. CLIProxyAPI uses its default local port with `CLIPROXYAPI_API_KEY`.
+- **Custom endpoint** — Enter the compatible server's API base URL and an optional key. If `MERCURY_BASE_URL` is set, setup uses it and the optional `MERCURY_API_KEY` instead. Keep the current gateway to preserve its routing and billing settings.
+
+Setup requests the chosen provider's chat model list. Search by typing, move with the arrow keys and press Enter to select. If the catalog is unavailable, retry, enter a model ID manually or return to the providers. A manual model ID can still fail at chat time. Esc cancels a menu.
 
 Each named API service uses its own key variable. For example, set `ANTHROPIC_API_KEY` through your shell's secret manager and replace `MODEL_ID` with a model available on your account. Claude API requests have separate billing from Claude Pro or Max.
 

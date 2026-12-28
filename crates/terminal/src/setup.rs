@@ -1,6 +1,7 @@
 //! Profile-scoped defaults. Never collect or persist credentials in this file.
+mod auth;
 mod picker;
-use crate::providers::PRESETS;
+mod routes;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -59,54 +60,7 @@ fn ask(label: &str) -> Result<String> {
     Ok(line.trim().to_owned())
 }
 
-fn route(saved: Option<&(String, String)>) -> Result<Option<(String, String)>> {
-    let mut items = vec![("Current gateway", "Keep settings", "gateway")];
-    items.extend(PRESETS.iter().map(|p| (p.title, p.hint(), p.id)));
-    items.push(("Custom endpoint", "MERCURY_BASE_URL", "custom"));
-    let initial = saved
-        .and_then(|(name, _)| items.iter().position(|item| item.2 == name))
-        .unwrap_or(0);
-    let choice = picker::choose("02   Provider", &items, initial)?;
-    if choice == 0 {
-        return Ok(None);
-    }
-    let (_, _, name) = items[choice];
-    let preset = PRESETS.get(choice - 1);
-    if let Some(key) = preset.and_then(|p| p.key)
-        && !std::env::var(key).is_ok_and(|v| !v.trim().is_empty())
-    {
-        eprintln!("     Set {key} in your shell before starting chat.");
-    }
-    match name {
-        "custom" => eprintln!("     Set MERCURY_BASE_URL and, if needed, MERCURY_API_KEY."),
-        "nous" => eprintln!("     Sign in to Nous Portal on this profile before chatting."),
-        "anthropic" => eprintln!("     Claude API billing is separate from Pro and Max."),
-        _ => {}
-    }
-    if !matches!(name, "ollama" | "lmstudio" | "llamacpp" | "vllm") {
-        eprintln!("     API usage may incur charges.");
-    }
-    eprintln!("     Enter a model ID only. Never paste an API key here.");
-    let prior = saved.filter(|(id, _)| id == name).map(|(_, m)| m.as_str());
-    let mut model = ask(if prior.is_some() {
-        "Model [Enter to keep saved model]"
-    } else {
-        "Model"
-    })?;
-    if model.is_empty() {
-        model = prior.unwrap_or_default().to_owned();
-    }
-    ensure!(
-        !model.is_empty()
-            && !model.contains(char::is_control)
-            && !model.starts_with("sk-")
-            && !model.contains(char::is_whitespace),
-        "Enter a valid model ID"
-    );
-    Ok(Some((name.into(), model)))
-}
-
-pub fn run(root: &Path, profile: &str) -> Result<()> {
+pub async fn run(root: &Path, profile: &str) -> Result<()> {
     ensure!(
         io::stdin().is_terminal() && io::stderr().is_terminal(),
         "Run setup in an interactive terminal"
@@ -119,28 +73,27 @@ pub fn run(root: &Path, profile: &str) -> Result<()> {
         ("Full screen", "Terminal UI", "tui"),
     ];
     let tui = picker::choose("01   Launch mode", &modes, usize::from(saved.tui))? == 1;
-    let route = route(saved.route.as_ref())?;
+    let choice = routes::choose(root, saved.route.as_ref()).await?;
     eprintln!(
-        "\n  03   Review\n\n     Launch     {}",
+        "\n  Review\n\n     Launch     {}",
         if tui { "Full screen" } else { "Chat" }
     );
-    if let Some((name, model)) = &route {
-        eprintln!(
-            "     Provider   {name}  ·  {model}\n     Starting a new chat can reconfigure this profile's gateway."
-        );
+    if let Some(choice) = &choice {
+        choice.review();
     } else {
         eprintln!("     Provider   Current gateway");
     }
-    eprintln!("     No keys are saved. Setup sends no prompts.\n");
+    eprintln!("     Preferences contain no keys. Setup sends no prompts.\n");
     if !matches!(
         ask("Save settings and enable the short command if free? [y/N]")?
             .to_ascii_lowercase()
             .as_str(),
         "y" | "yes"
     ) {
-        eprintln!("     Cancelled. No settings changed.");
+        eprintln!("     Cancelled. Preferences unchanged.");
         return Ok(());
     }
+    let route = choice.map(|choice| choice.finish(root)).transpose()?;
     Preferences { tui, route }.save(root)?;
     let cmd = crate::launcher::link();
     eprintln!("\n  ✓  Ready   ·   {cmd}\n");

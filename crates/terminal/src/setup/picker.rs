@@ -8,7 +8,7 @@ use crossterm::{
 };
 use std::io::{self, Write};
 
-pub(super) type Item = (&'static str, &'static str, &'static str);
+pub(super) type Item<'a> = (&'a str, &'a str, &'a str);
 
 struct Raw;
 impl Drop for Raw {
@@ -20,14 +20,14 @@ impl Drop for Raw {
 
 struct Menu<'a> {
     title: &'a str,
-    items: &'a [Item],
+    items: &'a [Item<'a>],
     index: usize,
     query: String,
     matches: Vec<usize>,
 }
 
 impl<'a> Menu<'a> {
-    fn new(title: &'a str, items: &'a [Item], index: usize) -> Self {
+    fn new(title: &'a str, items: &'a [Item<'a>], index: usize) -> Self {
         Self {
             title,
             items,
@@ -45,7 +45,7 @@ impl<'a> Menu<'a> {
                     return i + 1 == n;
                 }
                 let (name, _, id) = self.items[i];
-                name.to_ascii_lowercase().contains(&q) || id.contains(&q)
+                name.to_ascii_lowercase().contains(&q) || id.to_ascii_lowercase().contains(&q)
             })
             .collect();
         self.index = 0;
@@ -73,6 +73,21 @@ impl<'a> Menu<'a> {
         None
     }
 
+    fn item_text(&self, i: usize, selected: bool, w: usize) -> String {
+        let (title, hint, _) = self.items[i];
+        let caret = if selected { '❯' } else { ' ' };
+        let text = if hint.is_empty() && w >= 46 {
+            format!("  {caret} {:2}  {title}", i + 1)
+        } else if w >= 46 {
+            format!("  {caret} {:2}  {title:20}  {hint}", i + 1)
+        } else if w >= 32 && hint == "Key detected" {
+            format!("{caret} {:2} {title} · Key set", i + 1)
+        } else {
+            format!("{caret} {:2} {title}", i + 1)
+        };
+        short(text.trim_end(), w)
+    }
+
     fn lines(&self, w: usize, h: usize) -> Vec<String> {
         let count = self.matches.len();
         let take = h.saturating_sub(5).clamp(1, 14);
@@ -98,16 +113,7 @@ impl<'a> Menu<'a> {
         }
         for &i in self.matches.iter().skip(start).take(take) {
             let selected = Some(&i) == self.matches.get(self.index);
-            let (title, hint, _) = self.items[i];
-            let caret = if selected { '❯' } else { ' ' };
-            let text = if w >= 46 {
-                format!("  {caret} {:2}  {title:20}  {hint}", i + 1)
-            } else if w >= 32 && hint == "Key detected" {
-                format!("{caret} {:2} {title} · Key set", i + 1)
-            } else {
-                format!("{caret} {:2} {title}", i + 1)
-            };
-            let text = short(text.trim_end(), w);
+            let text = self.item_text(i, selected, w);
             rows.push(if selected && std::env::var_os("NO_COLOR").is_none() {
                 format!("\x1b[1;38;2;255;215;0m{text}\x1b[0m")
             } else {
@@ -128,6 +134,52 @@ impl<'a> Menu<'a> {
     }
 }
 
+struct PasteGuard;
+impl Drop for PasteGuard {
+    fn drop(&mut self) {
+        let _ = execute!(io::stderr(), event::DisableBracketedPaste);
+    }
+}
+
+/// Read a credential without echo, clipboard writes or command history.
+pub(super) fn secret(label: &str) -> Result<String> {
+    terminal::enable_raw_mode()?;
+    let raw = Raw;
+    let paste = PasteGuard;
+    execute!(io::stderr(), event::EnableBracketedPaste)?;
+    eprint!("  {label} (hidden)  ›  ");
+    io::stderr().flush()?;
+    let mut value = String::new();
+    loop {
+        match event::read()? {
+            Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
+                KeyCode::Enter => break,
+                KeyCode::Esc => bail!("Setup cancelled"),
+                KeyCode::Backspace => {
+                    value.pop();
+                }
+                KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    bail!("Setup cancelled")
+                }
+                KeyCode::Char(c)
+                    if !k.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
+                {
+                    value.push(c)
+                }
+                _ => {}
+            },
+            Event::Paste(s) => value.push_str(s.trim()),
+            _ => {}
+        }
+        anyhow::ensure!(value.len() <= 16384, "Credential too long");
+    }
+    drop(paste);
+    drop(raw);
+    eprintln!();
+    anyhow::ensure!(!value.contains(char::is_control), "Invalid credential");
+    Ok(value.trim().to_owned())
+}
+
 fn erase(out: &mut impl Write, rows: usize) -> io::Result<()> {
     if rows > 1 {
         write!(out, "\x1b[{}A", rows - 1)?;
@@ -135,7 +187,7 @@ fn erase(out: &mut impl Write, rows: usize) -> io::Result<()> {
     write!(out, "\r\x1b[J")
 }
 
-pub(super) fn choose(title: &str, items: &[Item], initial: usize) -> Result<usize> {
+pub(super) fn choose(title: &str, items: &[Item<'_>], initial: usize) -> Result<usize> {
     if std::env::var("TERM").is_ok_and(|v| v == "dumb") {
         eprintln!("  {title}");
         for (i, (name, hint, _)) in items.iter().enumerate() {
@@ -178,7 +230,7 @@ pub(super) fn choose(title: &str, items: &[Item], initial: usize) -> Result<usiz
                 && matches!(key.code, KeyCode::Char('c' | 'd')))
         {
             erase(&mut out, previous)?;
-            bail!("Setup cancelled. No settings changed.");
+            bail!("Setup cancelled. Preferences unchanged.");
         }
         if let Some(i) = menu.key(key.code) {
             break i;

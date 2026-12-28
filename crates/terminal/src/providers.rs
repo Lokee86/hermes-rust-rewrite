@@ -248,6 +248,17 @@ pub(crate) const PRESETS: &[Preset] = &[
     },
 ];
 
+pub(crate) fn device_accounts() -> impl Iterator<Item = &'static mercury_engine::accounts::Provider>
+{
+    mercury_engine::accounts::CATALOG
+        .iter()
+        .filter(|p| p.flow == mercury_engine::accounts::Flow::DeviceCode)
+}
+
+pub(crate) fn store(root: &Path) -> Result<mercury_engine::credentials::EndpointStore> {
+    mercury_engine::credentials::EndpointStore::open(&root.join("providers"))
+}
+
 pub fn list() -> Result<()> {
     output_line!("Mercury providers for chat and tui\n");
     for preset in PRESETS {
@@ -258,6 +269,14 @@ pub fn list() -> Result<()> {
             preset.url
         );
     }
+    for account in device_accounts() {
+        output_line!(
+            "{:20} {:28} {}",
+            account.id,
+            "Device sign-in",
+            account.base_url
+        );
+    }
     output_line!(
         "custom               MERCURY_BASE_URL and optional MERCURY_API_KEY\nconfigured           Current profile and MERCURY_* environment\n\nUse --provider NAME --model ID with a new chat or tui.\nAPI usage may incur charges. Claude API billing is separate from Pro and Max."
     );
@@ -265,7 +284,19 @@ pub fn list() -> Result<()> {
 }
 
 pub fn select(root: &Path, name: &str, model: &str) -> Result<Route> {
+    if name == "nous" {
+        ensure!(
+            root.join("portal-oauth.json").is_file(),
+            "Run mercury setup and sign in to Nous Portal for this profile"
+        );
+    }
     resolve(root, name, model, |key| std::env::var(key).ok())
+}
+
+pub(crate) fn with_key(root: &Path, id: &str, key: &str, value: String) -> Result<Route> {
+    resolve(root, id, "catalog-discovery", |env| {
+        (env == key).then(|| value.clone())
+    })
 }
 
 fn resolve(
@@ -278,7 +309,14 @@ fn resolve(
         !model.trim().is_empty() && !model.contains(char::is_control),
         "Specify a non-empty model ID"
     );
-    let mut config = if name == "configured" {
+    let mut config = if let Some(id) = name.strip_prefix("saved:") {
+        store(root)?.config(id)?
+    } else if let Some(account) = device_accounts().find(|p| p.id == name) {
+        Config {
+            base_url: account.base_url.into(),
+            ..Config::default()
+        }
+    } else if name == "configured" {
         Config::from_profile_env(Some(root))
     } else if name == "custom" {
         Config {
@@ -314,6 +352,24 @@ fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn device_routes_are_distinct_from_key_routes() {
+        let mut count = 0;
+        for account in device_accounts() {
+            assert!(!PRESETS.iter().any(|p| p.id == account.id));
+            let cfg = resolve(Path::new("."), account.id, "model", |_| {
+                panic!("unexpected key read")
+            })
+            .unwrap();
+            assert!(cfg.api_key.is_empty());
+            assert_eq!(cfg.base_url, account.base_url);
+            count += 1;
+        }
+        assert!(count > 0);
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(select(tmp.path(), "nous", "auto").is_err());
+    }
+
     #[test]
     fn named_providers_only_read_their_own_key() {
         let mut ids = std::collections::HashSet::new();

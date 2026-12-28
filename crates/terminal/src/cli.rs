@@ -231,9 +231,34 @@ pub async fn run() -> Result<()> {
         options.session = Some("latest".into());
     }
     if matches!(options.command, Some(Action::Setup)) {
-        return crate::setup::run(&root, &clean_line(&options.profile));
+        return setup_profile(&root, &options.profile).await;
     }
     launch(options, root, explicit).await
+}
+
+/// Device sign-in and token refresh use the process profile, just like a gateway owner.
+/// Scope that environment to a child rather than changing it on a live Tokio runtime.
+async fn setup_profile(root: &std::path::Path, profile: &str) -> Result<()> {
+    if std::env::var_os("MERCURY_DATA_DIR").as_deref() != Some(root.as_os_str()) {
+        let base = if profile == "default" {
+            root
+        } else {
+            root.parent()
+                .and_then(std::path::Path::parent)
+                .context("Invalid profile directory")?
+        };
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .env("MERCURY_DATA_DIR", root)
+            .arg("--data-dir")
+            .arg(base)
+            .arg("--profile")
+            .arg(profile)
+            .arg("setup")
+            .status()?;
+        ensure!(status.success(), "Setup did not finish");
+        return Ok(());
+    }
+    crate::setup::run(root, &clean_line(profile)).await
 }
 
 fn resolve_launch(
