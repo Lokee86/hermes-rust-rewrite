@@ -21,7 +21,7 @@ async fn feishu_chat_and_card_action_replay_keep_one_native_result_at_the_origin
     push.ready().await;
 
     let chat = dm("feishu-chat-1", "oc_group", "hello");
-    assert_eq!(push.push(chat.clone()).await.route.is_some(), true);
+    assert!(push.push(chat.clone()).await.route.is_some());
     let first = push.sent().await;
     assert_eq!(first.attempt.payload.room, chat.room);
     assert_eq!(first.attempt.reply_anchor.as_deref(), Some(chat.id.as_str()));

@@ -4,7 +4,7 @@
 
 ## Verifying an installed package
 
-Run `cargo test --locked -p mercury-gateway-core --lib feishu_chat_and_card_action_replay` for the [shared owner fixture](src/messaging/reconnect_conformance.rs). It uses a test transport. For [#741](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/741), record the Mercury revision, installed package version and date alongside these separate checks.
+Run `cargo test --locked -p mercury-gateway-core --lib feishu_chat_and_card_action_replay` for the [shared owner fixture](src/messaging/reconnect_tests.rs). It uses a test transport. For [#741](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/741), record the Mercury revision, installed package version and date alongside these separate checks.
 
 1. Import into a disposable profile without the package. Confirm the review reports the missing package and no connection starts.
 2. Install and review the package, reconnect a controlled account and verify its intended chat. Send a text message and answer a card interaction. Check the chat reply, card decision and the reviewed account mapping.

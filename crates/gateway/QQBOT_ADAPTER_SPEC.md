@@ -4,7 +4,7 @@
 
 ## Verifying an installed package
 
-Run `cargo test --locked -p mercury-gateway-core --lib qq_bot_conversation_replay` for the [shared owner fixture](src/messaging/reconnect_conformance.rs). It uses a test transport. For [#743](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/743), record the Mercury revision, installed package version, account type and date alongside these separate checks.
+Run `cargo test --locked -p mercury-gateway-core --lib qq_bot_conversation_replay` for the [shared owner fixture](src/messaging/reconnect_tests.rs). It uses a test transport. For [#743](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/743), record the Mercury revision, installed package version, account type and date alongside these separate checks.
 
 1. Import into a disposable profile without the package. Confirm the review reports the unavailable package and no connection starts.
 2. Install and review the package, reconnect a controlled account and verify its intended conversation. Send a message and check the reply through the reviewed destination.
