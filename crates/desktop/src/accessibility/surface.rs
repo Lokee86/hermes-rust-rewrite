@@ -182,10 +182,13 @@ impl Read {
         (self.dialog, role as u8, key).hash(&mut hasher);
         const LABEL_BIT: u64 = 1 << 63;
         let mut id = NodeId(hasher.finish() | LABEL_BIT);
-        while !self.used.insert(id) {
-            id.0 = id.0.wrapping_add(1) | LABEL_BIT;
+        loop {
+            if self.used.insert(id) {
+                return id;
+            }
+            // The only successor outside the label range is zero after u64::MAX.
+            id.0 = id.0.wrapping_add(1).max(LABEL_BIT);
         }
-        id
     }
 
     fn push(&mut self, mut node: Node, bounds: Rectangle, key: impl std::hash::Hash) {

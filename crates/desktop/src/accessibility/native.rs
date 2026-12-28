@@ -108,6 +108,13 @@ thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
+// Win32 BOOL treats every nonzero value as true. Never construct AccessKit
+// for a visible HWND, even temporarily.
+#[cfg(any(target_os = "windows", test))]
+fn install_while_hidden<T>(visible: i32, install: impl FnOnce() -> T) -> Option<T> {
+    (visible == 0).then(install)
+}
+
 fn adapter(window: &dyn window::Window, wake: Wake) -> Option<Adapter> {
     #[cfg(target_os = "windows")]
     {
@@ -120,10 +127,9 @@ fn adapter(window: &dyn window::Window, wake: Wake) -> Option<Adapter> {
         // AccessKit's SubclassingAdapter::new panics if the HWND is already visible.
         // Install before set_mode, and retain the adapter across subsequent shows.
         // SAFETY: window::run supplies the live main window on its owner thread.
-        match unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd.0) } {
-            0 => Some(Adapter::new(hwnd, wake, ReadOnly)),
-            _ => None,
-        }
+        let visible =
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd.0) };
+        install_while_hidden(visible, || Adapter::new(hwnd, wake, ReadOnly))
     }
     #[cfg(target_os = "macos")]
     {
@@ -310,7 +316,10 @@ async fn initial_activation_bypasses_a_full_update_queue_and_its_debounce() {
     // A burst produces one direct read of the current view, no second
     // application message (which would schedule a redraw on every window).
     tokio::time::advance(std::time::Duration::from_millis(32)).await;
-    let Some(Action::Window(GetScaleFactor(w, reply))) = requests.next().await else {
+    let request = tokio::time::timeout(std::time::Duration::from_millis(64), requests.next())
+        .await
+        .expect("refresh did not arrive after the debounce interval");
+    let Some(Action::Window(GetScaleFactor(w, reply))) = request else {
         panic!("a refresh must query the window without dispatching a message");
     };
     assert_eq!(w, id);

@@ -3,6 +3,15 @@ use accesskit::{Node, NodeId, Rect, Role, TreeId};
 use iced::futures::StreamExt;
 use iced_runtime::{Action, task, window::Action as Window};
 
+#[test]
+fn only_hidden_windows_can_be_subclassed() {
+    assert_eq!(install_while_hidden(0, || 42), Some(42));
+    for visible in [1, -1] {
+        let installed: Option<()> = install_while_hidden(visible, || panic!("visible HWND"));
+        assert!(installed.is_none());
+    }
+}
+
 struct Headless;
 impl raw_window_handle::HasWindowHandle for Headless {
     fn window_handle(

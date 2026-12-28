@@ -196,18 +196,47 @@ fn annotations_preserve_paint_pointer_clicks_and_tooltips() {
             tooltip::Position::Right,
         )
         .into();
-        let content = if annotated {
+        let mut content = if annotated {
             Element::new(Annotated(inner, |_: &mut dyn Operation, _: Rectangle| {}))
         } else {
             inner
         };
-        let mut ui =
-            UserInterface::build(content, Size::new(300., 90.), Cache::new(), &mut renderer);
+        let viewport = Rectangle::with_size(Size::new(300., 90.));
         let cursor = if hover {
             mouse::Cursor::Available(iced::Point::new(10., 12.))
         } else {
             mouse::Cursor::Unavailable
         };
+        // A screenshot can precede iced's overlay pass. Check that the hovered
+        // widget actually offers a tooltip before exercising the normal UI.
+        let mut tree = Tree::new(&content);
+        let widget = content.as_widget_mut();
+        let node = widget.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let layout = Layout::new(&node);
+        widget.update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::CursorMoved {
+                position: iced::Point::new(10., 12.),
+            }),
+            layout,
+            cursor,
+            &renderer,
+            &mut iced_core::clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+        assert_eq!(
+            widget
+                .overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO)
+                .is_some(),
+            hover
+        );
+
+        let mut ui = UserInterface::build(content, viewport.size(), Cache::new(), &mut renderer);
         let mut messages = Vec::new();
         let events = [
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
