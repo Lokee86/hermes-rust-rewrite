@@ -172,7 +172,6 @@ fn exercise_picker(root: &Path, url: &str) -> Result<()> {
         let endpoint = format!("{url}\r");
         let mut screen = String::new();
         for (label, reply) in [
-            ("Full screen", "\r"),
             ("Current gateway", "custom\r"),
             ("API base URL  ", endpoint.as_str()),
             ("(hidden)", "fixture-only-secret\r"),

@@ -15,7 +15,9 @@ const FILE: &str = "terminal-preferences.json";
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Preferences {
-    pub tui: bool,
+    // Accept the original launch preference without saving it again.
+    #[serde(default, rename = "tui", skip_serializing)]
+    _legacy_mode: bool,
     pub route: Option<(String, String)>,
 }
 
@@ -68,16 +70,8 @@ pub async fn run(root: &Path, profile: &str) -> Result<()> {
     brand("Setup");
     eprintln!("     Profile  ·  {profile}\n");
     let saved = Preferences::read(root).unwrap_or_default();
-    let modes = [
-        ("Chat", "Command line", "chat"),
-        ("Full screen", "Terminal UI", "tui"),
-    ];
-    let tui = picker::choose("01   Launch mode", &modes, usize::from(saved.tui))? == 1;
     let choice = routes::choose(root, saved.route.as_ref()).await?;
-    eprintln!(
-        "\n  Review\n\n     Launch     {}",
-        if tui { "Full screen" } else { "Chat" }
-    );
+    eprintln!("\n  Review\n");
     if let Some(choice) = &choice {
         choice.review();
     } else {
@@ -94,14 +88,18 @@ pub async fn run(root: &Path, profile: &str) -> Result<()> {
         return Ok(());
     }
     let route = choice.map(|choice| choice.finish(root)).transpose()?;
-    Preferences { tui, route }.save(root)?;
+    Preferences {
+        route,
+        ..Default::default()
+    }
+    .save(root)?;
     let cmd = crate::launcher::link();
     eprintln!("\n  ✓  Ready   ·   {cmd}\n");
     if cmd != "mercury" {
         eprintln!("     Short command unavailable. Use mercury-cli.\n");
     }
     eprintln!(
-        "     {cmd} chat     Command line\n     {cmd} tui      Full screen\n     {cmd} setup    Preferences\n     {cmd} update   Update both\n"
+        "     {cmd} chat     Command line\n     {cmd} setup    Preferences\n     {cmd} update   Update CLI\n"
     );
     Ok(())
 }

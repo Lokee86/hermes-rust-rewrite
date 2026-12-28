@@ -123,7 +123,7 @@ async fn model(config: &Route, prior: Option<&str>, id: &str) -> Result<Option<S
         }
         items.push(("Enter a model ID manually", "", "manual"));
         items.push(("Back to providers", "", "back"));
-        let index = picker::choose("03   Model", &items, initial)?;
+        let index = picker::choose("02   Model", &items, initial)?;
         if let Some(selected) = models.get(index) {
             return Ok(Some(selected.clone()));
         }
@@ -224,7 +224,7 @@ pub(super) async fn choose(
         .and_then(|(name, _)| items.iter().position(|item| item.2 == name))
         .unwrap_or(0);
     loop {
-        let index = picker::choose("02   Provider", &items, initial)?;
+        let index = picker::choose("01   Provider", &items, initial)?;
         if index == 0 {
             return Ok(None);
         }

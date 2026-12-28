@@ -120,7 +120,7 @@ pub fn update(preview: bool, main: bool) -> Result<()> {
         current
     };
     eprintln!(
-        "  ◈  Mercury  ·  updating from {branch}\n     Building the CLI and TUI together. This may take a few minutes."
+        "  ◈  Mercury  ·  updating from {branch}\n     Building the CLI. This may take a few minutes."
     );
     let status = crate::progress::run(&mut install_command(root, branch))
         .context("Could not start Cargo. Check your Rust installation.")?;

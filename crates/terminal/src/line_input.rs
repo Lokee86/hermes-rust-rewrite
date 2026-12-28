@@ -37,11 +37,6 @@ pub fn context(model: &str, profile: &str) {
 pub fn status(message: &str) -> io::Result<()> {
     let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
     let text = visible(&clean(message));
-    let text = if text.contains("F2 reviews") {
-        "Request pending".to_string()
-    } else {
-        text
-    };
     if state.prefs.verbose == "off" || (state.prefs.verbose == "new" && text == state.last_status) {
         return Ok(());
     }
@@ -197,7 +192,7 @@ fn accept(event: Event) -> io::Result<Option<String>> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                write!(out, "{} ", crate::tui::display::timestamp(now))?;
+                write!(out, "{} ", crate::display::timestamp(now))?;
             }
             write!(out, "❯ {}\r\n", visible(&line))?;
             Some(line)
@@ -228,7 +223,7 @@ struct Display {
     pending: String,
     below: usize,
     overlay: usize,
-    prefs: crate::tui::display::Display,
+    prefs: crate::display::Display,
     context: String,
     status: String,
     last_status: String,

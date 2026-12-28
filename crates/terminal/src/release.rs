@@ -221,7 +221,7 @@ pub fn install() -> Result<PathBuf> {
     }
     eprintln!("     Downloading {asset}");
     download(&asset, &stage.0.join("package.tar.gz"))?;
-    eprintln!("     Verifying and installing the CLI and TUI");
+    eprintln!("     Verifying and installing the CLI");
     unpack(&stage.0, &expected)?;
     // Recheck after the download, including a competing installation.
     if installed_hash(&exe, &record)? != current {

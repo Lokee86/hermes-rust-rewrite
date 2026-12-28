@@ -1,5 +1,3 @@
-use super::model::{App, Message, now_secs};
-use ratatui::{buffer::Buffer, style::Color};
 use std::io::{self, Write};
 
 pub(crate) struct Display {
@@ -9,7 +7,6 @@ pub(crate) struct Display {
     pub verbose: String,
     pub compact: bool,
     pub skin: String,
-    pub redraw: bool,
 }
 impl Default for Display {
     fn default() -> Self {
@@ -20,7 +17,6 @@ impl Default for Display {
             verbose: "new".into(),
             compact: false,
             skin: "default".into(),
-            redraw: false,
         }
     }
 }
@@ -35,64 +31,6 @@ impl Display {
             _ => return None,
         })
     }
-    pub fn apply(&self, buffer: &mut Buffer) {
-        if self.skin == "default" {
-            return;
-        }
-        for cell in &mut buffer.content {
-            if cell.fg == super::view::GOLD {
-                cell.fg = self.accent();
-            }
-            if self.skin == "light" {
-                if cell.bg == super::view::PANEL || cell.bg == Color::Rgb(16, 16, 20) {
-                    cell.bg = Color::Rgb(248, 248, 248);
-                }
-                if cell.fg == crate::banner::ACCENT {
-                    cell.fg = self.accent();
-                }
-                if cell.fg == super::view::INK {
-                    cell.fg = Color::Rgb(25, 25, 30);
-                }
-                if cell.fg == super::view::MUTED || cell.fg == crate::banner::MUTED {
-                    cell.fg = Color::Rgb(80, 80, 90);
-                }
-            }
-        }
-    }
-    fn accent(&self) -> Color {
-        match self.skin.as_str() {
-            "light" => Color::Rgb(125, 80, 0),
-            "mint" => Color::Rgb(100, 210, 150),
-            "blue" => Color::Rgb(100, 170, 255),
-            _ => super::view::GOLD,
-        }
-    }
-}
-
-pub(super) fn command(app: &mut App, text: &str) -> bool {
-    let (name, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-    let arg = arg.trim().to_lowercase();
-    let notice = match name {
-        "/redraw" => {
-            app.display.redraw = true;
-            "Display redrawn".into()
-        }
-        "/palette" => {
-            app.editor.clear();
-            app.editor.insert("/");
-            app.completion.reopen();
-            return true;
-        }
-        "/copy" => copy(app, &arg),
-        _ => match app.display.setting(name, &arg) {
-            Some(result) => result,
-            None => return false,
-        },
-    };
-    app.prompt_history.record(text);
-    app.editor.clear();
-    app.notice(notice);
-    true
 }
 fn toggle(value: &mut bool, arg: &str, label: &str) -> String {
     match arg {
@@ -149,27 +87,6 @@ fn verbose(display: &mut Display, arg: &str) -> String {
     }
     format!("verbose {}", display.verbose)
 }
-fn copy(app: &App, arg: &str) -> String {
-    let messages: Vec<_> = app
-        .messages
-        .iter()
-        .filter(|message| {
-            !message.user && !message.failed && !message.notice && !message.text.is_empty()
-        })
-        .collect();
-    let index = if arg.is_empty() {
-        messages.len().checked_sub(1)
-    } else {
-        arg.parse::<usize>()
-            .ok()
-            .and_then(|index| index.checked_sub(1))
-    };
-    let Some(message) = index.and_then(|index| messages.get(index)) else {
-        return "Usage: /copy [1-based assistant message number]; no matching reply".into();
-    };
-    clipboard(&message.text)
-}
-
 pub(crate) fn clipboard(text: &str) -> String {
     if text.len() > 128 * 1024 {
         return "Reply exceeds the terminal clipboard limit".into();
@@ -205,58 +122,23 @@ fn base64(bytes: &[u8]) -> String {
 pub(crate) fn timestamp(seconds: u64) -> String {
     format!("[{:02}:{:02} UTC]", seconds / 3600 % 24, seconds / 60 % 60)
 }
-impl App {
-    pub fn notice(&mut self, text: String) {
-        self.status = text.clone();
-        self.messages.push(Message {
-            user: false,
-            text,
-            failed: false,
-            created: now_secs(),
-            notice: true,
-        });
-        self.follow = true;
-    }
-}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn local_display_commands_change_actual_state() {
-        let mut app = App::new("default", None);
-        for command_text in [
-            "/footer off",
-            "/statusbar top",
-            "/timestamps on",
-            "/verbose density on",
-            "/skin light",
-            "/redraw",
-        ] {
-            assert!(command(&mut app, command_text));
-        }
-        assert!(!app.display.footer);
-        assert_eq!(app.display.statusbar, "top");
-        assert!(app.display.timestamps);
-        assert!(app.display.compact);
-        assert_eq!(app.display.skin, "light");
-        assert!(app.display.redraw);
-    }
-    #[test]
-    fn invalid_arguments_leave_preferences_unchanged() {
-        let mut app = App::new("default", None);
-        command(&mut app, "/skin nonexistent");
-        command(&mut app, "/footer banana");
-        assert_eq!(app.display.skin, "default");
-        assert!(app.display.footer);
-        assert!(app.status.contains("Usage:"));
-    }
-    #[test]
-    fn palette_opens_completions_and_unknown_commands_are_forwardable() {
-        let mut app = App::new("default", None);
-        assert!(command(&mut app, "/palette"));
-        assert_eq!(app.editor.text, "/");
-        assert!(!app.completion.candidates("/").is_empty());
-        assert!(!command(&mut app, "/model"));
+    fn display_preferences_and_aliases() {
+        let mut prefs = Display::default();
+        prefs.setting("/skin", "mint");
+        prefs.setting("/footer", "off");
+        prefs.setting("/ts", "on");
+        prefs.setting("/sb", "off");
+        assert_eq!(prefs.skin, "mint");
+        assert!(!prefs.footer && prefs.timestamps);
+        assert_eq!(prefs.statusbar, "off");
+        assert!(prefs.setting("/skin", "invalid").unwrap().contains("Usage"));
+        assert_eq!(prefs.skin, "mint");
+        assert!(prefs.setting("/model", "").is_none());
     }
     #[test]
     fn clipboard_encoding_and_timestamp_are_exact() {

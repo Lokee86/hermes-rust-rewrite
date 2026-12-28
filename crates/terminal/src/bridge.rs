@@ -9,19 +9,7 @@ pub enum Command {
     Slash(String),
     Cancel,
     New,
-    Respond {
-        id: String,
-        generation: u64,
-        response: Response,
-    },
     Quit,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Response {
-    ApproveOnce,
-    Deny,
-    Answer(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +52,7 @@ pub struct Ui {
 }
 
 pub struct Backend {
+    pub interactive: bool,
     pub commands: UnboundedReceiver<Command>,
     pub events: UnboundedSender<Event>,
 }
@@ -79,6 +68,7 @@ pub fn pair(profile: String, session: Option<String>) -> (Ui, Backend) {
             events: output,
         },
         Backend {
+            interactive: false,
             commands: input,
             events,
         },
@@ -88,7 +78,18 @@ pub fn pair(profile: String, session: Option<String>) -> (Ui, Backend) {
 pub fn during_turn(text: &str) -> bool {
     matches!(
         text.split_whitespace().next(),
-        Some("/btw" | "/queue" | "/q" | "/steer" | "/s")
+        Some(
+            "/btw"
+                | "/queue"
+                | "/q"
+                | "/steer"
+                | "/s"
+                | "/goal"
+                | "/subgoal"
+                | "/loop"
+                | "/approve"
+                | "/deny"
+        )
     )
 }
 
@@ -147,6 +148,7 @@ pub fn local_commands() -> Vec<SlashCommand> {
         ("/skin", "List or select colors"),
         ("/verbose", "Change tool detail"),
         ("/copy", "Copy an assistant reply"),
+        ("/sessions", "List conversations"),
         ("/resume", "List chats or resume by title or ID"),
         ("/branch", "Branch this conversation"),
         ("/fork", "Branch this conversation"),

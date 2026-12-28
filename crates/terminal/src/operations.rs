@@ -169,5 +169,5 @@ pub async fn copy_reply(connection: &Connection, id: &str, arg: &str) -> Result<
         replies.nth(index)
     }
     .context("No matching reply")?;
-    Ok(crate::tui::display::clipboard(text))
+    Ok(crate::display::clipboard(text))
 }

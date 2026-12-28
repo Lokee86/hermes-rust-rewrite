@@ -18,25 +18,22 @@ use std::{
     after_help = "Provider settings use MERCURY_BASE_URL, MERCURY_MODEL and MERCURY_API_KEY.\nUse mercury gateway --help for gateway and service commands."
 )]
 struct Options {
-    /// Open the full-screen interface.
-    #[arg(long, global = true, conflicts_with = "query")]
-    tui: bool,
     /// Start with a prompt. Use -Q to exit after the reply.
     #[arg(short = 'q', long, global = true)]
     query: Option<String>,
     /// Send a single prompt and exit.
-    #[arg(short='z',long,conflicts_with_all=["query","query_file","tui"])]
+    #[arg(short='z',long,conflicts_with_all=["query","query_file"])]
     oneshot: Option<String>,
     /// Suppress session diagnostics for scripts.
     #[arg(short = 'Q', long, global = true)]
     quiet: bool,
     /// Read one UTF-8 prompt from a file or use - for stdin.
-    #[arg(long, global = true, conflicts_with_all = ["query","tui"])]
+    #[arg(long, global = true, conflicts_with_all = ["query"])]
     query_file: Option<PathBuf>,
     /// Resume the most recent conversation.
     #[arg(short='c',long="continue",global=true,conflicts_with_all=["session","provider"])]
     latest: bool,
-    /// Configure the profile gateway for a new chat or TUI. See providers for API billing.
+    /// Configure the profile gateway for a new chat. See providers for API billing.
     #[arg(long, global = true, requires = "model", conflicts_with = "session")]
     provider: Option<String>,
     /// Model ID for this provider.
@@ -84,7 +81,7 @@ enum Action {
     Worktree(crate::worktree::WorktreeArgs),
     /// Choose how Mercury opens and set a provider for new chats.
     Setup,
-    /// Update both terminal modes from the installation channel.
+    /// Update the CLI from the installation channel.
     Update {
         /// Follow the terminal preview branch.
         #[arg(long, conflicts_with = "main")]
@@ -143,8 +140,6 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Open the full screen Mercury terminal interface.
-    Tui,
     /// Print the Mercury terminal version.
     Version,
 }
@@ -200,12 +195,8 @@ pub async fn run() -> Result<()> {
     }
     normalize(&mut options)?;
     ensure!(
-        options.provider.is_none()
-            || matches!(
-                options.command,
-                None | Some(Action::Chat { .. } | Action::Tui)
-            ),
-        "Provider selection requires a new chat or tui"
+        options.provider.is_none() || matches!(options.command, None | Some(Action::Chat { .. })),
+        "Provider selection requires a new chat"
     );
     match &options.command {
         Some(Action::Update { preview, main }) => return crate::launcher::update(*preview, *main),
@@ -265,24 +256,16 @@ fn resolve_launch(
     options: &mut Options,
     root: &std::path::Path,
 ) -> Result<(Action, Option<crate::providers::Route>)> {
-    let defaults = if matches!(
-        options.command,
-        None | Some(Action::Chat { .. } | Action::Tui)
-    ) && options.provider.is_none()
+    let defaults = if matches!(options.command, None | Some(Action::Chat { .. }))
+        && options.provider.is_none()
     {
         crate::setup::Preferences::read(root)?
     } else {
         Default::default()
     };
-    let command = options.command.take().unwrap_or_else(|| {
-        if defaults.tui && io::stdin().is_terminal() && io::stdout().is_terminal() {
-            Action::Tui
-        } else {
-            Action::Chat {
-                prompt: Vec::new(),
-                once: false,
-            }
-        }
+    let command = options.command.take().unwrap_or(Action::Chat {
+        prompt: Vec::new(),
+        once: false,
     });
     let provider = options
         .provider
@@ -307,13 +290,14 @@ async fn launch_chat(
         !once || prompt.is_some(),
         "chat --oneshot requires a prompt"
     );
-    let (ui, backend) = bridge::pair(options.profile, options.session.clone());
-    let worker = tokio::spawn(client::run(root, options.session, backend, provider));
     let seeded = explicit
         && !once
         && !options.quiet
         && io::stdin().is_terminal()
         && io::stdout().is_terminal();
+    let (ui, mut backend) = bridge::pair(options.profile, options.session.clone());
+    backend.interactive = seeded || prompt.is_none();
+    let worker = tokio::spawn(client::run(root, options.session, backend, provider));
     let result = if seeded {
         interactive(ui, prompt).await
     } else if let Some(prompt) = prompt {
@@ -378,20 +362,6 @@ async fn launch(mut options: Options, root: PathBuf, explicit: bool) -> Result<(
         }
         Action::Chat { prompt, once } => {
             launch_chat(options, root, provider, explicit, prompt, once).await
-        }
-        Action::Tui => {
-            ensure!(
-                io::stdin().is_terminal() && io::stdout().is_terminal(),
-                "The Mercury TUI needs an interactive terminal; use 'chat' with piped input"
-            );
-            let (ui, backend) = bridge::pair(options.profile, options.session.clone());
-            let commands = ui.commands.clone();
-            let worker = tokio::spawn(client::run(root, options.session, backend, provider));
-            let _ = commands.send(Command::Intro);
-            let _ = commands.send(Command::Discover);
-            let result = crate::tui::run(ui).await;
-            let _ = commands.send(Command::Quit);
-            finish(worker, result).await
         }
         Action::Inventory(inventory) => {
             let (name, json) = inventory_args(&inventory);
@@ -819,29 +789,50 @@ fn display_event(ui: &mut Ui, busy: &mut bool, event: Event) -> Result<()> {
         Event::Done => {
             *busy = false;
             write("\n")?;
+            crate::line_input::status("Ready")?;
         }
         Event::Error(error) => {
             *busy = false;
+            crate::line_input::status("Error")?;
             write(&format!("Mercury: {}\n", terminal_text(&error)))?;
         }
         Event::Draft(text) => crate::line_input::draft(&text)?,
         Event::Notice(text) => write(&format!("\n{}\n", terminal_text(&text)))?,
         Event::Status(status) => crate::line_input::status(&status)?,
         Event::Busy(active) => *busy = active,
-        Event::Requests(requests) => {
-            for request in requests {
-                write(&format!(
-                    "{}\n{}\n",
-                    terminal_text(&request.title),
-                    terminal_text(&request.details)
-                ))?;
-                write(&format!(
-                    "Use 'mercury-cli --session ID respond --prompt-id {} --generation {} --choice once|deny' or --answer TEXT.\n",
-                    clean_line(&request.id),
-                    request.generation
-                ))?;
-            }
-        }
+        Event::Requests(requests) => display_requests(requests)?,
+    }
+    Ok(())
+}
+
+fn display_requests(requests: Vec<bridge::PendingRequest>) -> Result<()> {
+    use crate::bridge::RequestKind;
+    use crate::line_input::write;
+    for request in requests {
+        write(&format!(
+            "{}\n{}\n",
+            terminal_text(&request.title),
+            terminal_text(&request.details)
+        ))?;
+        let suffix = match request.kind {
+            RequestKind::Approval {
+                allow_once: true,
+                allow_deny: true,
+            } => "--choice once or --choice deny",
+            RequestKind::Approval {
+                allow_once: true, ..
+            } => "--choice once",
+            RequestKind::Approval {
+                allow_deny: true, ..
+            } => "--choice deny",
+            RequestKind::Approval { .. } => continue,
+            RequestKind::Clarification => "--answer TEXT",
+        };
+        write(&format!(
+            "Use 'mercury-cli --session ID respond --prompt-id {} --generation {}' with {suffix}.\n",
+            clean_line(&request.id),
+            request.generation
+        ))?;
     }
     Ok(())
 }
@@ -854,13 +845,6 @@ fn normalize(options: &mut Options) -> Result<()> {
         );
         options.session = Some(target.clone());
         options.command = None;
-    }
-    if options.tui {
-        ensure!(
-            matches!(options.command, None | Some(Action::Tui)),
-            "Use --tui without another command"
-        );
-        options.command = Some(Action::Tui);
     }
     if options.query.is_some() || options.query_file.is_some() {
         ensure!(
@@ -885,7 +869,7 @@ fn normalize(options: &mut Options) -> Result<()> {
         ensure!(
             matches!(
                 options.command,
-                None | Some(Action::Chat { .. } | Action::Tui | Action::Follow)
+                None | Some(Action::Chat { .. } | Action::Follow)
             ),
             "Use a specific session ID for this command"
         );

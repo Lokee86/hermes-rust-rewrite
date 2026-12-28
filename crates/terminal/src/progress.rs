@@ -11,7 +11,7 @@ fn stage(line: &str) -> Option<&'static str> {
     match key {
         "Updating" | "Downloading" | "Downloaded" | "Fetching" => Some("Downloading dependencies"),
         "Compiling" | "Blocking" if line.contains("file lock") => Some("Waiting for Cargo"),
-        "Compiling" => Some("Building CLI and TUI"),
+        "Compiling" => Some("Building CLI"),
         "Finished" | "Replacing" | "Replaced" | "Installed" => Some("Installing Mercury"),
         "Installing" if line.contains("mercury-cli v") => Some("Preparing Mercury"),
         _ => None,
@@ -97,7 +97,7 @@ mod tests {
     fn cargo_progress_does_not_swallow_errors() {
         assert_eq!(
             super::stage("  Compiling mercury-cli v0.5.0"),
-            Some("Building CLI and TUI")
+            Some("Building CLI")
         );
         assert_eq!(
             super::stage("  Updating git repository"),

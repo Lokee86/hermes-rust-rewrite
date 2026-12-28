@@ -52,6 +52,7 @@ async fn model(Json(request): Json<Value>) -> ([(header::HeaderName, &'static st
         _ if last["role"] == "tool" && last["tool_call_id"] == "clock_call" => "clock",
         "from pipe" => "pipe",
         "from terminal" => "terminal",
+        _ if text.contains("fixture objective") => "goal result",
         "follow up"
             if messages
                 .iter()
@@ -167,7 +168,7 @@ async fn interactive_chat_restores_the_terminal() -> Result<()> {
     result?
 }
 
-fn chat_pty(root: &Path, url: &str, tui: bool, seed: bool) -> Result<()> {
+fn chat_pty(root: &Path, url: &str, bare: bool, seed: bool) -> Result<()> {
     let pair = native_pty_system().openpty(PtySize {
         rows: 28,
         cols: 94,
@@ -184,8 +185,7 @@ fn chat_pty(root: &Path, url: &str, tui: bool, seed: bool) -> Result<()> {
     cmd.env("MERCURY_MODEL", "fixture-model");
     cmd.arg("--data-dir");
     cmd.arg(root);
-    // Bare launch honors saved TUI preference. Explicit chat overrides it.
-    if !tui {
+    if !bare {
         cmd.arg("chat");
         if seed {
             cmd.arg("-q");
@@ -209,26 +209,14 @@ fn chat_pty(root: &Path, url: &str, tui: bool, seed: bool) -> Result<()> {
     let deadline = Instant::now() + LIMIT;
     let result = (|| -> Result<()> {
         for (expected, keys) in [
-            (
-                if tui {
-                    "Connected to Mercury"
-                } else if seed {
-                    "Hello pipe"
-                } else {
-                    "❯"
-                },
-                "/model\r",
-            ),
+            (if seed { "Hello pipe" } else { "❯" }, "/model\r"),
             ("fixture-model (openai-compatible)", "/timestamps on\r"),
             ("timestamps (UTC) on", "/insights 7\r"),
             ("days                 7", "from terminal\r"),
-            ("Hello terminal", "/title MercuryFixture\r"),
+            ("Hello terminal", "/goal fixture objective\r"),
+            ("Hello goal result", "/title MercuryFixture\r"),
             ("MercuryFixture", "\x11"),
-            ("", ""),
         ] {
-            if expected.is_empty() && !tui {
-                break;
-            }
             loop {
                 let bytes = rx
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -239,20 +227,13 @@ fn chat_pty(root: &Path, url: &str, tui: bool, seed: bool) -> Result<()> {
                         )
                     })?;
                 vt.process(&bytes);
-                if expected.is_empty() {
-                    if !vt.screen().alternate_screen() {
-                        break;
-                    }
-                } else if vt.screen().alternate_screen() == tui
+                if !vt.screen().alternate_screen()
                     && vt
                         .screen()
                         .contents()
                         .to_lowercase()
                         .contains(&expected.to_lowercase())
                 {
-                    if expected.is_empty() && !tui {
-                        break;
-                    }
                     input.write_all(keys.as_bytes())?;
                     input.flush()?;
                     break;
@@ -459,15 +440,13 @@ async fn approval_is_explicit_and_bound_to_the_original_generation() -> Result<(
 #[path = "terminal/clarification.rs"]
 mod clarification;
 
-#[path = "terminal/tui_flow.rs"]
-mod tui_flow;
-
 #[tokio::test]
-async fn invalid_arguments_and_redirected_tui_leave_the_owner_stopped() -> Result<()> {
+async fn invalid_arguments_and_removed_modes_leave_the_owner_stopped() -> Result<()> {
     let home = tempfile::tempdir()?;
     let root = home.path();
     for args in [
         &["tui"][..],
+        &["--tui"],
         &["--profile", "../outside", "chat", "hello"],
         &["--profile", "missing", "chat", "hello"],
         &["chat"],
@@ -522,7 +501,7 @@ async fn model_failure_does_not_print_a_successful_reply() -> Result<()> {
 mod providers;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bare_command_accepts_pipes_even_with_full_screen_default() -> Result<()> {
+async fn bare_command_accepts_pipes_with_legacy_preferences() -> Result<()> {
     let home = tempfile::tempdir()?;
     let root = home.path();
     std::fs::write(
@@ -585,7 +564,6 @@ fn setup_pty(root: &Path, save: bool) -> Result<()> {
     let result = (|| -> Result<()> {
         let mut screen = String::new();
         for (label, reply) in [
-            ("Full screen", if save { "\x1b[B\r" } else { "2\r" }),
             ("Key detected", if save { "\x1b[A\x1b[B\r" } else { "1\r" }),
             ("Save settings", if save { "y\r" } else { "n\r" }),
             (if save { "Ready" } else { "Cancelled" }, ""),
@@ -605,7 +583,7 @@ fn setup_pty(root: &Path, save: bool) -> Result<()> {
                 ensure!(path.exists() == save);
                 if save {
                     let data: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-                    ensure!(data == json!({"tui":true,"route":null}));
+                    ensure!(data == json!({"route":null}));
                 }
                 return Ok(());
             }
@@ -655,6 +633,8 @@ async fn normal_commands_use_the_selected_profile_without_inference() -> Result<
         for name in [
             "/help",
             "/history",
+            "/sessions",
+            "/goal",
             "/memory",
             "/model",
             "/quit",

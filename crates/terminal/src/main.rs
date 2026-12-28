@@ -15,6 +15,7 @@ mod banner;
 mod bridge;
 mod cli;
 mod client;
+mod display;
 mod launcher;
 mod line_input;
 mod operations;
@@ -26,7 +27,6 @@ mod reports;
 mod sessions;
 mod setup;
 mod shell_completion;
-mod tui;
 mod worktree;
 
 fn main() -> std::process::ExitCode {

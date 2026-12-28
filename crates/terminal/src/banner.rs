@@ -39,20 +39,60 @@ const MARK15: [&str; 15] = [
     "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠙⣻⣿⣿⡄⠀⠈⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
     "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠠⠾⠿⠿⠿⠿⠦⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
 ];
-use ratatui::{
-    style::Color,
-    text::{Line, Span},
-};
+type Color = (u8, u8, u8);
+
+#[derive(Clone, Debug)]
+struct Span {
+    content: String,
+    color: Option<Color>,
+}
+impl Span {
+    fn raw(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            color: None,
+        }
+    }
+    fn styled(content: impl Into<String>, color: Color) -> Self {
+        Self {
+            content: content.into(),
+            color: Some(color),
+        }
+    }
+}
+#[derive(Clone, Debug, Default)]
+struct Row {
+    spans: Vec<Span>,
+}
+impl Row {
+    fn width(&self) -> usize {
+        self.spans.iter().map(|s| s.content.width()).sum()
+    }
+    fn one(span: Span) -> Self {
+        Self { spans: vec![span] }
+    }
+    fn new(spans: Vec<Span>) -> Self {
+        Self { spans }
+    }
+}
+#[cfg(test)]
+impl std::fmt::Display for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for span in &self.spans {
+            f.write_str(&span.content)?;
+        }
+        Ok(())
+    }
+}
 use std::collections::BTreeMap;
 use unicode_segmentation::UnicodeSegmentation;
 
-const GOLD: Color = Color::Rgb(255, 215, 0);
-pub(crate) const ACCENT: Color = Color::Rgb(255, 191, 0);
-const BORDER: Color = Color::Rgb(205, 127, 50);
-const TEXT: Color = Color::Rgb(255, 248, 220);
-pub(crate) const MUTED: Color = Color::Rgb(168, 164, 152);
+const GOLD: Color = (255, 215, 0);
+pub(crate) const ACCENT: Color = (255, 191, 0);
+const BORDER: Color = (205, 127, 50);
+const TEXT: Color = (255, 248, 220);
+pub(crate) const MUTED: Color = (168, 164, 152);
 type Groups = BTreeMap<String, Vec<String>>;
-type Row = Line<'static>;
 
 fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
@@ -120,11 +160,11 @@ fn packed(items: &[String], width: usize) -> String {
 }
 
 fn label(text: &str, width: usize, color: Color) -> Row {
-    Line::from(Span::styled(short(text, width), color))
+    Row::one(Span::styled(short(text, width), color))
 }
 fn center(row: Row, width: usize) -> Row {
     let offset = width.saturating_sub(row.width()) / 2;
-    let mut line = Line::raw(" ".repeat(offset));
+    let mut line = Row::one(Span::raw(" ".repeat(offset)));
     line.spans.extend(row.spans);
     line
 }
@@ -277,9 +317,9 @@ impl Info {
             short(model, width)
         };
         let mut rows = vec![if let Some(text) = title.strip_suffix(suffix) {
-            Line::from(vec![
+            Row::new(vec![
                 Span::styled(text.to_owned(), ACCENT),
-                Span::styled(suffix, Color::Rgb(184, 134, 11)),
+                Span::styled(suffix, (184, 134, 11)),
             ])
         } else {
             label(&title, width, ACCENT)
@@ -303,30 +343,12 @@ impl Info {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct Sections {
-    pub tools_closed: bool,
-    pub skills_open: bool,
-    pub tools_row: Option<u16>,
-    pub skills_row: Option<u16>,
-}
-impl Sections {
-    pub fn toggle_at(&mut self, row: u16) {
-        if self.tools_row == Some(row) {
-            self.tools_closed = !self.tools_closed
-        }
-        if self.skills_row == Some(row) {
-            self.skills_open = !self.skills_open
-        }
-    }
-}
-
 fn members(group: &str, names: &[String], width: usize) -> Row {
     let group = short(group, width.saturating_sub(10));
     let prefix = format!("{group}: ");
     let body = packed(names, width.saturating_sub(prefix.width()));
-    Line::from(vec![
-        Span::styled(prefix, Color::Rgb(184, 134, 11)),
+    Row::new(vec![
+        Span::styled(prefix, (184, 134, 11)),
         Span::styled(body, TEXT),
     ])
 }
@@ -365,26 +387,6 @@ fn total(groups: &Groups) -> usize {
     groups.values().map(Vec::len).sum()
 }
 
-fn heading(name: &str, groups: &Groups, open: bool, tui: bool, width: usize) -> Row {
-    let text = if !tui {
-        format!("Available {name}")
-    } else if open {
-        format!("▾ Available {name}")
-    } else {
-        let count = total(groups);
-        let full = format!(
-            "▸ Available {name} ({count} in {} categories)",
-            groups.len()
-        );
-        if full.width() <= width && name == "Skills" && groups.len() > 1 {
-            full
-        } else {
-            format!("▸ Available {name} ({count})")
-        }
-    };
-    label(&text, width, ACCENT)
-}
-
 fn summary(data: &Info, width: usize) -> Row {
     let counts = if data.loaded {
         format!(
@@ -410,7 +412,6 @@ struct Layout<'a> {
     info: &'a Info,
     profile: &'a str,
     session: Option<&'a str>,
-    tui: bool,
     width: usize,
     height: usize,
 }
@@ -418,8 +419,7 @@ struct Layout<'a> {
 impl Layout<'_> {
     fn logo(&self) -> Vec<Row> {
         let mut lines = Vec::new();
-        let full = self.width >= (if self.tui { LOGO[0].width() + 2 } else { 94 })
-            && self.height >= if self.tui { 22 } else { 21 };
+        let full = self.width >= 94 && self.height >= 21;
         if full {
             for (i, line) in LOGO.iter().enumerate() {
                 lines.push(label(
@@ -428,12 +428,6 @@ impl Layout<'_> {
                     [GOLD, ACCENT, BORDER][i / 2],
                 ));
             }
-        }
-        if self.tui && self.width >= 34 && self.height >= 16 {
-            if !full {
-                lines.push(label("☿ Mercury", self.width, GOLD))
-            }
-            lines.push(label("☿ Messenger of the Digital Gods", self.width, MUTED));
         }
         if !lines.is_empty() {
             lines.push(Row::default())
@@ -458,35 +452,15 @@ impl Layout<'_> {
         lines
     }
 
-    fn right(
-        &self,
-        width: usize,
-        height: usize,
-        wide: bool,
-        sections: &mut Sections,
-        offset: usize,
-    ) -> Vec<Row> {
+    fn right(&self, width: usize, height: usize, wide: bool) -> Vec<Row> {
         let mut lines = Vec::new();
-        if wide && self.tui {
-            lines.push(center(label(&title(), width, GOLD), width));
-        }
         if !wide {
             lines.extend(self.info.details(self.session, width));
         }
         let named = self.profile != "default";
         let room = height.saturating_sub(lines.len() + 3 + usize::from(named));
-        let tools = !self.tui || !sections.tools_closed;
-        let skills = !self.tui || sections.skills_open;
-        let tool_count = if tools {
-            self.info.tools.len().clamp(1, 9)
-        } else {
-            0
-        };
-        let skill_count = if skills {
-            self.info.skills.len().max(1)
-        } else {
-            0
-        };
+        let tool_count = self.info.tools.len().clamp(1, 9);
+        let skill_count = self.info.skills.len().max(1);
         let server_count = self.info.servers.len().min(4).min(room.saturating_sub(9));
         let room = room
             - if server_count > 0 {
@@ -496,20 +470,12 @@ impl Layout<'_> {
             };
         let gaps = room
             .saturating_sub((tool_count + skill_count).min(9))
-            .min(if self.tui { 3 } else { 2 });
+            .min(2);
         let space = room - gaps;
-        let skills_first = if skills {
-            skill_count.min(space / 2).min(3)
-        } else {
-            0
-        };
+        let skills_first = skill_count.min(space / 2).min(3);
         let n_tools = tool_count.min(space - skills_first);
         let n_skills = skill_count.min(space - n_tools);
-        if gaps >= 3 {
-            lines.push(Row::default())
-        }
-        sections.tools_row = Some((offset + lines.len()) as u16);
-        lines.push(heading("Tools", &self.info.tools, tools, self.tui, width));
+        lines.push(label("Available Tools", width, ACCENT));
         lines.extend(group_rows(
             &self.info.tools,
             width,
@@ -527,14 +493,7 @@ impl Layout<'_> {
             }
             lines.push(Row::default());
         }
-        sections.skills_row = Some((offset + lines.len()) as u16);
-        lines.push(heading(
-            "Skills",
-            &self.info.skills,
-            skills,
-            self.tui,
-            width,
-        ));
+        lines.push(label("Available Skills", width, ACCENT));
         lines.extend(group_rows(
             &self.info.skills,
             width.min((self.width * 3 / 5).saturating_sub(10).max(30)),
@@ -552,9 +511,7 @@ impl Layout<'_> {
         lines
     }
 
-    fn render(&self, sections: &mut Sections) -> Vec<Row> {
-        sections.tools_row = None;
-        sections.skills_row = None;
+    fn render(&self) -> Vec<Row> {
         let w = self.width;
         let h = self.height;
         if w < 32 || h < 10 {
@@ -568,22 +525,17 @@ impl Layout<'_> {
         }
         let mut lines = self.logo();
         let available = h - lines.len() - 2;
-        let wide = w >= (if self.tui { 90 } else { 70 })
-            && available >= 13 + usize::from(self.session.is_some());
+        let wide = w >= 70 && available >= 13 + usize::from(self.session.is_some());
         let left_width = if wide { (w * 2 / 5).min(36) } else { 0 };
         let right_width = w - 6 - left_width - if wide { 2 } else { 0 };
-        let pad = usize::from(self.tui && available >= 16);
-        let height = available - 2 * pad;
+        let height = available;
         let left = if wide {
             self.left(left_width, height)
         } else {
             Vec::new()
         };
-        let right = self.right(right_width, height, wide, sections, lines.len() + 1 + pad);
-        lines.push(top(w, !wide || !self.tui));
-        if pad > 0 {
-            lines.push(panel(Row::default(), w))
-        }
+        let right = self.right(right_width, height, wide);
+        lines.push(top(w));
         for index in 0..left.len().max(right.len()) {
             let mut row = Row::default();
             if wide {
@@ -594,10 +546,7 @@ impl Layout<'_> {
             }
             lines.push(panel(row, w));
         }
-        if pad > 0 {
-            lines.push(panel(Row::default(), w))
-        }
-        lines.push(Line::from(Span::styled(
+        lines.push(Row::one(Span::styled(
             format!("╰{}╯", "─".repeat(w - 2)),
             BORDER,
         )));
@@ -608,44 +557,21 @@ impl Layout<'_> {
 fn title() -> String {
     format!("Mercury v{}", env!("CARGO_PKG_VERSION"))
 }
-fn top(width: usize, titled: bool) -> Row {
-    let title = if titled {
-        format!(" {} ", title())
-    } else {
-        String::new()
-    };
+fn top(width: usize) -> Row {
+    let title = format!(" {} ", title());
     let left = (width - 2 - title.width()) / 2;
     let right = width - 2 - left - title.width();
-    Line::from(vec![
+    Row::new(vec![
         Span::styled(format!("╭{}", "─".repeat(left)), BORDER),
         Span::styled(title, GOLD),
         Span::styled(format!("{}╮", "─".repeat(right)), BORDER),
     ])
 }
 fn panel(content: Row, width: usize) -> Row {
-    let mut line = Line::from(Span::styled("│  ", BORDER));
+    let mut line = Row::one(Span::styled("│  ", BORDER));
     line.spans.extend(fill(content, width - 6).spans);
     line.spans.push(Span::styled("  │", BORDER));
     line
-}
-
-pub fn screen(
-    info: &Info,
-    profile: &str,
-    session: Option<&str>,
-    width: usize,
-    height: usize,
-    sections: &mut Sections,
-) -> Vec<Row> {
-    Layout {
-        info,
-        profile,
-        session,
-        width,
-        height,
-        tui: true,
-    }
-    .render(sections)
 }
 
 pub fn print(info: &Info, profile: &str, session: Option<&str>) {
@@ -660,11 +586,10 @@ pub fn print(info: &Info, profile: &str, session: Option<&str>) {
         session,
         width: w.saturating_sub(1) as usize,
         height: h.saturating_sub(reserved) as usize,
-        tui: false,
     };
     let mut output = String::new();
     let mut rows = if info.loaded {
-        layout.render(&mut Sections::default())
+        layout.render()
     } else {
         vec![
             label(&title(), layout.width, GOLD),
@@ -683,13 +608,13 @@ pub fn print(info: &Info, profile: &str, session: Option<&str>) {
             rows.push(label(
                 "✦ Tip: Type /model to see the active model for this chat.",
                 layout.width,
-                Color::Rgb(184, 134, 11),
+                (184, 134, 11),
             ));
         }
     }
     for row in rows {
         for span in row.spans {
-            if color && let Some(Color::Rgb(r, g, b)) = span.style.fg {
+            if color && let Some((r, g, b)) = span.color {
                 let weight = if span.content.starts_with("Available ")
                     || span.content == "MCP Servers"
                     || span.content.starts_with(" Mercury v")
@@ -756,11 +681,11 @@ mod tests {
             info: &info,
             profile: "default",
             session: None,
-            tui: false,
+
             width: 206,
             height: 48,
         }
-        .render(&mut Sections::default());
+        .render();
         let text = rows.iter().map(ToString::to_string).collect::<String>();
         assert!(text.contains("local (http) — disabled"));
         assert!(!text.contains("secret"));
@@ -791,25 +716,19 @@ mod tests {
             1, 11, 29, 32, 36, 52, 64, 70, 80, 89, 90, 94, 95, 106, 160, 210,
         ] {
             for height in 1..=38 {
-                for tui in [false, true] {
-                    let layout = Layout {
-                        info: &info,
-                        profile: "work",
-                        session: Some("session-id-that-is-quite-long-123456789"),
-                        tui,
-                        width,
-                        height,
-                    };
-                    let rows = layout.render(&mut Sections {
-                        skills_open: true,
-                        ..Default::default()
-                    });
-                    assert!(rows.len() <= height, "{width} x {height} tui={tui}");
-                    for row in rows {
-                        assert!(row.width() <= width, "{width} x {height} {row:?}");
-                        if row.to_string().starts_with('│') {
-                            assert_eq!(row.width(), width);
-                        }
+                let layout = Layout {
+                    info: &info,
+                    profile: "work",
+                    session: Some("session-id-that-is-quite-long-123456789"),
+                    width,
+                    height,
+                };
+                let rows = layout.render();
+                assert!(rows.len() <= height, "{width} x {height} ");
+                for row in rows {
+                    assert!(row.width() <= width, "{width} x {height} {row:?}");
+                    if row.to_string().starts_with('│') {
+                        assert_eq!(row.width(), width);
                     }
                 }
             }

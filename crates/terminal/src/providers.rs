@@ -260,7 +260,7 @@ pub(crate) fn store(root: &Path) -> Result<mercury_engine::credentials::Endpoint
 }
 
 pub fn list() -> Result<()> {
-    output_line!("Mercury providers for chat and tui\n");
+    output_line!("Mercury providers for chat\n");
     for preset in PRESETS {
         output_line!(
             "{:20} {:28} {}",
@@ -278,7 +278,7 @@ pub fn list() -> Result<()> {
         );
     }
     output_line!(
-        "custom               MERCURY_BASE_URL and optional MERCURY_API_KEY\nconfigured           Current profile and MERCURY_* environment\n\nUse --provider NAME --model ID with a new chat or tui.\nAPI usage may incur charges. Claude API billing is separate from Pro and Max."
+        "custom               MERCURY_BASE_URL and optional MERCURY_API_KEY\nconfigured           Current profile and MERCURY_* environment\n\nUse --provider NAME --model ID with a new chat.\nAPI usage may incur charges. Claude API billing is separate from Pro and Max."
     );
     Ok(())
 }

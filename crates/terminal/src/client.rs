@@ -1,5 +1,5 @@
 //! Gateway-backed terminal state. This layer never runs tools or models itself.
-use crate::bridge::{Backend, Command, Event, PendingRequest, RequestKind, Response as UiResponse};
+use crate::bridge::{Backend, Command, Event, PendingRequest, RequestKind};
 use crate::providers::Route as Config;
 use anyhow::{Context, Result, bail, ensure};
 
@@ -313,6 +313,25 @@ impl Session {
                 .is_none_or(|id| frame["admission_id"].as_str() == Some(id))
     }
 
+    // Goals and queued prompts can start without a prompt.submit from this terminal.
+    // Only follow a fresh start on the attached session. A one-shot caller owns
+    // its own receipt and must never receive a different turn on stdout.
+    fn follow_start(&mut self, frame: &Value, backend: &Backend) {
+        let Some(generation) = frame["execution_generation"].as_u64() else {
+            return;
+        };
+        if !backend.interactive || self.running || generation <= self.generation {
+            return;
+        }
+        self.generation = generation;
+        self.admission = frame["admission_id"].as_str().map(str::to_owned);
+        self.running = true;
+        self.streamed.clear();
+        self.segment = None;
+        emit(backend, Event::Busy(true));
+        emit(backend, Event::Status("Following the active turn".into()));
+    }
+
     fn snapshot(snapshot: &Value) -> Result<Self> {
         let generation = snapshot["execution_generation"].as_u64().unwrap_or(0);
         let admission = snapshot["pending"]
@@ -537,7 +556,7 @@ async fn extra_output(
             .await
             .map(Some);
         }
-        "/resume" => crate::sessions::titles(&connection.sessions().await?),
+        "/resume" | "/sessions" => crate::sessions::titles(&connection.sessions().await?),
         "/agents" => serde_json::to_string_pretty(
             &connection.client.request("agents.list", json!({})).await?["processes"],
         )?,
@@ -892,27 +911,6 @@ async fn command_received(
             );
             *session = Some(attach(connection, None, backend).await?);
         }
-        Command::Respond {
-            id,
-            generation,
-            response,
-        } => {
-            let session = session.as_ref().context("No active session")?;
-            let response = match response {
-                UiResponse::ApproveOnce => Response::Choice("once".into()),
-                UiResponse::Deny => Response::Choice("deny".into()),
-                UiResponse::Answer(answer) => Response::Answer(answer),
-            };
-            let result =
-                respond_connected(connection, &session.id, &id, generation, response).await;
-            let refresh = refresh_requests(connection, session, backend).await;
-            result?;
-            refresh?;
-            emit(
-                backend,
-                Event::Status("Response acknowledged by Mercury".into()),
-            );
-        }
         Command::Quit => {}
     }
     Ok(())
@@ -979,6 +977,7 @@ async fn session_event(
     let payload = &frame["payload"];
     let own_turn = session.accepts_output(frame);
     match frame["type"].as_str().unwrap_or_default() {
+        "message.start" => session.follow_start(frame, backend),
         "btw.complete" => {
             if let Some(index) = session
                 .questions
@@ -1017,10 +1016,7 @@ async fn session_event(
         }
         "approval.request" | "clarify.request" | "clarification.request" | "request.open" => {
             refresh_requests(connection, session, backend).await?;
-            emit(
-                backend,
-                Event::Status("Request pending; F2 reviews it, Esc cancels the active turn".into()),
-            );
+            emit(backend, Event::Status("Request pending".into()));
         }
         "approval.settled" | "approval.cancelled" | "clarify.settled" => {
             refresh_requests(connection, session, backend).await?;
@@ -1162,6 +1158,33 @@ mod tests {
         assert_eq!(ui.events.try_recv().unwrap(), Event::Delta("done".into()));
         assert!(!chat.accepts_output(&frame));
         assert!(!chat.accepts_output(&json!({})));
+    }
+
+    #[test]
+    fn only_an_idle_interactive_session_follows_fresh_gateway_turns() {
+        let mut chat = active();
+        let (mut ui, mut backend) = bridge::pair("default".into(), None);
+        let next = json!({"execution_generation":4,"admission_id":"automatic"});
+        backend.interactive = true;
+        chat.follow_start(&next, &backend);
+        assert_eq!(chat.admission.as_deref(), Some("current"));
+        chat.running = false;
+        chat.admission = None;
+        chat.streamed = "previous".into();
+        chat.segment = Some(2);
+        backend.interactive = false;
+        chat.follow_start(&next, &backend);
+        assert!(!chat.running);
+        backend.interactive = true;
+        chat.follow_start(&json!({"execution_generation":3}), &backend);
+        chat.follow_start(&json!({}), &backend);
+        assert!(ui.events.try_recv().is_err());
+        chat.follow_start(&next, &backend);
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Busy(true));
+        assert!(chat.accepts_output(&next));
+        assert!(!chat.accepts_output(&json!({"admission_id":"current"})));
+        assert!(chat.streamed.is_empty() && chat.segment.is_none());
+        assert_eq!(chat.generation, 4);
     }
 
     #[test]
