@@ -226,6 +226,27 @@ async fn a_failed_cli_without_output_keeps_the_exit_code() {
 }
 
 #[tokio::test]
+async fn a_failed_cli_waits_for_the_final_reader_before_reporting() {
+    let root = tempfile::tempdir().unwrap();
+    mode(root.path(), "fail-said");
+    let mut sign_in = start(root.path()).await;
+    sign_in.exit = Some(sign_in.child.wait().await);
+    // Hold a reader open beyond process exit, independent of OS pipe scheduling.
+    let (reader, pages) = async_channel::bounded(1);
+    sign_in.pages = pages;
+    sign_in.last_line = Arc::new(Mutex::new(Some(String::new())));
+    let line = sign_in.last_line.clone();
+    let mut result = std::pin::pin!(sign_in.next());
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut result).await.is_err());
+    *line.lock().unwrap() = Some("Final diagnostic".into());
+    drop(reader);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), result).await.unwrap(),
+        Step::Exited(Outcome::Failed { code: Some(3), message: Some("Final diagnostic".into()) }),
+    );
+}
+
+#[tokio::test]
 async fn a_failed_cli_never_offers_its_sign_in_page() {
     let root = tempfile::tempdir().unwrap();
     mode(root.path(), "fail-url");
