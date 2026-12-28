@@ -1041,6 +1041,25 @@ mod tests {
             assert!(!decide(app, main, false, allow));
             app.reasoning.anchor = None;
         }
+        // The reasoning menu handles Enter before the approval shortcut. Exercise
+        // the vault guard independently, with only the empty credential form open.
+        {
+            use crate::vault;
+            use iced::futures::StreamExt;
+            let load = vault::update(app, vault::Message::Refresh);
+            let mut actions = iced_runtime::task::into_stream(load).unwrap();
+            while let Some(action) = actions.next().await {
+                if let iced_runtime::Action::Output(AppMessage::Vault(message)) = action {
+                    let _ = vault::update(app, message);
+                }
+            }
+            let _ = vault::update(app, vault::Message::Add);
+            assert!(app.vault.has_dialog());
+            assert!(!decide(app, main, false, true));
+            assert!(!decide(app, main, false, false));
+            let _ = vault::update(app, vault::Message::Cancel);
+            assert!(!app.vault.has_dialog());
+        }
         assert!(decide(app, main, false, true));
         assert!(decide(app, main, false, false));
         app.approvals.push(approval());
