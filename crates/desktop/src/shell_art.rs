@@ -415,9 +415,13 @@ pub(super) fn choose(root: &Path, choice: Choice) -> Result<(), String> {
 }
 /// artworksFor(mode): light offers Vanilla, Ascend, and No artwork.
 pub(super) fn artworks_for(dark: bool) -> Vec<Artwork> { ARTWORKS.into_iter().filter(|a| dark || matches!(a, Artwork::Vanilla | Artwork::Ascend | Artwork::None)).collect() }
+fn thumbnail_ground(artwork: Artwork, dark: bool) -> Color {
+    if artwork == Artwork::None || !dark { ground(dark).canvas } else { artwork.ground() }
+}
+
 /// A small tile of the artwork for the chooser.
 pub(super) fn thumbnail<'a, M: 'a>(artwork: Artwork, dark: bool) -> Element<'a, M> {
-    let ground = if artwork == Artwork::None || !dark { ground(dark).canvas } else { artwork.ground() };
+    let ground = thumbnail_ground(artwork, dark);
     let picture: Element<'a, M> = match (artwork.image(), artwork.vector()) {
         (Some(handle), _) => image(handle).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Cover).into(),
         (None, Some(handle)) => svg(handle).width(Length::Fill).height(Length::Fill).into(),
@@ -834,6 +838,10 @@ mod ground_tests {
         let picked = Color::from_rgb8(0x0a, 0x0b, 0x0c);
         set_ground(Ground::Custom(picked));
         assert_eq!(layer_fill(Artwork::Wing, true).0, picked);
+        assert_eq!(thumbnail_ground(Artwork::None, true), picked);
+        assert_eq!(thumbnail_ground(Artwork::None, false), super::ground(false).canvas);
+        assert_eq!(thumbnail_ground(Artwork::Ascend, false), super::ground(false).canvas);
+        assert_eq!(thumbnail_ground(Artwork::Ascend, true), Artwork::Ascend.ground());
         // Vanilla is still only veiled at its own rate under a preset.
         assert_eq!(layer_fill(Artwork::Vanilla, true).1, Artwork::Vanilla.placement().over);
         set_ground(Ground::Navy);
@@ -858,6 +866,16 @@ mod ground_tests {
             assert_eq!(light.contains(&artwork), for_mode(artwork, false) == artwork, "{} is offered but not shown", artwork.id());
         }
         assert_eq!(artworks_for(true), ARTWORKS, "dark offers every artwork including None");
+        // The square photos start above the canvas so their crop covers the top edge.
+        assert_eq!(Artwork::Throne.placement().y, -165.0);
+        for artwork in [Artwork::Cathedral, Artwork::Forest, Artwork::Sword] {
+            assert_eq!(artwork.placement().y, -205.0);
+        }
+        for artwork in ARTWORKS {
+            let vector = matches!(artwork, Artwork::Wing | Artwork::Vanilla);
+            assert_eq!(artwork.vector().is_some(), vector);
+            assert_eq!(artwork.image().is_some(), !vector && artwork != Artwork::None);
+        }
     }
 
     fn ground_of(hexcode: &str) -> Ground { Ground::Custom(parse_hex(hexcode).unwrap()) }
