@@ -103,7 +103,7 @@ fn plugin_inherits(key: &str) -> bool {
 
 /// The app's own provider credential and settings, which no plugin process receives.
 fn app_owned(key: &str) -> bool {
-    crate::model_provider::registered().iter().any(|id| key.eq_ignore_ascii_case(id.provider().key_env))
+    crate::model_provider::owns_key_env(key)
         || ["MERCURY_API_KEY", crate::cliproxyapi::SETTINGS_ENV].into_iter().flat_map(|name| [Some(name), legacy(name)]).flatten()
         .any(|name| if cfg!(windows) { key.eq_ignore_ascii_case(name) } else { key == name })
 }

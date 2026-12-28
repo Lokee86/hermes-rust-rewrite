@@ -171,3 +171,49 @@ async fn catalog_discovery_pins_origin_and_uses_only_the_registered_key() {
     assert!(rx.try_recv().is_err());
     server.abort();
 }
+
+#[test]
+fn model_provider_environment_is_explicit_and_never_redirects_a_key() {
+    static FIXTURE: ModelProvider = ModelProvider {
+        id: "fixture-environment",
+        name: "Environment fixture",
+        base_url: "https://example.test/v1",
+        wire: Wire::Messages,
+        key_env: "MERCURY_TEST_PLUGIN_API_KEY",
+        accepts_key: |key| key == "fixture",
+    };
+    let expected = register(&FIXTURE).unwrap();
+    let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _kind = EnvVar::set("MERCURY_PROVIDER_KIND", FIXTURE.id);
+    let _model = EnvVar::set("MERCURY_MODEL", "chosen");
+    let _key = EnvVar::remove("MERCURY_API_KEY");
+    let _base = EnvVar::remove("MERCURY_BASE_URL");
+    let _official = EnvVar::set(FIXTURE.key_env, "fixture");
+    crate::environment::validate_provider().unwrap();
+    let selected = Config::from_profile_env(None);
+    assert_eq!(selected.kind, expected);
+    assert_eq!(selected.model, "chosen");
+    assert_eq!(selected.api_key, "fixture");
+    assert_eq!(selected.base_url, FIXTURE.base_url);
+    selected.validate().unwrap();
+    let _redirect = EnvVar::set("MERCURY_BASE_URL", "https://other.test/v1");
+    let _explicit = EnvVar::set("MERCURY_API_KEY", "another");
+    let invalid = Config::from_profile_env(None);
+    assert!(invalid.api_key.is_empty());
+    assert!(invalid.validate().is_err());
+    let _unsupported = EnvVar::set(
+        "MERCURY_PROVIDER_KIND",
+        "claude-subscription-directsdk-experimental",
+    );
+    let refused = Config::from_profile_env(None);
+    assert!(refused.validate().is_err());
+    assert_eq!(refused.kind, ProviderKind::Unavailable);
+    assert!(refused.api_key.is_empty());
+    assert!(refused.base_url.is_empty());
+    assert_eq!(
+        crate::environment::validate_provider()
+            .unwrap_err()
+            .to_string(),
+        crate::model_provider::DIRECTSDK_NOTICE
+    );
+}

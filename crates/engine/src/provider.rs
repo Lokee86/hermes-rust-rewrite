@@ -69,7 +69,8 @@ pub enum ProviderKind {
     OpenCodeGo,
     #[serde(rename = "commandcode")]
     CommandCode,
-    #[serde(skip)]
+    /// Invalid environment choice. Keep it distinct from Auto even without startup validation.
+    #[serde(skip_deserializing)]
     Unavailable,
     #[serde(untagged)]
     Plugin(crate::model_provider::PluginId),
@@ -144,7 +145,10 @@ impl Config {
             }
             return config;
         }
-        let kind = match crate::environment::var("MERCURY_PROVIDER_KIND").ok().flatten().as_deref() {
+        let Ok(requested) = crate::environment::var("MERCURY_PROVIDER_KIND") else {
+            return Self { kind: ProviderKind::Unavailable, ..Self::default() };
+        };
+        let kind = match requested.as_deref() {
             Some("cliproxyapi") => ProviderKind::CliProxyApi,
             Some("opencode_go") => ProviderKind::OpenCodeGo,
             Some("commandcode") => ProviderKind::CommandCode,

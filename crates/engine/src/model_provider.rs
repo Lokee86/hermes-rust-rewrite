@@ -42,7 +42,10 @@ pub fn register(plugin: &'static ModelProvider) -> Result<crate::ProviderKind> {
     let id = plugin.id;
     ensure!(!is_directsdk(id), DIRECTSDK_NOTICE);
     ensure!(
-        !matches!(id, "auto" | "cliproxyapi" | "opencode_go" | "commandcode"),
+        !matches!(
+            id,
+            "auto" | "cliproxyapi" | "opencode_go" | "commandcode" | "unavailable"
+        ),
         "Reserved provider ID"
     );
     ensure!(
@@ -75,6 +78,10 @@ pub fn register(plugin: &'static ModelProvider) -> Result<crate::ProviderKind> {
             && url.fragment().is_none(),
         "Invalid model provider URL"
     );
+    ensure!(
+        plugin.base_url == url.as_str().trim_end_matches('/'),
+        "Use a canonical model provider URL without trailing slashes"
+    );
     let mut registry = PROVIDERS.write().expect("model provider registry");
     let current = registry.entry(id).or_insert(plugin);
     ensure!(
@@ -94,15 +101,22 @@ pub fn registered() -> Vec<PluginId> {
 }
 
 /// Resolve only trusted, registered names. Unknown strings never become Auto.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "String")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct PluginId(&'static str);
 
-impl TryFrom<String> for PluginId {
-    type Error = &'static str;
-    fn try_from(id: String) -> Result<Self, Self::Error> {
-        Self::lookup(&id)
+impl<'de> Deserialize<'de> for PluginId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let id = String::deserialize(deserializer)?;
+        Self::lookup(&id).map_err(serde::de::Error::custom)
     }
+}
+
+pub(crate) fn owns_key_env(key: &str) -> bool {
+    PROVIDERS
+        .read()
+        .expect("model provider registry")
+        .values()
+        .any(|plugin| key.eq_ignore_ascii_case(plugin.key_env))
 }
 
 impl PluginId {
