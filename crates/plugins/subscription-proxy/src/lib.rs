@@ -53,7 +53,7 @@ pub(crate) fn selected(root: &Path) -> Result<Option<Selected>> {
         file => file?,
     };
     ensure!(file.metadata()?.len() <= MAX_CONFIG, "Subscription proxy configuration exceeds 64 KiB");
-    let selection: Selection = serde_json::from_reader(file.take(MAX_CONFIG + 1))?;
+    let selection: Selection = serde_json::from_reader(file.take(MAX_CONFIG))?;
     if !selection.enabled {
         return Ok(None);
     }

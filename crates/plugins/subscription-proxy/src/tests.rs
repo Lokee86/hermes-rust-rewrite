@@ -198,6 +198,9 @@ fn a_missing_disabled_or_invalid_selection_serves_nothing() {
     assert!(selected(root.path()).is_err(), "unknown configuration keys are refused");
     std::fs::write(&config, "not json").unwrap();
     assert!(selected(root.path()).is_err());
+    std::fs::remove_file(&config).unwrap();
+    std::fs::create_dir(&config).unwrap();
+    assert!(selected(root.path()).is_err(), "an unreadable selection is an error, not a disabled adapter");
 }
 
 #[test]
@@ -722,4 +725,33 @@ async fn a_profile_revoked_during_a_401_is_not_retried() {
     assert_eq!(reply.text().await.unwrap(), "refused");
     assert_eq!(hits.load(Ordering::SeqCst), 1, "a revoked account is not retried");
     assert_eq!(account.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn serve_on_serves_until_shutdown() {
+    let (upstream, recorder) = record_upstream(StatusCode::OK, "application/json", "{}").await;
+    let account = Account::new();
+    account.point_at(&format!("http://{upstream}"));
+    account.set(Some("profile-token"));
+    let root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(serve_on(
+        root.path().to_owned(),
+        Selected { account: "nous".into(), listen: addr },
+        listener,
+        proxy_client().unwrap(),
+        account.resolver(),
+        async move { let _ = stopped.await; },
+    ));
+    let reply = http().get(format!("http://{addr}/v1/models")).send().await.unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(recorder.hits(), 1);
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("serve_on stops at shutdown")
+        .unwrap()
+        .unwrap();
 }
