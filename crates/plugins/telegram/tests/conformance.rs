@@ -435,7 +435,11 @@ async fn a_staged_album_resumes_as_one_turn_with_files_in_message_order() {
         .map(|req| req["file_id"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(opened, ["first-file", "second-file"]);
-    assert_eq!(model.requests().len(), 1);
+    let turns = model.requests();
+    assert_eq!(turns.len(), 1);
+    let prompt = turns[0].to_string();
+    let (_, after_first) = prompt.split_once("first caption").expect("album lost the first caption");
+    assert!(after_first.contains("second caption"), "album lost or reordered the second caption");
     assert_eq!(
         fixture.requests("sendMessage")[0]["reply_parameters"]["message_id"],
         961
