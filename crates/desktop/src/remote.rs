@@ -298,6 +298,8 @@ impl Connection {
     }
     pub fn close(&self) { self.stop.cancel(); self.client.close(); }
     pub fn is_open(&self) -> bool { self.client.connection_state() == ConnectionState::Open }
+    /// The live socket state, for callers deciding whether this machine can take a send.
+    pub fn state(&self) -> ConnectionState { self.client.connection_state() }
     #[cfg(feature = "prompt-history")]
     pub(super) fn recall_socket(&self) -> tokio::sync::watch::Receiver<ConnectionState> {
         self.client.watch_state()

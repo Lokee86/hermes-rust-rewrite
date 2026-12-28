@@ -1211,7 +1211,7 @@ impl Mercury {
         let send_label = if show_stop { tr("Stop") } else if self.running { tr("Queue") } else { tr("Send") };
         let send = button(row![text(send_label).size(13).color(send_ink), icon(if show_stop { "primitive-square" } else { "newline" }, 13, send_ink)].spacing(6).align_y(Alignment::Center))
             .padding([3, 6]).style(quiet_button)
-            .on_press_maybe(if show_stop { Some(Message::Stop) } else if has_payload { Some(if self.running { Message::Submit(chat_view::Delivery::Queue) } else { Message::Send }) } else { None });
+            .on_press_maybe(if self.connection_lost() { None } else if show_stop { Some(Message::Stop) } else if has_payload { Some(if self.running { Message::Submit(chat_view::Delivery::Queue) } else { Message::Send }) } else { None });
         // An explicit interrupt: this message and its files run ahead of the waiting queue,
         // and the reply above keeps streaming until the gateway has stored it.
         let send_now = tooltip(
