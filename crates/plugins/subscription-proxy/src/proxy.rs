@@ -199,14 +199,20 @@ async fn send(
     request.body(bytes.clone()).send().await.map_err(|_| ())
 }
 
+/// Response headers a client needs: the media type, a refused redirect and a quota window.
+const RELAYED_HEADERS: [header::HeaderName; 3] = [header::CONTENT_TYPE, header::LOCATION, header::RETRY_AFTER];
+
 fn relay(response: reqwest::Response) -> Response {
     let status = response.status();
-    let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
+    let relayed = RELAYED_HEADERS
+        .into_iter()
+        .filter_map(|name| response.headers().get(&name).cloned().map(|value| (name, value)))
+        .collect::<Vec<_>>();
     let stream = response.bytes_stream().map(|chunk| chunk.map_err(std::io::Error::other));
     let mut reply = Response::new(Body::from_stream(stream));
     *reply.status_mut() = status;
-    if let Some(value) = content_type {
-        reply.headers_mut().insert(header::CONTENT_TYPE, value);
+    for (name, value) in relayed {
+        reply.headers_mut().insert(name, value);
     }
     reply
 }

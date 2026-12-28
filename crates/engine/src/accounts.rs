@@ -614,6 +614,12 @@ fn replace_token(store: &Store, id: &str, state: &Value, mut renewed: Value) -> 
     Ok((token, version))
 }
 
+fn codex_token_url() -> String {
+    #[cfg(test)]
+    if let Ok(url) = tests::CODEX_FIXTURE.try_with(Clone::clone) { return url; }
+    CODEX_TOKEN_URL.into()
+}
+
 async fn xai_token_url(client: &Client, state: &Value) -> Result<String> {
     #[cfg(test)]
     if let Ok(url) = tests::XAI_FIXTURE.try_with(Clone::clone) { return Ok(url); }
@@ -628,7 +634,7 @@ async fn refresh(id: &str, state: Value) -> Result<Value> {
     let client = client(id)?;
     let refresh_secret = refresh.clone();
     let (url, form): (String, Vec<(&str, String)>) = match id {
-        "openai-codex" => (CODEX_TOKEN_URL.into(), vec![("grant_type", "refresh_token".into()), ("refresh_token", refresh), ("client_id", CODEX_CLIENT_ID.into())]),
+        "openai-codex" => (codex_token_url(), vec![("grant_type", "refresh_token".into()), ("refresh_token", refresh), ("client_id", CODEX_CLIENT_ID.into())]),
         "xai-oauth" => (xai_token_url(&client, &state).await?,
             vec![("grant_type", "refresh_token".into()), ("client_id", XAI_CLIENT_ID.into()), ("refresh_token", refresh)]),
         "minimax-oauth" => (minimax_url("token"), vec![("grant_type", "refresh_token".into()), ("client_id", MINIMAX_CLIENT_ID.into()), ("refresh_token", refresh)]),
@@ -812,6 +818,31 @@ pub(super) mod tests {
     tokio::task_local! { pub(super) static QWEN_FIXTURE: PathBuf; }
     tokio::task_local! { pub(super) static MINIMAX_FIXTURE: String; }
     tokio::task_local! { pub(super) static XAI_FIXTURE: String; }
+    tokio::task_local! { pub(super) static CODEX_FIXTURE: String; }
+
+    #[tokio::test]
+    async fn a_codex_refresh_posts_its_grant_to_the_oauth_token_endpoint() {
+        use axum::{Form, Json, Router, routing::post};
+        type Fields = BTreeMap<String, String>;
+        let app = Router::new().route(
+            "/token",
+            post(|Form(fields): Form<Fields>| async move {
+                assert_eq!(fields["grant_type"], "refresh_token");
+                assert_eq!(fields["client_id"], CODEX_CLIENT_ID);
+                assert_eq!(fields["refresh_token"], "codex-fixture");
+                Json(json!({"access_token": "codex-renewed", "refresh_token": "codex-next", "expires_in": 3600}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let renewed = CODEX_FIXTURE
+            .scope(url, async { refresh("openai-codex", json!({"refresh_token": "codex-fixture"})).await })
+            .await
+            .unwrap();
+        assert_eq!(renewed["access_token"], "codex-renewed");
+        assert_eq!(renewed["refresh_token"], "codex-next");
+    }
 
     #[tokio::test]
     async fn a_profile_xai_session_renews_in_its_own_store() {

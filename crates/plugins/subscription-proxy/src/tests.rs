@@ -595,6 +595,7 @@ async fn does_not_follow_upstream_redirects_or_leak_the_bearer_to_them() {
     });
     let destination = serve_router(target_router).await;
     let location = format!("http://{destination}/v1/chat/completions");
+    let provider_location = location.clone();
     let redirect_router = Router::new().fallback(move || {
         let location = location.clone();
         async move { (StatusCode::FOUND, [(header::LOCATION, location)], "").into_response() }
@@ -613,7 +614,35 @@ async fn does_not_follow_upstream_redirects_or_leak_the_bearer_to_them() {
         .await
         .unwrap();
     assert_eq!(reply.status(), StatusCode::FOUND);
+    assert_eq!(reply.headers()[header::LOCATION], provider_location, "the client sees where the provider points");
     assert_eq!(target_hits.load(Ordering::SeqCst), 0, "the bearer is never sent to a redirect target");
+}
+
+#[tokio::test]
+async fn relays_only_the_allowlisted_provider_headers() {
+    let router = Router::new().fallback(move || async move {
+        Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .header(header::LOCATION, "https://example.invalid/limit")
+            .header(header::RETRY_AFTER, "7")
+            .header("x-provider-secret", "private")
+            .body(Body::from("slow down"))
+            .unwrap()
+    });
+    let upstream = serve_router(router).await;
+    let account = Account::new();
+    account.point_at(&format!("http://{upstream}"));
+    account.set(Some("profile-token"));
+    let root = tempfile::tempdir().unwrap();
+    let proxy = start_proxy(root.path(), "nous", account.resolver()).await;
+    let reply = http().get(format!("http://{proxy}/v1/models")).send().await.unwrap();
+    assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(reply.headers()[header::CONTENT_TYPE], "text/plain");
+    assert_eq!(reply.headers()[header::LOCATION], "https://example.invalid/limit");
+    assert_eq!(reply.headers()[header::RETRY_AFTER], "7");
+    assert!(reply.headers().get("x-provider-secret").is_none(), "only allowlisted provider headers cross");
+    assert_eq!(reply.text().await.unwrap(), "slow down");
 }
 
 #[tokio::test]

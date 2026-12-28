@@ -28,13 +28,17 @@ fn status_and_serve_follow_the_profiles_explicit_selection() {
         serde_json::from_slice::<Value>(&result.stdout).unwrap()
     };
     assert_eq!(status(), json!({"enabled": false}));
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = reserved.local_addr().unwrap().to_string();
+    drop(reserved);
     let config = root.join("subscription-proxy.json");
     fs::write(&config, json!({"enabled": false, "account": "nous"}).to_string()).unwrap();
     assert_eq!(status(), json!({"enabled": false}));
-    fs::write(&config, json!({"enabled": true, "account": "nous", "listen": "127.0.0.1:0"}).to_string()).unwrap();
-    let enabled = json!({"enabled": true, "account": "nous", "listen": "127.0.0.1:0"});
+    fs::write(&config, json!({"enabled": true, "account": "nous", "listen": listen}).to_string()).unwrap();
+    let enabled = json!({"enabled": true, "account": "nous", "listen": listen});
     assert_eq!(status(), enabled);
     assert_eq!(status(), enabled, "status starts no listener");
+    std::net::TcpListener::bind(&listen).expect("status left the configured address free");
     fs::write(&config, r#"{"enabled":false}"#).unwrap();
     let result = cli("serve").output().unwrap();
     assert!(!result.status.success() && result.stdout.is_empty());

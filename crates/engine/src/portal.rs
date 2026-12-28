@@ -362,7 +362,12 @@ mod tests {
         let error = profile_credential(root.path()).await.unwrap_err();
         assert!(error.to_string().contains("Sign in with Nous Portal"), "{error}");
         assert!(!root.path().join("portal-oauth.lock").exists(), "an unsigned profile gains no lock file");
+        let other = tempfile::tempdir().unwrap();
         let store = root.path().join("portal-oauth.json");
+        std::fs::write(other.path().join("portal-oauth.json"), json!({
+            "access_token": "other", "refresh_token": "other-refresh", "expires_at": 0,
+            "scope": SCOPE, "inference_base_url": INFERENCE
+        }).to_string()).unwrap();
         std::fs::write(&store, json!({
             "access_token": "old", "refresh_token": "refresh-fixture", "expires_at": 0,
             "scope": SCOPE, "inference_base_url": INFERENCE
@@ -381,6 +386,8 @@ mod tests {
         let saved = read_own(&store).unwrap().unwrap();
         assert_eq!(saved.access_token, "renewed");
         assert_eq!(saved.refresh_token.as_deref(), Some("next-refresh"));
+        let sibling = read_own(&other.path().join("portal-oauth.json")).unwrap().unwrap();
+        assert_eq!(sibling.access_token, "other", "a sibling profile's sign-in is never used or renewed");
         let (_, reused) = profile_credential(root.path()).await.unwrap();
         assert_eq!(reused, "renewed", "a fresh renewed token is reused without the sign-in endpoint");
     }
