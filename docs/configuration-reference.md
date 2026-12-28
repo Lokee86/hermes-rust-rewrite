@@ -202,7 +202,7 @@ The optional computer-use plugin (the gateway's `computer-use` feature, off by d
 | --- | --- |
 | [Named mixtures](../crates/plugins/moa/src/lib.rs) | Optional Rust adapter and [one-shot runner](../crates/plugins/moa/examples/mixture.rs) for saved endpoints with structured output. No chat command or automatic startup. |
 | [Codex app-server](#codex-app-server) | Optional, one-turn gateway CLI client. Mercury 0.5.0 with Codex CLI 0.169.0 on Windows. Conversation only, with an isolated runtime home and no action grants. |
-| Subscription proxy | Unavailable. This adapter starts no listener. |
+| [Subscription proxy](#subscription-proxy) | Optional local gateway CLI listener for one profile's OpenAI-compatible subscription account. No listener and no traffic capture unless the profile opts in and the operator starts it. |
 
 Create `moa.json` in the selected Mercury profile. Replace each example ID with a saved endpoint ID from that profile and each model with a model available there. Use reviewed presets, explicit `endpoint:<id>` targets with saved keys, and model IDs without `opencode/` or `opencode-go/` prefixes. Endpoint groups and keyless routes are excluded.
 
@@ -258,6 +258,31 @@ printf '%s' 'Summarize these notes' | mercury-gateway codex-runtime run /path/to
 Each run starts an ephemeral thread. The client requests a read-only sandbox with environment access disabled. It verifies the project and route before sending the prompt and never accepts runtime action requests. The newline-delimited JSON stream shows text deltas, declined requests and a final report with the client and runtime versions, approval mode, last action and completion reason. Ctrl+C interrupts the current turn. A missing or unsupported runtime reports `unavailable`. Only the tested version is enabled because the empty environment list is experimental.
 
 Set `enabled` to `false` or remove the selection file to hide this adapter. A nonlocal terminal backend also removes it from `list`. The [runtime tests](../crates/plugins/codex-runtime/src/tests.rs) include an installed-client check with a temporary project and a loopback Responses fixture. Set `MERCURY_TEST_CODEX` to the absolute executable path and run `cargo test --locked -p mercury-codex-runtime-plugin --lib -- --include-ignored`.
+
+### Subscription proxy
+
+Build the optional command with `cargo build --locked -p mercury-gateway --features subscription-proxy`. The command is local to the operator and starts no listener unless the profile opts in and the operator runs it. It logs no request bodies and leaves ordinary provider chat alone.
+
+Save `subscription-proxy.json` in the profile directory. Choose the profile's own saved account: `nous` (Nous Portal) or `xai-oauth` (xAI). The listen address defaults to `127.0.0.1:8645`.
+
+```json
+{
+  "enabled": true,
+  "account": "nous",
+  "listen": "127.0.0.1:8645"
+}
+```
+
+```sh
+mercury-gateway subscription-proxy status /path/to/profile
+mercury-gateway subscription-proxy serve /path/to/profile
+```
+
+`serve` reads only that profile's credential store and renews the sign-in when near expiry. It attaches the profile's token to upstream requests and leaves the client's bearer, cookie and `x-api-key` behind. A request may use `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings` or `GET /v1/models`; every other path or method is refused before a credential is read. Responses, including SSE streams, are relayed unchanged, and an upstream redirect is returned rather than followed. Cancelling the client connection drops the upstream request.
+
+The proxy checks the `Host` header against localhost and its bound address unless it binds a wildcard address, and refuses browser requests from another origin or a cross-site fetch. A wildcard bind skips the `Host` check and refuses every browser request. Rotating the profile's saved account takes effect on the next request, including one upstream refusal retried once with the rotated token; revoking it makes requests answer `401` without contacting the provider. Another profile's credentials or configuration are never read.
+
+A listener serves one profile. A second profile that enables the same address fails to bind. Set `enabled` to `false` or remove the selection file to turn the adapter off. The [adapter tests](../crates/plugins/subscription-proxy/src/tests.rs) cover the guards, routing, account rotation and revocation and client cancellation; the [gateway test](../crates/gateway/tests/subscription_proxy.rs) covers the CLI opt-in and a signed-out profile.
 
 ## Python plugins
 
