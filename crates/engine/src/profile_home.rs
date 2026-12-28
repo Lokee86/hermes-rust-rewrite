@@ -94,8 +94,19 @@ pub fn ensure_live(home: &Path, expected: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// A held registry lock. It unlocks before closing: a program being started at that moment shares
+/// the open file until it runs, so closing alone can leave the registry locked after the holder is done.
+#[derive(Debug)]
+pub struct RegistryLock(pub(crate) std::fs::File);
+
+impl Drop for RegistryLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 /// Plugin runtimes share the registry's write fence with the profile manager.
-pub fn lock_registry(registry: &Path) -> Result<std::fs::File> {
+pub fn lock_registry(registry: &Path) -> Result<RegistryLock> {
     use std::fs;
     let path = registry.join("profiles.lock");
     if let Ok(metadata) = fs::symlink_metadata(&path) {
@@ -103,7 +114,7 @@ pub fn lock_registry(registry: &Path) -> Result<std::fs::File> {
     }
     let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
     fs2::FileExt::lock_exclusive(&lock)?;
-    Ok(lock)
+    Ok(RegistryLock(lock))
 }
 
 /// The registry keeps a record outside a home until deletion finishes.
@@ -128,7 +139,7 @@ pub fn check_bot_deletion(registry: &Path, name: &str) -> Result<()> {
 
 /// Lock ancestors from the outside in. An open has no prior ID, but still
 /// requires an existing home. Writers must supply the ID they opened.
-pub fn lock_named_registries(root: &Path, expected: Option<&str>) -> Result<Vec<std::fs::File>> {
+pub fn lock_named_registries(root: &Path, expected: Option<&str>) -> Result<Vec<RegistryLock>> {
     let homes: Vec<_> = root.ancestors().step_by(2).take_while(|home| is_named_home(home)).collect();
     let mut locks = Vec::with_capacity(homes.len());
     for home in homes.into_iter().rev() {
@@ -158,7 +169,7 @@ pub trait ProfileTarget {
 pub struct ProfileWrite<'a> {
     pub(crate) root: &'a Path,
     pub(crate) identity: Option<&'a str>,
-    _registries: Vec<std::fs::File>,
+    _registries: Vec<RegistryLock>,
 }
 
 impl<'a> ProfileWrite<'a> {
@@ -170,7 +181,7 @@ impl<'a> ProfileWrite<'a> {
         Ok(Self { root, identity, _registries: locks })
     }
 
-    pub fn locked(root: &'a Path, identity: Option<&'a str>, registry: std::fs::File) -> Result<Self> {
+    pub fn locked(root: &'a Path, identity: Option<&'a str>, registry: RegistryLock) -> Result<Self> {
         ensure_live(root, identity)?;
         ensure!(!is_named_home(root) || identity.is_some(), "Reopen the named profile before saving");
         Ok(Self { root, identity, _registries: vec![registry] })
@@ -278,6 +289,40 @@ mod tests {
         assert!(ProfileWrite::named(&bot, Some(&old)).is_err());
         assert!(!parent.join("profiles.lock").exists());
         ProfileWrite::named(&bot, Some(&current)).unwrap();
+    }
+
+    /// A named profile, its registry's lock, and a copy of the lock's open file. The copy stands in for
+    /// a program that another thread is starting, which shares the file until it runs.
+    fn locked_while_a_program_starts(store: &Path) -> (std::path::PathBuf, String, RegistryLock, std::fs::File) {
+        let home = store.join("profiles/work");
+        std::fs::create_dir_all(&home).unwrap();
+        let id = write_identity(&home).unwrap();
+        let registry = lock_registry(store).unwrap();
+        let starting = registry.0.try_clone().unwrap();
+        (home, id, registry, starting)
+    }
+
+    fn try_registry(store: &Path) -> std::result::Result<(), std::fs::TryLockError> {
+        let file = std::fs::File::options().read(true).write(true).open(store.join("profiles.lock")).unwrap();
+        file.try_lock().map(|()| file.unlock().unwrap())
+    }
+
+    #[test]
+    fn a_finished_write_frees_the_registry_while_a_program_starts() {
+        let store = tempfile::tempdir().unwrap();
+        let (home, id, registry, _starting) = locked_while_a_program_starts(store.path());
+        let write = ProfileWrite::locked(&home, Some(&id), registry).unwrap();
+        assert!(try_registry(store.path()).is_err(), "the write holds the registry until it is dropped");
+        drop(write);
+        try_registry(store.path()).expect("a finished write must free the registry at once");
+    }
+
+    #[test]
+    fn a_refused_write_frees_the_registry_while_a_program_starts() {
+        let store = tempfile::tempdir().unwrap();
+        let (home, _, registry, _starting) = locked_while_a_program_starts(store.path());
+        assert!(ProfileWrite::locked(&home, Some("another-id"), registry).is_err());
+        try_registry(store.path()).expect("a refused write must free the registry at once");
     }
 
     #[test]
