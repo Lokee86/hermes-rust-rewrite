@@ -325,7 +325,7 @@ impl Editor {
     fn tab(&mut self, reverse: bool) {
         if !self.text.starts_with('/')
             || self.cursor != self.text.len()
-            || self.text.contains(char::is_whitespace)
+            || self.text.ends_with(char::is_whitespace)
         {
             return;
         }

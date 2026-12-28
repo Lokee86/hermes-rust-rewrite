@@ -25,7 +25,10 @@ impl Completion {
         self.catalog = commands
             .into_iter()
             .map(|command| SlashCommand {
-                name: clean(&command.name).replace(char::is_whitespace, ""),
+                name: clean(&command.name)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
                 description: clean(&command.description).replace('\n', " "),
             })
             .collect();
@@ -41,7 +44,7 @@ impl Completion {
             self.selected = 0;
             self.dismissed = None;
         }
-        if !text.starts_with('/') || text.chars().any(char::is_whitespace) {
+        if !text.starts_with('/') || text.ends_with(char::is_whitespace) {
             return Vec::new();
         }
         if self.dismissed.as_deref() == Some(text) {
@@ -266,4 +269,15 @@ mod tests {
         assert!(!history.navigate(&mut editor, true));
         assert_eq!(editor.text, "one\ntwo");
     }
+}
+
+#[test]
+fn nested_commands_keep_the_separator() {
+    let mut popup = Completion::default();
+    popup.update(vec![SlashCommand {
+        name: "/approvals manual".into(),
+        description: "review".into(),
+    }]);
+    assert_eq!(popup.candidates("/approvals m")[0].0, "/approvals manual");
+    assert!(popup.candidates("/approvalsmanual").is_empty());
 }

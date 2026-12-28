@@ -72,6 +72,7 @@
   {"path": "crates/desktop/src/updates.rs", "literal": "Hermes-macOS.dmg", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
   {"path": "crates/desktop/src/updates.rs", "literal": "Hermes-{suffix}", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
   {"path": "crates/desktop/src/updates.rs", "literal": "mercury-hermes-rust-rewrite", "count": 1, "reason": "Current GitHub repository slug", "remove_when": "Owner completes the repository rename"},
+  {"path": "crates/terminal/src/launcher.rs", "literal": "mercury-hermes-rust-rewrite", "count": 1, "reason": "Official Git source for terminal updates.", "remove_when": "The official repository URL changes."},
   {"path": "crates/desktop/src/usage_frames.rs", "literal": "hermes.desktop.long_frames.sum", "count": 2, "reason": "Published metrics and capture schemas", "remove_when": "Consumers migrate to a replacement schema"},
   {"path": "crates/desktop/src/usage_frames.rs", "literal": "hermes.shared_metrics.v3", "count": 1, "reason": "Published metrics and capture schemas", "remove_when": "Consumers migrate to a replacement schema"},
   {"path": "crates/desktop/src/usage_frames.rs", "literal": "hermes.shared_metrics.v4", "count": 4, "reason": "Published metrics and capture schemas", "remove_when": "Consumers migrate to a replacement schema"},
