@@ -65,6 +65,7 @@ pub use context::{
 };
 pub mod settings;
 mod privacy;
+pub use privacy::redacted_request_error;
 mod processes;
 pub use processes::{ProcessCompletion, ProcessControls};
 pub mod tools;
