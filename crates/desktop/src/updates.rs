@@ -1,6 +1,6 @@
 //! Settings › About › Updates. Mercury looks for a newer release when asked, or, if that was turned
-//! on, at startup and every few hours while it runs. It downloads when asked. Nothing is installed
-//! by itself.
+//! on, at startup and every few hours while it runs. Clicking "Update now" downloads, verifies, and
+//! applies the release automatically without any model calls.
 use crate::i18n::tr;
 use super::{Mercury, Message, Session};
 use iced::Task;
@@ -22,7 +22,10 @@ pub(super) enum Action {
     Download,
     Downloaded(Update, Result<PathBuf, String>),
     /// Open what was downloaded and close Mercury so it can be replaced.
+    #[cfg_attr(not(test), allow(dead_code))]
     Install,
+    /// Download (if needed), verify, and apply the update in one step.
+    UpdateNow,
     Verified(Update, PathBuf, Option<std::sync::Arc<VerifiedInstaller>>),
     AtStartup(bool),
     /// The periodic look while the app runs (only when checking automatically is on).
@@ -63,6 +66,8 @@ pub(super) struct State {
     pub update: Option<Update>,
     pub saved: Option<PathBuf>,
     pub note: Option<String>,
+    /// When set by `Action::UpdateNow`, a completed download chains directly into installation.
+    pub auto_install: bool,
     /// The last check finished without an error, so "You have the latest release" is a verified
     /// answer rather than the absence of one. A failed check clears it.
     pub checked: bool,
@@ -330,7 +335,124 @@ fn finish_install(
     }
 }
 
-/// Start the downloaded installer. Returns whether Mercury must close for it.
+#[cfg(any(target_os = "linux", test))]
+fn linux_install_root(exe: &std::path::Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(exe).ok()?;
+    let bin_dir = canonical.parent()?;
+    if bin_dir.file_name()? != std::ffi::OsStr::new("bin") {
+        return None;
+    }
+    Some(bin_dir.parent()?.to_path_buf())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_writable_dir(dir: &std::path::Path) -> bool {
+    tempfile::NamedTempFile::new_in(dir).is_ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn refresh_linux_desktop_integration(install_root: &std::path::Path) {
+    let Some(base) = directories::BaseDirs::new() else { return };
+    let data = base.data_local_dir();
+    let desktop_src = install_root.join("share/applications/io.github.itsflownium.mercury.desktop");
+    if desktop_src.is_file() {
+        let apps_dir = data.join("applications");
+        if std::fs::create_dir_all(&apps_dir).is_ok() {
+            let _ = std::fs::copy(&desktop_src, apps_dir.join("io.github.itsflownium.mercury.desktop"));
+            let _ = std::process::Command::new("update-desktop-database")
+                .arg(&apps_dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    let icon_src = install_root.join("share/icons/hicolor/512x512/apps/io.github.itsflownium.mercury.png");
+    if icon_src.is_file() {
+        let icons_dir = data.join("icons/hicolor/512x512/apps");
+        if std::fs::create_dir_all(&icons_dir).is_ok() {
+            let _ = std::fs::copy(&icon_src, icons_dir.join("io.github.itsflownium.mercury.png"));
+        }
+    }
+}
+
+/// Extract a verified Linux release `.tar.gz` into a sibling staging folder, sanity-check
+/// `Mercury/bin/mercury --version`, and atomically swap it into `install_root` with rollback.
+#[cfg(any(target_os = "linux", test))]
+fn apply_linux_archive(archive: &std::path::Path, install_root: &std::path::Path) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    use std::process::Command;
+
+    let parent = install_root
+        .parent()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Install root has no parent directory"))?;
+    if !is_writable_dir(parent) || !is_writable_dir(install_root) {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "Mercury install directory is not writable by the current user",
+        ));
+    }
+
+    let stage = tempfile::Builder::new()
+        .prefix(".mercury-update-stage-")
+        .tempdir_in(parent)?;
+    let extract = Command::new("tar")
+        .arg("-xzf")
+        .arg(archive)
+        .arg("-C")
+        .arg(stage.path())
+        .status()?;
+    if !extract.success() {
+        return Err(Error::other(format!("Failed to extract update archive (tar exited with {extract})")));
+    }
+
+    let staged_root = stage.path().join("Mercury");
+    let staged_exe = staged_root.join("bin").join("mercury");
+    let meta = std::fs::symlink_metadata(&staged_exe)?;
+    if !meta.is_file() {
+        return Err(Error::new(ErrorKind::InvalidData, "Update archive does not contain a valid Mercury binary"));
+    }
+    let check = Command::new(&staged_exe).arg("--version").output()?;
+    if !check.status.success() {
+        return Err(Error::other(format!(
+            "Updated Mercury binary failed verification ({})",
+            check.status
+        )));
+    }
+
+    let backup = parent.join(format!(".mercury-update-backup-{}", std::process::id()));
+    if backup.exists() {
+        std::fs::remove_dir_all(&backup)?;
+    }
+    std::fs::rename(install_root, &backup)?;
+    if let Err(error) = std::fs::rename(&staged_root, install_root) {
+        let _ = std::fs::rename(&backup, install_root);
+        return Err(error);
+    }
+    let _ = std::fs::remove_dir_all(&backup);
+    refresh_linux_desktop_integration(install_root);
+    Ok(install_root.join("bin").join("mercury"))
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_linux_relaunch(old_pid: u32, new_exe: &std::path::Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    // Wait briefly for the current process to exit and release its single-instance lock,
+    // then exec the newly installed Mercury binary.
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"old="$1"; exe="$2"; i=0; while kill -0 "$old" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done; exec "$exe""#)
+        .arg("_")
+        .arg(old_pid.to_string())
+        .arg(new_exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+/// Start the downloaded installer or apply the verified archive. Returns whether Mercury must close.
 fn open_installer(path: &std::path::Path) -> std::io::Result<bool> {
     use std::process::Command;
     if cfg!(windows) {
@@ -344,9 +466,46 @@ fn open_installer(path: &std::path::Path) -> std::io::Result<bool> {
         Command::new("/usr/bin/open").arg(path).spawn()?;
         return Ok(true);
     }
-    // An archive has to be unpacked over the old folder; show where it is.
+    #[cfg(target_os = "linux")]
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(root) = linux_install_root(&exe)
+    {
+        match apply_linux_archive(path, &root) {
+            Ok(new_exe) => {
+                spawn_linux_relaunch(std::process::id(), &new_exe)?;
+                return Ok(true);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // System-managed or non-standard Linux install: open the download folder.
     Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn()?;
     Ok(false)
+}
+
+fn start_download(app: &mut Mercury) -> Task<Message> {
+    let state = &mut app.updates;
+    let Some(found) = state.update.clone() else {
+        state.auto_install = false;
+        return Task::none();
+    };
+    if found.url.is_empty() {
+        state.auto_install = false;
+        return Task::done(Message::Link(found.page));
+    }
+    (state.busy, state.note) = (true, Some(tr("Downloading…").into()));
+    let folder = match downloads() {
+        Ok(folder) => folder,
+        Err(error) => {
+            (state.busy, state.auto_install, state.note) = (false, false, Some(error));
+            return Task::none();
+        }
+    };
+    let selected = found.clone();
+    Task::perform(download(found, folder), move |result| {
+        Message::Updates(Action::Downloaded(selected.clone(), result))
+    })
 }
 
 /// How often a running app looks again when checking automatically.
@@ -394,29 +553,42 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             }
         }
         Action::Download if !state.busy => {
-            let Some(found) = state.update.clone() else { return Task::none() };
-            if found.url.is_empty() {
-                return Task::done(Message::Link(found.page));
+            state.auto_install = false;
+            return start_download(app);
+        }
+        Action::UpdateNow if !state.busy => {
+            if app.running || !app.approvals.is_empty() {
+                app.updates.note = Some(tr("Wait for the current response, or stop it, before installing.").into());
+                return Task::none();
             }
-            (state.busy, state.note) = (true, Some(tr("Downloading…").into()));
-            let folder = match downloads() { Ok(folder) => folder, Err(error) => { (state.busy, state.note) = (false, Some(error)); return Task::none(); } };
-            let selected = found.clone();
-            return Task::perform(download(found, folder), move |result| Message::Updates(Action::Downloaded(selected.clone(), result)));
+            if app.updates.saved.is_some() {
+                app.updates.auto_install = false;
+                return install(app);
+            }
+            app.updates.auto_install = true;
+            return start_download(app);
         }
         Action::Downloaded(selected, result) => {
             if !state.update.as_ref().is_some_and(|known| known.same_download(&selected)) {
                 return Task::none();
             }
             state.busy = false;
+            let auto_install = std::mem::take(&mut state.auto_install);
             match result {
                 Ok(path) => {
                     state.note = Some(crate::tr_format!("Saved and verified: {}.", "已保存并验证：{}。", "已儲存並驗證：{}。", path.display()));
                     state.saved = Some(path);
+                    if auto_install {
+                        return install(app);
+                    }
                 }
                 Err(error) => state.note = Some(error),
             }
         }
-        Action::Install if !state.busy => return install(app),
+        Action::Install if !state.busy => {
+            state.auto_install = false;
+            return install(app);
+        }
         Action::Verified(selected, path, verified) => return finish_install(app, selected, path, verified, open_installer),
         Action::AtStartup(on) => {
             state.at_startup = on;
@@ -879,5 +1051,107 @@ mod tests {
         let refused = runtime.block_on(download(update("0".repeat(64)), folder.path().to_owned()));
         assert!(refused.unwrap_err().contains("does not match"));
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0, "nothing is left behind");
+    }
+
+    #[test]
+    fn update_now_chains_download_into_verification_and_guards_active_runs() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let folder = tempfile::tempdir().unwrap();
+            let (offered, saved) = downloaded(folder.path(), b"candidate-archive");
+            app.updates = State::default();
+            let _ = update(&mut app, Action::Checked(true, Ok(Some(offered.clone()))));
+
+            // Active turn blocks UpdateNow before starting download or install.
+            app.running = true;
+            assert!(iced_runtime::task::into_stream(update(&mut app, Action::UpdateNow)).is_none());
+            assert!(!app.updates.busy && !app.updates.auto_install);
+            assert!(app.updates.note.as_deref().unwrap().contains("Wait for the current response"));
+            app.running = false;
+
+            // UpdateNow starts download and arms auto_install.
+            let download_task = update(&mut app, Action::UpdateNow);
+            assert!(iced_runtime::task::into_stream(download_task).is_some());
+            assert!(app.updates.busy && app.updates.auto_install);
+
+            // Completing the download automatically chains into verification/install.
+            let verify_task = update(&mut app, Action::Downloaded(offered.clone(), Ok(saved.clone())));
+            assert!(iced_runtime::task::into_stream(verify_task).is_some());
+            assert!(app.updates.busy && !app.updates.auto_install);
+            assert_eq!(app.updates.saved.as_ref(), Some(&saved));
+
+            // If already downloaded, UpdateNow goes straight to verification/install.
+            app.updates.busy = false;
+            let direct_install = update(&mut app, Action::UpdateNow);
+            assert!(iced_runtime::task::into_stream(direct_install).is_some());
+            assert!(app.updates.busy && !app.updates.auto_install);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_archive_applies_atomically_and_rejects_broken_archives() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().unwrap();
+        let opt_dir = temp.path().join("opt");
+        let install_root = opt_dir.join("mercury");
+        let bin_dir = install_root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("mercury");
+        std::fs::write(&exe, "#!/bin/sh\necho 'Mercury 0.4.0'\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Symlink resolution from ~/.local/bin/mercury -> ~/.local/opt/mercury/bin/mercury.
+        let local_bin = temp.path().join("local-bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let symlink = local_bin.join("mercury");
+        std::os::unix::fs::symlink(&exe, &symlink).unwrap();
+        assert_eq!(
+            linux_install_root(&symlink).unwrap(),
+            std::fs::canonicalize(&install_root).unwrap()
+        );
+
+        // Helper to build a release tarball containing Mercury/bin/mercury.
+        let make_tar = |name: &str, script: Option<&str>| -> PathBuf {
+            let src = tempfile::tempdir().unwrap();
+            let root = src.path().join("Mercury");
+            std::fs::create_dir_all(root.join("bin")).unwrap();
+            if let Some(body) = script {
+                let target = root.join("bin/mercury");
+                std::fs::write(&target, body).unwrap();
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let archive = temp.path().join(name);
+            let status = Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(src.path())
+                .arg("Mercury")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            archive
+        };
+
+        // Valid archive swaps cleanly and passes --version.
+        let good = make_tar("good.tar.gz", Some("#!/bin/sh\necho 'Mercury 0.5.0'\n"));
+        let installed = apply_linux_archive(&good, &install_root).unwrap();
+        let out = Command::new(&installed).arg("--version").output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Mercury 0.5.0");
+
+        // Archive missing binary is rejected and leaves existing install intact.
+        let missing_bin = make_tar("missing.tar.gz", None);
+        assert!(apply_linux_archive(&missing_bin, &install_root).is_err());
+
+        // Archive whose binary fails --version is rejected and leaves existing install intact.
+        let bad_bin = make_tar("bad.tar.gz", Some("#!/bin/sh\nexit 1\n"));
+        assert!(apply_linux_archive(&bad_bin, &install_root).is_err());
+
+        let still_out = Command::new(&installed).arg("--version").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&still_out.stdout).trim(), "Mercury 0.5.0");
     }
 }

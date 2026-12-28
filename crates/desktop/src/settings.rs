@@ -907,8 +907,7 @@ fn about(app:&Mercury)->Element<'_,Message>{
     let state=&app.updates;
     let act=|action|Message::Updates(action);
     let mut buttons=row![].spacing(8);
-    if state.update.is_some()&&state.saved.is_none() {buttons=buttons.push(button(text(tr("Download update")).size(12)).padding([5,10]).on_press_maybe((!state.busy).then(||act(super::updates::Action::Download))));}
-    if state.saved.is_some() {buttons=buttons.push(button(text(if cfg!(target_os="linux") {tr("Show in folder")} else {tr("Quit and install")}).size(12)).padding([5,10]).on_press_maybe((!state.busy).then(||act(super::updates::Action::Install))));}
+    if state.update.is_some() {buttons=buttons.push(button(text(tr("Update now")).size(12)).padding([5,10]).on_press_maybe((!state.busy).then(||act(super::updates::Action::UpdateNow))));}
     buttons=buttons.push(button(text(if state.busy {tr("Working…")} else {tr("Check for updates")}).size(12)).padding([5,10]).style(ui::quiet_button).on_press_maybe((!state.busy).then(||act(super::updates::Action::Check))))
         .push(button(text(tr("Release notes")).size(12)).padding([5,10]).style(ui::quiet_button).on_press(Message::Link(super::updates::RELEASES.into())));
     let updates=card(column![
