@@ -66,6 +66,7 @@ pub(crate) fn selected(root: &Path) -> Result<Option<Selected>> {
         .listen
         .parse()
         .context("Select a numeric listen address such as 127.0.0.1:8645")?;
+    ensure!(listen.ip().is_loopback(), "The subscription proxy requires a loopback address");
     Ok(Some(Selected { account: selection.account, listen }))
 }
 
@@ -86,7 +87,10 @@ pub(crate) fn app(root: PathBuf, selected: &Selected, client: reqwest::Client, r
         client,
         resolve,
     });
-    axum::Router::new().fallback(proxy::handle).with_state(state)
+    axum::Router::new()
+        .fallback(proxy::handle)
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .with_state(state)
 }
 
 /// The upstream HTTP client: no redirect following and no environment proxy.
@@ -146,12 +150,13 @@ pub async fn serve(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode>
 
 pub(crate) async fn serve_on(
     root: PathBuf,
-    selected: Selected,
+    mut selected: Selected,
     listener: TcpListener,
     client: reqwest::Client,
     resolve: Resolver,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    selected.listen = listener.local_addr()?;
     axum::serve(listener, app(root, &selected, client, resolve))
         .with_graceful_shutdown(shutdown)
         .await?;

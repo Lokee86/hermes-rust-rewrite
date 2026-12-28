@@ -68,7 +68,7 @@ impl Account {
             let token = token.lock().unwrap().clone();
             let base = base.lock().unwrap().clone();
             Box::pin(async move {
-                let access_token = token.ok_or_else(|| anyhow::anyhow!("Sign in to xAI Grok OAuth in Settings › Accounts"))?;
+                let access_token = token.ok_or_else(|| anyhow::anyhow!("private account error"))?;
                 Ok(Credential { base_url: base, access_token })
             })
         })
@@ -184,6 +184,10 @@ fn a_missing_disabled_or_invalid_selection_serves_nothing() {
         selected(root.path()).unwrap(),
         Some(Selected { account: "xai-oauth".into(), listen: "127.0.0.1:9999".parse().unwrap() })
     );
+    for listen in ["0.0.0.0:8645", "[::]:8645", "192.0.2.10:8645"] {
+        std::fs::write(&config, json!({"enabled":true,"account":"nous","listen":listen}).to_string()).unwrap();
+        assert!(selected(root.path()).unwrap_err().to_string().contains("loopback"));
+    }
     for account in ["openai-codex", "qwen-oauth", "minimax-oauth", "nous ", ""] {
         std::fs::write(&config, json!({"enabled": true, "account": account}).to_string()).unwrap();
         let error = selected(root.path()).unwrap_err();
@@ -279,12 +283,11 @@ fn the_host_guard_accepts_local_and_bound_names_only() {
         host_refusal(v6_lan, &headers(&[("host", "[fd00::2]:8645")])),
         Some("The Host header does not name this proxy")
     );
-    let wildcard: SocketAddr = "0.0.0.0:8645".parse().unwrap();
-    assert_eq!(host_refusal(wildcard, &headers(&[("host", "other.example:8645")])), None, "a wildcard bind skips the Host check");
+
 }
 
 #[test]
-fn the_browser_guard_refuses_other_sites_and_wildcard_browser_requests() {
+fn the_browser_guard_refuses_other_sites() {
     let loopback: SocketAddr = "127.0.0.1:8645".parse().unwrap();
     for origin in ["http://localhost:8645", "HTTP://LOCALHOST:8645", "http://127.0.0.1:8645", "http://[::1]:8645"] {
         assert!(origin_allowed(loopback, origin), "{origin}");
@@ -319,23 +322,7 @@ fn the_browser_guard_refuses_other_sites_and_wildcard_browser_requests() {
             "{refused}"
         );
     }
-    let wildcard: SocketAddr = "0.0.0.0:8645".parse().unwrap();
-    assert_eq!(browser_refusal(wildcard, &HeaderMap::new()), None);
-    assert_eq!(browser_refusal(wildcard, &headers(&[("sec-fetch-site", "none")])), None);
-    for site in ["cross-site", "same-site", "same-origin", "other"] {
-        assert_eq!(
-            browser_refusal(wildcard, &headers(&[("sec-fetch-site", site)])),
-            Some("A wildcard-bound proxy refuses browser requests"),
-            "{site}"
-        );
-    }
-    for origin in ["http://localhost:8645", ""] {
-        assert_eq!(
-            browser_refusal(wildcard, &headers(&[("origin", origin)])),
-            Some("A wildcard-bound proxy refuses browser requests"),
-            "{origin}"
-        );
-    }
+
 }
 
 #[test]
@@ -512,6 +499,21 @@ async fn foreign_hosts_and_cross_site_browsers_are_refused() {
         .unwrap();
     assert_eq!(reply.status(), StatusCode::OK, "the proxy's own page may use it");
     assert_eq!(recorder.hits(), 1);
+}
+
+#[tokio::test]
+async fn oversized_requests_are_rejected_before_account_lookup() {
+    let root = tempfile::tempdir().unwrap();
+    let account = Account::new();
+    let addr = start_proxy(root.path(), "xai-oauth", account.resolver()).await;
+    let url = format!("http://{addr}/v1/chat/completions");
+    let response = http().post(&url).body(vec![0u8; 1024 * 1024 + 1]).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(account.calls().is_empty());
+    let response = http().post(&url).body(vec![0u8; 1024 * 1024]).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(!response.text().await.unwrap().contains("private account error"));
+    assert_eq!(account.calls().len(), 1);
 }
 
 #[tokio::test]

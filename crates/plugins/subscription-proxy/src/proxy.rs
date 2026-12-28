@@ -44,9 +44,6 @@ pub(crate) fn host_name(host: &str) -> &str {
 
 /// The `Host` header must name this machine unless the listener binds a wildcard address.
 pub(crate) fn host_refusal(bind: SocketAddr, headers: &HeaderMap) -> Option<&'static str> {
-    if bind.ip().is_unspecified() {
-        return None;
-    }
     let Some(host) = headers.get(header::HOST) else { return Some("Missing Host header") };
     let name = host_name(host.to_str().unwrap_or_default());
     let bound = bind.ip().to_string();
@@ -69,14 +66,6 @@ pub(crate) fn origin_allowed(bind: SocketAddr, origin: &str) -> bool {
 
 /// A web page the operator did not open must not reach the proxy through the browser.
 pub(crate) fn browser_refusal(bind: SocketAddr, headers: &HeaderMap) -> Option<&'static str> {
-    if bind.ip().is_unspecified() {
-        if headers.contains_key(header::ORIGIN)
-            || headers.get("sec-fetch-site").is_some_and(|site| site.as_bytes() != b"none")
-        {
-            return Some("A wildcard-bound proxy refuses browser requests");
-        }
-        return None;
-    }
     if let Some(origin) = headers.get(header::ORIGIN) {
         if !origin_allowed(bind, origin.to_str().unwrap_or_default()) {
             return Some("The Origin header does not match this proxy");
@@ -120,7 +109,7 @@ pub(crate) async fn handle(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Body,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
     if let Some(reason) = host_refusal(state.bind, &headers).or_else(|| browser_refusal(state.bind, &headers)) {
         return error(StatusCode::FORBIDDEN, "permission_error", "proxy_request_refused", reason);
@@ -147,22 +136,31 @@ pub(crate) async fn handle(
             );
         }
     };
-    forward(&state, &method, &uri, suffix, &headers, body).await
+    let bytes = match body {
+        Ok(bytes) => bytes,
+        Err(rejection) => return error(
+            rejection.status(), "invalid_request_error", "invalid_body",
+            "Could not read the request body within the 1 MiB limit",
+        ),
+    };
+    forward(&state, &method, &uri, suffix, &headers, bytes).await
 }
 
-async fn forward(state: &State, method: &Method, uri: &Uri, suffix: &str, headers: &HeaderMap, body: Body) -> Response {
+async fn forward(state: &State, method: &Method, uri: &Uri, suffix: &str, headers: &HeaderMap, bytes: Bytes) -> Response {
     let credential = match (state.resolve)(&state.root, &state.account).await {
         Ok(credential) => credential,
-        Err(cause) => {
+        Err(_) => {
             return error(
                 StatusCode::UNAUTHORIZED,
                 "authentication_error",
                 "proxy_account_unavailable",
-                format!("{cause:#}"),
+                match state.account.as_str() {
+                    "nous" => "Sign in to Nous Portal in Provider settings",
+                    _ => "Sign in to xAI Grok OAuth in Settings",
+                },
             );
         }
     };
-    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
     let mut response = match send(state, method, suffix, uri.query(), headers, &bytes, &credential).await {
         Ok(response) => response,
         Err(()) => return unreachable_upstream(),
