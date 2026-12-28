@@ -1244,6 +1244,23 @@ mod tests {
         });
     }
 
+    #[test]
+    fn either_the_license_directory_or_native_host_marks_a_dedicated_bundle() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Mercury");
+        let exe = root.join("bin/mercury");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(&exe, b"fixture").unwrap();
+        let expected = root.canonicalize().unwrap();
+        let host = root.join("bin/mercury-python-host");
+        std::fs::write(&host, b"fixture").unwrap();
+        assert_eq!(linux_install_root(&exe), Some(expected.clone()));
+        std::fs::remove_file(host).unwrap();
+        assert_eq!(linux_install_root(&exe), None);
+        std::fs::create_dir_all(root.join("share/licenses/mercury")).unwrap();
+        assert_eq!(linux_install_root(&exe), Some(expected));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_install_root_refuses_shared_prefixes_and_non_bundle_dirs() {
