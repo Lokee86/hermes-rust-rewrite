@@ -12,14 +12,15 @@ pub(crate) const PRESETS: &[(&str, &str, &str)] = &[
     ("haryai", HARYAI, "HARYAI_API_KEY"),
 ];
 
-pub fn list() {
-    println!("Mercury providers for chat and tui\n");
+pub fn list() -> Result<()> {
+    output_line!("Mercury providers for chat and tui\n");
     for (name, url, key) in PRESETS {
-        println!("{name:12} {key:20} {url}");
+        output_line!("{name:12} {key:20} {url}");
     }
-    println!(
+    output_line!(
         "configured   Current profile and MERCURY_* environment\n\nUse --provider NAME --model ID with a new chat or tui.\nAPI usage may incur charges. Claude API billing is separate from Pro and Max."
     );
+    Ok(())
 }
 
 pub fn select(root: &Path, name: &str, model: &str) -> Result<Config> {

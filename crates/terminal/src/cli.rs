@@ -166,11 +166,11 @@ pub async fn run() -> Result<()> {
     match &options.command {
         Some(Action::Update { preview, main }) => return crate::launcher::update(*preview, *main),
         Some(Action::Providers) => {
-            crate::providers::list();
+            crate::providers::list()?;
             return Ok(());
         }
         Some(Action::Version) => {
-            println!("Mercury CLI {}", env!("CARGO_PKG_VERSION"));
+            output_line!("Mercury CLI {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         _ => {}
@@ -245,9 +245,9 @@ async fn launch(mut options: Options, root: PathBuf, explicit: bool) -> Result<(
             };
             let receipt = client::respond(&root, session, &prompt_id, generation, response).await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&receipt)?);
+                output_line!("{}", serde_json::to_string_pretty(&receipt)?);
             } else {
-                println!(
+                output_line!(
                     "Mercury response acknowledged. Use 'follow --session {}' to read the turn.",
                     clean_line(session)
                 );
@@ -434,9 +434,9 @@ fn read_prompt(parts: Vec<String>, explicit: bool) -> Result<Option<String>> {
 async fn show_status(root: &std::path::Path, json: bool) -> Result<()> {
     let status = client::status(root).await?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&status)?);
+        output_line!("{}", serde_json::to_string_pretty(&status)?);
     } else {
-        println!(
+        output_line!(
             "Mercury gateway: {}",
             if status["running"] == true {
                 "running"
@@ -444,9 +444,9 @@ async fn show_status(root: &std::path::Path, json: bool) -> Result<()> {
                 "stopped"
             }
         );
-        println!("Profile: {}", terminal_text(&root.display().to_string()));
+        output_line!("Profile: {}", terminal_text(&root.display().to_string()));
         if status["running"] == true {
-            println!("{}", serde_json::to_string_pretty(&status["gateway"])?);
+            output_line!("{}", serde_json::to_string_pretty(&status["gateway"])?);
         }
     }
     Ok(())
@@ -456,11 +456,11 @@ async fn show_sessions(root: &std::path::Path, json: bool) -> Result<()> {
     let connection = client::Connection::open(root).await?;
     let sessions = connection.sessions().await?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&sessions)?);
+        output_line!("{}", serde_json::to_string_pretty(&sessions)?);
         return Ok(());
     }
     if sessions.is_empty() {
-        println!("No Mercury sessions yet.");
+        output_line!("No Mercury sessions yet.");
     }
     for session in sessions {
         let id = session["session_id"]
@@ -468,14 +468,14 @@ async fn show_sessions(root: &std::path::Path, json: bool) -> Result<()> {
             .or(session["id"].as_str())
             .unwrap_or("?");
         let title = clean_line(session["title"].as_str().unwrap_or("Untitled"));
-        println!("{}\t{title}", clean_line(id));
+        output_line!("{}\t{title}", clean_line(id));
     }
     Ok(())
 }
 
 fn show_pending(pending: serde_json::Value, json: bool) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(&pending)?);
+        output_line!("{}", serde_json::to_string_pretty(&pending)?);
         return Ok(());
     }
     let mut count = 0;
@@ -485,17 +485,17 @@ fn show_pending(pending: serde_json::Value, json: bool) -> Result<()> {
                 .as_str()
                 .or(request["request_id"].as_str())
                 .unwrap_or("?");
-            println!(
+            output_line!(
                 "{label}: {} (generation {})",
                 clean_line(id),
                 request["execution_generation"]
             );
-            println!("{}", serde_json::to_string_pretty(request)?);
+            output_line!("{}", serde_json::to_string_pretty(request)?);
             count += 1;
         }
     }
     if count == 0 {
-        println!("No pending Mercury requests.");
+        output_line!("No pending Mercury requests.");
     }
     Ok(())
 }

@@ -605,3 +605,23 @@ async fn oneshot_ignores_unrelated_stdin_and_has_no_session_banner() -> Result<(
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn closed_listing_pipe_exits_without_a_panic() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let output = binary(home.path(), "http://127.0.0.1:1/v1")
+        .arg("providers")
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::piped())
+        .spawn()?
+        .wait_with_output()
+        .await?;
+    ensure!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    Ok(())
+}

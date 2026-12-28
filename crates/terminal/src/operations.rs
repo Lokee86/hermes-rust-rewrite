@@ -104,19 +104,19 @@ pub async fn shell(root: &std::path::Path, name: &str, json_output: bool) -> Res
         };
         let result = connection.client.request(method, params).await?;
         if json_output || name == "config" || name == "cron" {
-            println!("{}", serde_json::to_string_pretty(&result)?);
+            output_line!("{}", serde_json::to_string_pretty(&result)?);
         } else {
-            println!(
+            output_line!(
                 "Profile  {}",
                 crate::cli::terminal_text(result["profile"].as_str().unwrap_or("default"))
             );
             if name == "doctor" {
-                println!(
+                output_line!(
                     "Provider configured  {}",
                     result["provider_configured"] == true
                 );
             } else {
-                println!(
+                output_line!(
                     "Model  {}",
                     crate::cli::terminal_text(result["model"].as_str().unwrap_or("Unconfigured"))
                 );
@@ -131,19 +131,19 @@ pub async fn shell(root: &std::path::Path, name: &str, json_output: bool) -> Res
             .await?;
         let rows = crate::bridge::catalog(&manifest);
         if json_output {
-            println!("{}", serde_json::to_string_pretty(&rows)?);
+            output_line!("{}", serde_json::to_string_pretty(&rows)?);
         } else {
             for row in rows {
-                println!("{:22} {}", row.name, row.description);
+                output_line!("{:22} {}", row.name, row.description);
             }
         }
         return Ok(());
     }
     let entries = inventory(&connection, name).await?;
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&entries)?);
+        output_line!("{}", serde_json::to_string_pretty(&entries)?);
     } else {
-        println!("{}", crate::cli::terminal_text(&format_rows(&entries)?));
+        output_line!("{}", crate::cli::terminal_text(&format_rows(&entries)?));
     }
     Ok(())
 }

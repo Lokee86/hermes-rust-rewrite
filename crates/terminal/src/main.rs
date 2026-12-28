@@ -1,4 +1,16 @@
 //! Mercury's native terminal assembly shares the stock profile gateway.
+// A consumer such as head can finish before the listing does. Handle
+// only a closed output pipe here. Other I/O failures must still surface.
+macro_rules! output_line {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(error)=writeln!(std::io::stdout().lock(),$($arg)*) {
+            if error.kind()==std::io::ErrorKind::BrokenPipe {return Ok(());}
+            return Err(error.into());
+        }
+    }};
+}
+
 mod banner;
 mod bridge;
 mod cli;
