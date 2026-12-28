@@ -2199,7 +2199,7 @@ fn catalog_groups(app: &Mercury) -> Vec<(Option<&str>, Vec<&Model>)> {
     sections
 }
 
-const SEARCH_INPUT: &str = "models-search";
+pub(super) const SEARCH_INPUT: &str = "models-search";
 const FOCUS_TARGETS: [&str; 11] = [
     super::COMPOSER_ID,
     "mercury-session-search",

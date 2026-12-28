@@ -33,6 +33,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
+name = "accesskit"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e883d1d28c5fd5568c79ed2d2bd48d9f2fd3945c8974ed0f53690ceddb051be"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
+name = "accesskit_consumer"
+version = "0.39.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3c24cf7f7bebc256ccf27aa3a1e41a3bac8c3ceb8f6a6a61ec987f9f0fca43d"
+dependencies = [
+ "accesskit",
+ "hashbrown 0.17.1",
+]
+
+[[package]]
+name = "accesskit_macos"
+version = "0.27.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b39619ee890fc2143aea1eb3463c27a7bbf345c8d26d3e95ccb7493f1fa70e8"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "hashbrown 0.17.1",
+ "objc2 0.5.3",
+ "objc2-app-kit 0.2.2",
+ "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "accesskit_windows"
+version = "0.35.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cf48dbd04039df6029473f97881c7302010896ff48fa1d967422f312f44a12c"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "hashbrown 0.17.1",
+ "static_assertions",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2431,6 +2478,26 @@ name = "enum-map-derive"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f282cfdfe92516eb26c2af8589c274c7c17681f5ecc03c18255fe741c6aa64eb"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "enumflags2"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1027f7680c853e056ebcec683615fb6fbbc07dbaa13b4d5d9442b146ded4ecef"
+dependencies = [
+ "enumflags2_derive",
+]
+
+[[package]]
+name = "enumflags2_derive"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67c78a4d8fdf9953a5c9d458f9efe940fd97a0cab0941c075a813ac594733827"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5502,6 +5569,10 @@ dependencies = [
 name = "mercury-desktop"
 version = "0.5.0"
 dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "accesskit_macos",
+ "accesskit_windows",
  "anyhow",
  "arboard",
  "async-channel",
@@ -5535,6 +5606,7 @@ dependencies = [
  "mercury-video-plugin",
  "mundy",
  "mutants",
+ "nexaccess-unix",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-avf-audio",
@@ -6343,6 +6415,68 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+
+[[package]]
+name = "nexaccess-atspi"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a37902c87ca4c091a3ea5ef46998e0bc61883947de07554a5291132e10afa022"
+dependencies = [
+ "nexaccess-atspi-common",
+ "nexaccess-atspi-proxies",
+]
+
+[[package]]
+name = "nexaccess-atspi-adapter"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aef9e3c567185a5ade9ed1af078c4716591dddfa9277400666c74b6c1f3d86bf"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "nexaccess-atspi-common",
+ "serde",
+ "unicode-segmentation",
+ "zbus",
+]
+
+[[package]]
+name = "nexaccess-atspi-common"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66ab87ba513117afd10ee1205d392731f2ef6ac2a3524b662747dccaf4994a66"
+dependencies = [
+ "enumflags2",
+ "serde",
+ "static_assertions",
+ "zbus",
+]
+
+[[package]]
+name = "nexaccess-atspi-proxies"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae9c596336617d023c3b0f2a064b0e76370998f18630fd068d41e07af9123967"
+dependencies = [
+ "nexaccess-atspi-common",
+ "serde",
+ "zbus",
+]
+
+[[package]]
+name = "nexaccess-unix"
+version = "0.3.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ce31286e857b9207d3cf215b1f257fa0ead2bd6187cc61b52d1c69af58c52ce"
+dependencies = [
+ "accesskit",
+ "async-channel",
+ "futures-util",
+ "nexaccess-atspi",
+ "nexaccess-atspi-adapter",
+ "serde",
+ "zbus",
+]
 
 [[package]]
 name = "nix"

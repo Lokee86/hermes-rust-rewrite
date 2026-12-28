@@ -854,6 +854,7 @@
   ["GPG key material is blocked.", "已阻止 GPG 密钥材料。", "已封鎖 GPG 金鑰資料。"],
   ["GPU memory", "显存", "顯示記憶體"],
   ["GROUP CHATS", "群聊", "群組聊天"],
+  ["Gateway", "网关", "閘道"],
   ["Gateway certificate accepted.", "已接受网关证书。", "已接受閘道憑證。"],
   ["Gateway certificate not accepted.", "未接受网关证书。", "未接受閘道憑證。"],
   ["Gateway did not confirm terminal close", "网关未确认终端已关闭", "閘道未確認終端機已關閉"],

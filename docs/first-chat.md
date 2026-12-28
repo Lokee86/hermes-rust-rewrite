@@ -159,6 +159,14 @@ When a turn reaches a tool requiring approval, Mercury shows **Approval required
 
 ![The pending approval card showing tool details with Deny and Allow once buttons](../assets/docs/tool-approval.png)
 
+## Use a screen reader
+
+In the main Desktop window, use your reader's text navigation to review the visible conversation. Mercury exposes the focused message editor, the command and model search fields, and the selected command. Opening the command palette hides the covered conversation from the reader. Press Escape to return to chat.
+
+Press **Ctrl+K** (**Command+K** on macOS) and search for **Attach file**. Review the displayed tool and arguments before searching for **Allow once** or **Deny** when a single request is pending. In provider settings use Tab and Shift+Tab to move between fields. The API key field reports focus without its contents.
+
+This read-only view uses the existing keyboard commands. Floating windows, embedded web previews and optional plugin controls need separate checks. Live reader verification is tracked in [#298](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/298).
+
 ## Use the keyboard
 
 | Task | Windows and Linux | macOS |
