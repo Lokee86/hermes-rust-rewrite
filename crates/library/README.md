@@ -55,6 +55,8 @@ Webhook subscriptions live per profile in `webhooks.json` (`Library::webhooks`, 
 
 Every named profile records a random id in `mercury-profile-identity.json`. Opening an older profile creates its first id. Creating or importing a profile always assigns a fresh id.
 
+Renaming a named profile with a memory session projection records its pending move in `profile-rename.json` at the registry root. The record is published from a temporary sibling, replacing the journal entry without writing through a symbolic or hard link. If publication fails, the profile and its projection keep the old name. Reopening a moved profile finishes its recorded projection binding.
+
 Keep the opened `Library` when queuing a settings edit, plugin operation or catalog refresh. A path alone cannot identify the owner of a reused name. The engine's [profile write guard](../engine/src/profile_home.rs) checks the original id under the same registry lock used for creation, rename, deletion and import. The lock covers the local edit, including directory creation. Editing `SOUL.md` and saving plugin configuration use the same registry lock. If the profile is gone, has a different id or is being deleted, reopen the intended profile before retrying.
 
 Catalog requests and dependency downloads run outside the registry lock. The installer stages downloads outside the profile and checks the handle again before publishing. A late refresh cannot write a catalog or a success or failure status into a retired home or its replacement. Browser sign-in and background token refresh also recheck the profile before saving. Plugin startup checks the same identity before opening an installation lock or writing host files.
@@ -226,9 +228,11 @@ limitations; callers should display it.
 Limits are 4 GiB of source database/WAL, 100,000 listed sessions / 64 MiB of
 picker metadata, and 20,000
 messages / 64 MiB of raw transcript JSON per imported conversation. Missing or
-unsupported sources fail without creating or modifying them. Reimporting an
-already copied conversation returns the existing native copy; later upstream
-changes do not overwrite native conversation progress.
+unsupported sources fail without creating or modifying them. Reimporting a conversation
+appends new upstream turns to the existing chat. It can finish an unchanged
+partial turn even if you have since chatted in Mercury. Close the chat before
+updating it. If the upstream history diverges or a reply would overwrite your
+edits, the import stops and leaves your chat intact.
 
 ## Preview a whole Hermes profile
 
@@ -310,13 +314,17 @@ profile intact.
 | `SOUL.md` | Copy the reviewed persona once. An existing local persona keeps precedence. |
 | `memories/MEMORY.md` and `memories/USER.md` | Copy each enabled store separately. The destination's [memory provider](../gateway/README.md#profile-memory-provider) controls which notes reach a chat. |
 | Reliquary | Records, shared project grants and approved identity stay with their original owners. Enroll and grant access separately. |
-| External or plugin memory | Provider records, credentials and configuration stay behind. Choose a supported provider and reconnect it in Memory settings. |
+| External memory | The original service keeps its records. Configure the connector separately and choose the provider in Memory settings. Credentials stay behind. |
+| Memory plugins | Records and configuration stay with the plugin. Set up the plugin separately in the receiving profile. |
 | Other files, links and invalid text | Check `pending` for items requiring manual review. Databases, locks and old note backups never become live notes. |
 
 A source with `memory` in `agent.disabled_toolsets` or the provider set to
 `off` transfers no notes. A default destination switches to `off`. Check
 `pending` if the destination already chose another provider. The two built-in
-note switches work independently.
+note switches work independently. When the source disables the memory toolset
+and still names a provider, the same **Memory provider** entry reports both
+the opt-out and which records stay behind. The report omits private plugin IDs
+and unrecognized provider names.
 
 Mercury lists identical files in `copied`. It can fill a whitespace placeholder
 on first import. A zero-byte file counts as explicitly cleared. A private receipt
@@ -329,6 +337,12 @@ copies. Inspect `memory_recovery_files` and `memory_scope` in the recovery
 folder's `manifest.json`. Restore leaves the current provider, persona and
 notes untouched. Archives created before a deletion can still contain the old
 text. Protect those archives and remove them separately if necessary.
+
+After forgetting a Markdown note, changing providers and reopening the profile
+leaves the note cleared. Restoring an older archive puts its copy in the recovery
+folder. Repeating the forward import leaves the cleared note in `pending`.
+To forget a record held by Reliquary, an external service or a plugin, use that
+provider's own controls. Deleting a local note has no effect on those stores.
 
 A skill disabled in the source stays behind. New enabled skills appear in
 `reviews` and stay inactive until approved. If Mercury has an active managed skill
@@ -387,6 +401,9 @@ The preview checks platform sections in `config.yaml` and legacy
 `.env` variable names. The same package names work in lists and under
 `plugins/`, including `platforms/lark`, `weixin-platform` and `qqbot`.
 Feishu and Lark share one review row that lists each detected location.
+The reviewed plan binds both `config.yaml` and legacy `gateway.json` to their
+original bytes. Changing a private binding value after review requires a new
+preview even if its redacted field summary stays the same.
 For each catalog package, the preview and pending report flag conflicting
 `account_id`, `app_id`, `domain` and `home_channel` settings by field name.
 If the destination's catalog withdrawal record is unreadable or its installation

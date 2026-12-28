@@ -27,9 +27,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Upstream `_IMAGE_EXTENSIONS` (upstream `cli.py`). `.bmp` stays listed for
-/// parity; the Mercury attachment substrate derives media from magic bytes
-/// and cannot store BMP, so BMP content refuses at capture.
+/// Accepted source formats. BMP is converted to PNG before staging.
 const IMAGE_EXTENSIONS: &[&str] = &[".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
 
 /// Strict contract keys (pinned `ImageAttachParams` / `ImageAttachBytesParams`
@@ -158,6 +156,32 @@ fn extension_media(ext: &str) -> Option<&'static str> {
         ".bmp" => Some("image/bmp"),
         _ => None,
     }
+}
+
+/// Check declarations against the upload before replacing a BMP with a PNG snapshot.
+fn prepare_image(mut name: String, data: Vec<u8>, ext: &str, declared: Option<String>) -> std::result::Result<(String, Vec<u8>), RpcError> {
+    let bmp = data.starts_with(b"BM");
+    let media = if bmp {
+        "image/bmp"
+    } else {
+        Attachment::validate_bytes(&name, &data).map_err(|e| RpcError::invalid(e.to_string()))?
+    };
+    if !media.starts_with("image/") {
+        return Err(RpcError::invalid(format!("unsupported image: {name}")));
+    }
+    if extension_media(ext) != Some(media) || declared.as_deref().is_some_and(|mime| mime != media) {
+        return Err(RpcError::invalid(format!("declared image type does not match the image content: {name}")));
+    }
+    if !bmp {
+        return Ok((name, data));
+    }
+    let png = mercury_engine::transcode_bmp_to_png(&data)
+        .ok_or_else(|| RpcError::invalid("unsupported image: unreadable BMP"))?;
+    if extension_of(&name).as_deref() == Some(".bmp") {
+        name.truncate(name.len() - 4);
+    }
+    name.push_str(".png");
+    Ok((name, png))
 }
 
 /// Upstream `_sniff_image_ext`: the filename suffix wins, else magic bytes
@@ -387,37 +411,12 @@ impl Shared {
         if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
             return Err(RpcError::invalid("unsupported image extension"));
         }
-        let name = if !filename.trim().is_empty() {
-            sanitize_image_name(&filename)
-        } else if !ext_hint.is_empty() {
-            format!("image{ext_hint}")
-        } else {
+        let name = if filename.trim().is_empty() {
             format!("image{ext}")
+        } else {
+            sanitize_image_name(&filename)
         };
-        let media = Attachment::validate_bytes(&name, &data)
-            .map_err(|e| RpcError::invalid(e.to_string()))?;
-        if !media.starts_with("image/") {
-            return Err(RpcError::invalid(format!("unsupported image: {name}")));
-        }
-        // Content-type honesty: a filename/`ext` hint that declares a
-        // different image type than the magic bytes prove is refused,
-        // never stored under a lying name.
-        if let Some(declared_ext) = extension_of(&hint_name)
-            && extension_media(&declared_ext) != Some(media)
-        {
-            return Err(RpcError::invalid(format!(
-                "declared image type does not match the image content: {name}"
-            )));
-        }
-        // A data-URL wrapper's declared type must equal the magic-byte
-        // type too, exactly like the OpenAI adapter checks.
-        if let Some(declared) = data_url_declared_media(&raw)
-            && declared != media
-        {
-            return Err(RpcError::invalid(format!(
-                "declared image type does not match the image content: {name}"
-            )));
-        }
+        let (name, data) = prepare_image(name, data, &ext, data_url_declared_media(&raw))?;
         let preview = Attachment::preview_bytes(name.clone(), &data)
             .map_err(|e| RpcError::invalid(e.to_string()))?;
         let session = self.attached(params, peer).await?;
@@ -474,22 +473,9 @@ impl Shared {
         // Read and validate the host file in memory before any blob
         // write, so the extension-versus-magic check and the staged caps
         // both run ahead of capture.
-        let opened = std::fs::File::open(source)
+        let (_, data) = Attachment::read_selected(source)
             .map_err(|e| RpcError::invalid(e.to_string()))?;
-        let data = Attachment::read_validated(&file_name, opened)
-            .map_err(|e| RpcError::invalid(e.to_string()))?;
-        let media = Attachment::validate_bytes(&file_name, &data)
-            .map_err(|e| RpcError::invalid(e.to_string()))?;
-        if !media.starts_with("image/") {
-            return Err(RpcError::invalid(format!(
-                "unsupported image: {file_name}"
-            )));
-        }
-        if extension_media(&ext) != Some(media) {
-            return Err(RpcError::invalid(format!(
-                "declared image type does not match the image content: {file_name}"
-            )));
-        }
+        let (file_name, data) = prepare_image(file_name, data, &ext, None)?;
         let preview = Attachment::preview_bytes(file_name.clone(), &data)
             .map_err(|e| RpcError::invalid(e.to_string()))?;
         let _admissions = lock(&self.admissions);

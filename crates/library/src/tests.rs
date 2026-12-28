@@ -1239,3 +1239,187 @@ fn archiving_a_workspace_keeps_it_and_its_chats_and_restores() {
     assert!(library.set_project_archived("project-missing", true).is_err());
     assert!(library.set_project_archived("project-missing", false).is_err());
 }
+
+#[test]
+fn reimporting_an_upstream_session_appends_new_messages_and_preserves_native_turns() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("state.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(SCHEMA).unwrap();
+    add_session(&conn, "s1", "Mercury Desktop Install", None, None, None);
+    add_message(&conn, "s1", "user", "First upstream question", 1_700_000_001.0);
+    add_message(&conn, "s1", "assistant", "First upstream answer", 1_700_000_002.0);
+    add_message(&conn, "s1", "user", "In-flight upstream question", 1_700_000_003.0);
+
+    let library = Library::open(temp.path().join("mercury")).unwrap();
+    let first_source = UpstreamHistory::open(&db_path).unwrap();
+    let first = library.import_upstream(&first_source, "s1", None).unwrap();
+    assert!(!first.already_imported);
+    assert_eq!(first.imported_messages, 3);
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap().turns.len(), 2);
+
+    // User chats in Mercury, adding a native turn after the initial import.
+    {
+        let (store, mut history) = mercury_engine::ConversationWriter::open(&first.session.directory).unwrap();
+        history.turns.push(mercury_engine::Turn {
+            attachments: vec![],
+            prompt: "Native Mercury follow-up".into(),
+            context: String::new(),
+            model: "gemini".into(),
+            entries: vec![mercury_engine::Entry::Assistant {
+                continuation: None,
+                text: "Native Mercury reply".into(),
+                calls: vec![],
+            }],
+            status: mercury_engine::Status::Complete,
+            message_times: vec![],
+        });
+        store.save(&history).unwrap();
+    }
+
+    // Upstream completes the partial turn and adds another turn.
+    add_message(&conn, "s1", "assistant", "Completed upstream answer", 1_700_000_010.0);
+    add_message(&conn, "s1", "user", "Today's new upstream prompt", 1_700_000_020.0);
+    add_message(&conn, "s1", "assistant", "Today's new upstream reply", 1_700_000_021.0);
+
+    // Holding session.lock (open chat) refuses the incremental update cleanly.
+    let updated_source = UpstreamHistory::open(&db_path).unwrap();
+    {
+        let (_open_store, _) = mercury_engine::ConversationWriter::open(&first.session.directory).unwrap();
+        assert!(library.import_upstream(&updated_source, "s1", None).is_err());
+    }
+
+    // Once closed, re-importing brings in the 3 new upstream messages while keeping the native turn.
+    let updated = library.import_upstream(&updated_source, "s1", None).unwrap();
+    assert!(!updated.already_imported);
+    assert_eq!(updated.session.id, first.session.id);
+    assert_eq!(updated.imported_messages, 3);
+    assert!(updated.session.last_active > first.session.last_active);
+    assert_eq!(library.sessions(None).unwrap().len(), 1);
+
+    let merged = mercury_engine::read_history(&first.session.directory).unwrap();
+    assert_eq!(merged.turns.len(), 4);
+    assert_eq!(merged.turns[0].prompt, "First upstream question");
+    assert_eq!(merged.turns[1].prompt, "In-flight upstream question");
+    assert_eq!(merged.turns[1].entries.len(), 1, "previously partial turn should receive its completed reply");
+    assert_eq!(merged.turns[2].prompt, "Native Mercury follow-up");
+    assert_eq!(merged.turns[3].prompt, "Today's new upstream prompt");
+    assert_eq!(merged.turns[3].entries.len(), 1);
+
+    // Re-importing again with no further upstream messages is idempotent.
+    let repeat = library.import_upstream(&updated_source, "s1", None).unwrap();
+    assert!(repeat.already_imported);
+    assert_eq!(repeat.imported_messages, 0);
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap().turns.len(), 4);
+
+    // Batch import also picks up newly added upstream messages on an existing session.
+    add_message(&conn, "s1", "user", "Batch sync prompt", 1_700_000_030.0);
+    add_message(&conn, "s1", "assistant", "Batch sync reply", 1_700_000_031.0);
+    let before_batch = fs::read(&first.archive_path).unwrap();
+    let batch_source = UpstreamHistory::open(&db_path).unwrap();
+    let batch = library.import_upstream_batch(&batch_source, ["s1"], None);
+    assert_eq!((batch.imported, batch.already_imported, batch.failed), (1, 0, 0));
+    let after_batch = mercury_engine::read_history(&first.session.directory).unwrap();
+    assert_eq!(after_batch.turns.len(), 5);
+    assert_eq!(after_batch.turns[4].prompt, "Batch sync prompt");
+
+    // Replay an interrupted import with committed history and a stale archive.
+    fs::write(&first.archive_path, before_batch).unwrap();
+    library.import_upstream(&batch_source, "s1", None).unwrap();
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap(), after_batch);
+    assert!(library.import_upstream(&batch_source, "s1", None).unwrap().already_imported);
+
+    // A native turn earlier in the chat must not displace a later in-flight prompt.
+    add_message(&conn, "s1", "user", "Waiting for an answer", 1_700_000_040.0);
+    let waiting = UpstreamHistory::open(&db_path).unwrap();
+    assert_eq!(library.import_upstream(&waiting, "s1", None).unwrap().imported_messages, 1);
+    add_message(&conn, "s1", "assistant", "Late reply", 1_700_000_041.0);
+    let answered = UpstreamHistory::open(&db_path).unwrap();
+    assert_eq!(library.import_upstream(&answered, "s1", None).unwrap().imported_messages, 1);
+    let final_history = mercury_engine::read_history(&first.session.directory).unwrap();
+    assert_eq!(final_history.turns.len(), 6);
+    assert_eq!(final_history.turns[5].entries.len(), 1);
+
+    // A locally edited prompt must not receive an answer meant for the old prompt.
+    let (writer, mut edited) = mercury_engine::ConversationWriter::open(&first.session.directory).unwrap();
+    edited.turns[5].prompt = "Local replacement".into();
+    writer.save(&edited).unwrap();
+    drop(writer);
+    let archive = fs::read(&first.archive_path).unwrap();
+    add_message(&conn, "s1", "assistant", "More details", 1_700_000_042.0);
+    let conflict = UpstreamHistory::open(&db_path).unwrap();
+    assert!(library.import_upstream(&conflict, "s1", None).is_err());
+    assert_eq!(fs::read(&first.archive_path).unwrap(), archive);
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap(), edited);
+
+    // An independent new turn is safe after a local edit, including during recovery.
+    conn.execute("DELETE FROM messages WHERE content = 'More details'", []).unwrap();
+    add_message(&conn, "s1", "user", "Independent", 1_700_000_043.0);
+    let independent = UpstreamHistory::open(&db_path).unwrap();
+    library.import_upstream(&independent, "s1", None).unwrap();
+    let appended = mercury_engine::read_history(&first.session.directory).unwrap();
+    assert_eq!(appended.turns.len(), 7);
+    fs::write(&first.archive_path, archive).unwrap();
+    library.import_upstream(&independent, "s1", None).unwrap();
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap(), appended);
+}
+
+#[test]
+fn an_upstream_retry_preserves_newer_activity_and_rejects_a_divergent_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("state.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(SCHEMA).unwrap();
+    add_session(&conn, "s", "Reimport", None, None, None);
+    add_message(&conn, "s", "user", "Original", 1_700_000_001.0);
+    add_message(&conn, "s", "assistant", "Reply", 1_700_000_002.0);
+    let library = Library::open(temp.path().join("library")).unwrap();
+    let refresh = || library.import_upstream(&UpstreamHistory::open(&db).unwrap(), "s", None);
+    let first = refresh().unwrap();
+    let before = fs::read(&first.archive_path).unwrap();
+    add_message(&conn, "s", "user", "Later", 2_100_000_000.0);
+    let second = refresh().unwrap();
+    assert!(second.session.updated_at > first.session.updated_at);
+    assert_eq!(second.session.last_active.as_ref(), Some(&second.session.updated_at));
+    let saved = mercury_engine::read_history(&first.session.directory).unwrap();
+    // A failed archive publication after a one-turn import must not append it twice.
+    fs::write(&first.archive_path, before).unwrap();
+    refresh().unwrap();
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap(), saved);
+
+    // A rewrite can keep the same SQLite row id.
+    let committed = fs::read(&first.archive_path).unwrap();
+    conn.execute("UPDATE messages SET content = 'Edited' WHERE content = 'Original'", []).unwrap();
+    add_message(&conn, "s", "user", "Continuation", 2_100_000_001.0);
+    assert!(refresh().is_err());
+    assert_eq!(fs::read(&first.archive_path).unwrap(), committed);
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap(), saved);
+    conn.execute("UPDATE messages SET content = 'Original' WHERE content = 'Edited'", []).unwrap();
+    conn.execute("DELETE FROM messages WHERE content = 'Continuation'", []).unwrap();
+
+    // Replaying an older subset is a no-op. A divergent continuation is a conflict.
+    conn.execute("DELETE FROM messages WHERE content = 'Reply'", []).unwrap();
+    assert!(refresh().unwrap().already_imported);
+    add_message(&conn, "s", "user", "Fork", 2_100_000_001.0);
+    assert!(refresh().is_err());
+    assert_eq!(mercury_engine::read_history(&first.session.directory).unwrap(), saved);
+}
+
+#[test]
+fn distinct_upstream_ids_can_repeat_a_prompt_at_the_same_instant() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("state.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(SCHEMA).unwrap();
+    add_session(&conn, "s", "Repeat", None, None, None);
+    let library = Library::open(temp.path().join("library")).unwrap();
+    for (index, uid) in ["first", "second"].into_iter().enumerate() {
+        conn.execute("INSERT INTO messages(session_id, role, content, timestamp, message_uid) VALUES ('s', 'user', 'Again', 1700000001, ?1)", [uid]).unwrap();
+        let source = UpstreamHistory::open(&db).unwrap();
+        let report = library.import_upstream(&source, "s", None).unwrap();
+        assert_eq!(report.imported_messages, 1);
+        let history = mercury_engine::read_history(&report.session.directory).unwrap();
+        assert_eq!(history.turns.len(), index + 1);
+        assert!(library.import_upstream(&source, "s", None).unwrap().already_imported);
+    }
+}

@@ -122,6 +122,54 @@ plugins:
 }
 
 #[test]
+fn messaging_review_rejects_changed_legacy_binding_values() {
+    for platform in ["feishu", "weixin", "qqbot"] {
+        let source = tempfile::tempdir().unwrap();
+        let root = source.path();
+        fs::write(root.join("config.yaml"), "{}").unwrap();
+        let gateway = root.join("gateway.json");
+        let write_binding = |value: &str| {
+            let platforms = BTreeMap::from([(
+                platform,
+                serde_json::json!({"account_id": value, "home_channel": value}),
+            )]);
+            fs::write(
+                &gateway,
+                serde_json::to_vec(&serde_json::json!({"platforms": platforms})).unwrap(),
+            )
+            .unwrap();
+        };
+        write_binding("private-original");
+        let reviewed = preview_upstream_profile(root).unwrap();
+
+        write_binding("private-replacement");
+        let current = preview_upstream_profile(root).unwrap();
+        assert_eq!(current.items, reviewed.items);
+        let (_directory, target) = library();
+        let error = target.import_upstream_profile(root, &reviewed).unwrap_err();
+        assert!(error.to_string().contains("changed after it was previewed"));
+        assert_ne!(
+            current.profile_text_digests.get("gateway.json"),
+            reviewed.profile_text_digests.get("gateway.json")
+        );
+
+        let report = target.import_upstream_profile(root, &current).unwrap();
+        for rows in [&current.items, &report.pending] {
+            assert!(!serde_json::to_string(rows).unwrap().contains("private-"));
+            let binding = rows
+                .iter()
+                .find(|row| row.origin == format!("upstream:platform:{platform}"))
+                .unwrap();
+            assert_eq!(binding.disposition, Disposition::Skip);
+            assert!(binding.destination.is_none());
+        }
+        assert!(!target.root().join("gateway.json").exists());
+        assert!(!target.root().join("messaging-platforms.json").exists());
+        assert!(!target.root().join("plugins").exists());
+    }
+}
+
+#[test]
 fn messaging_review_identifies_conflicting_source_aliases_without_copying_other_names() {
     let source = tempfile::tempdir().unwrap();
     let root = source.path();

@@ -345,3 +345,113 @@ fn escape_leaves_settings_even_when_a_settings_text_input_captured_it() {
         assert!(app.connections.is_renaming());
     });
 }
+
+#[test]
+fn escape_cancels_chat_rename_and_closes_chat_search_even_when_captured() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::Onboarding(crate::onboarding::Action::Close));
+        app.screen = Screen::Chat;
+        let main = app.webview.window.unwrap();
+
+        // Start both sidebar chat search and an inline chat rename.
+        let _ = app.toggle_chat_search();
+        app.search_chats("needle".into());
+        app.rename = Some("Draft title".into());
+        assert!(app.chat_search && app.search == "needle" && app.rename.is_some());
+
+        // Escape in another window, with modifiers, or when covered does not dismiss them.
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, iced::window::Id::unique());
+        assert!(app.rename.is_some() && app.chat_search);
+        let _ = app.dispatch_keyboard(escape(Modifiers::SHIFT), Status::Captured, main);
+        assert!(app.rename.is_some() && app.chat_search);
+        app.hud.on = true;
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(app.rename.is_some() && app.chat_search);
+        app.hud.on = false;
+
+        // An open menu takes precedence over the inputs behind it.
+        app.attach_menu = true;
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(app.attach_menu && app.rename.is_some() && app.chat_search);
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Ignored, main);
+        assert!(!app.attach_menu && app.rename.is_some() && app.chat_search);
+        app.layout_menu = true;
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Ignored, main);
+        assert!(!app.layout_menu && app.rename.is_some() && app.chat_search);
+        app.statusbar.menu = Some(super::statusbar::Menu::Resources);
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(app.rename.is_some() && app.chat_search && app.search == "needle");
+        app.statusbar.menu = None;
+
+        // First plain Escape cancels the inline rename and returns focus to the composer.
+        let task = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(app.rename.is_none(), "inline chat rename is cancelled");
+        assert!(app.chat_search, "sidebar search stays open until the next Escape");
+        assert!(iced_runtime::task::into_stream(task).is_some(), "focuses the composer");
+
+        // Second plain Escape closes sidebar chat search, clears the query, and focuses the composer.
+        let task = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(!app.chat_search, "sidebar search closes on Escape");
+        assert!(app.search.is_empty(), "closing search clears the filter");
+        assert!(iced_runtime::task::into_stream(task).is_some(), "focuses the composer");
+
+        // When neither rename nor search is active, a captured Escape is left alone.
+        let task = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert!(iced_runtime::task::into_stream(task).is_none());
+    });
+}
+
+#[test]
+fn escape_steps_back_through_routines_layers_before_returning_to_chat() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::Onboarding(crate::onboarding::Action::Close));
+        app.screen = Screen::Cron;
+        let main = app.webview.window.unwrap();
+
+        // Set up nested Routines layers: search filter, routine editor, templates gallery, and delete confirmation.
+        let _ = app.update(Message::Scheduled(crate::scheduled::Action::Search("daily".into())));
+        let _ = app.update(Message::Scheduled(crate::scheduled::Action::Scratch));
+        let _ = app.update(Message::Scheduled(crate::scheduled::Action::New));
+        let _ = app.update(Message::Scheduled(crate::scheduled::Action::Delete("job-1".into())));
+
+        // Another window, modifiers, or a covering surface leave Routines untouched.
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Ignored, iced::window::Id::unique());
+        assert_eq!(app.screen, Screen::Cron);
+        assert!(matches!(app.scheduled.escape_action(), Some(crate::scheduled::Action::DeleteCancel)));
+        let _ = app.dispatch_keyboard(escape(Modifiers::SHIFT), Status::Ignored, main);
+        assert_eq!(app.screen, Screen::Cron);
+        assert!(matches!(app.scheduled.escape_action(), Some(crate::scheduled::Action::DeleteCancel)));
+        app.hud.on = true;
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert_eq!(app.screen, Screen::Cron);
+        assert!(matches!(app.scheduled.escape_action(), Some(crate::scheduled::Action::DeleteCancel)));
+        app.hud.on = false;
+
+        // 1. Delete confirmation cancels first.
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Ignored, main);
+        assert_eq!(app.screen, Screen::Cron);
+        assert!(matches!(app.scheduled.escape_action(), Some(crate::scheduled::Action::TemplatesClose)));
+
+        // 2. Templates gallery closes next (even when captured by its search input).
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert_eq!(app.screen, Screen::Cron);
+        assert!(matches!(app.scheduled.escape_action(), Some(crate::scheduled::Action::EditorClose)));
+
+        // 3. Routine editor closes next (even when captured by a form field).
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert_eq!(app.screen, Screen::Cron);
+        assert!(matches!(app.scheduled.escape_action(), Some(crate::scheduled::Action::Search(ref s)) if s.is_empty()));
+
+        // 4. Routine search filter clears next (even when captured by the search input).
+        let _ = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Captured, main);
+        assert_eq!(app.screen, Screen::Cron);
+        assert!(app.scheduled.escape_action().is_none());
+
+        // 5. Final Escape returns to Chat and focuses the composer.
+        let task = app.dispatch_keyboard(escape(Modifiers::empty()), Status::Ignored, main);
+        assert_eq!(app.screen, Screen::Chat);
+        assert!(iced_runtime::task::into_stream(task).is_some(), "focuses the composer");
+    });
+}

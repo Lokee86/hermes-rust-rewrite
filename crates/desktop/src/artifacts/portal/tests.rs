@@ -5,7 +5,7 @@ fn item(kind: Kind, value: &str) -> Artifact {
 }
 
 #[test]
-fn a_finished_turn_refreshes_only_its_own_pictures_and_keeps_the_open_image() {
+fn a_finished_turn_refreshes_only_its_own_pictures_and_keeps_the_viewer_open() {
     use crate::artifacts::RefreshKind;
     let mut page = State::default();
     let updated = ["new".to_owned(), "rewritten".to_owned()].into_iter().collect();
@@ -27,9 +27,13 @@ fn a_finished_turn_refreshes_only_its_own_pictures_and_keeps_the_open_image() {
     page.reload(RefreshKind::Turn, &updated);
     assert!(page.full.is_none());
     page.preview = Some("rewritten".into());
+    page.lightbox = true;
+    page.zoom = Some(1.5);
     page.full = Some(("rewritten".into(), Some(Ok(image))));
     page.reload(RefreshKind::Turn, &updated);
-    assert!(matches!(page.full, Some((_, Some(Ok(_))))));
+    assert!(page.full.is_none());
+    assert_eq!(page.preview.as_deref(), Some("rewritten"));
+    assert!(page.lightbox && page.zoom == Some(1.5));
     page.close();
     assert!(page.full.is_none());
     page.reload(RefreshKind::Explicit, &updated);
@@ -62,6 +66,12 @@ fn late_picture_decodes_cannot_replace_a_reopened_image() {
     let _ = update(&mut library, Msg::Full(old, id.clone(), Err("stale".into())));
     assert!(matches!(library.portal.thumbs.get(&id), Some(Load::Ready(_))));
     assert!(matches!(library.portal.full, Some((_, Some(Ok(_))))));
+    library.portal.reload(crate::artifacts::RefreshKind::Turn, &[id.clone()].into_iter().collect());
+    let (thumbs, full) = due(&mut library);
+    assert_eq!(thumbs.len(), 1);
+    assert_eq!(full.unwrap().id, id);
+    let _ = update(&mut library, Msg::Full(new, id, Err("stale".into())));
+    assert!(matches!(library.portal.full, Some((_, None))));
 }
 
 #[test]

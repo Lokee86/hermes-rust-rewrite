@@ -5611,6 +5611,7 @@ dependencies = [
  "reqwest",
  "rfd",
  "ring",
+ "rustix 1.1.6",
  "same-file",
  "secret-service",
  "serde",
@@ -5737,6 +5738,7 @@ dependencies = [
  "mercury-discord-plugin",
  "mercury-engine",
  "mercury-gateway-core",
+ "mercury-handoff-plugin",
  "mercury-image-plugin",
  "mercury-kanban-plugin",
  "mercury-library",
@@ -5749,6 +5751,7 @@ dependencies = [
  "mercury-reliquary-plugin",
  "mercury-signal-plugin",
  "mercury-slack-plugin",
+ "mercury-subscription-proxy-plugin",
  "mercury-teams-plugin",
  "mercury-telegram-plugin",
  "mercury-timeline-plugin",
@@ -5809,6 +5812,19 @@ dependencies = [
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "mercury-handoff-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -6015,6 +6031,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 
@@ -6039,6 +6056,21 @@ dependencies = [
  "tokio-util",
  "unicode-segmentation",
  "url",
+]
+
+[[package]]
+name = "mercury-subscription-proxy-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures-util",
+ "mercury-engine",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

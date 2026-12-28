@@ -1,5 +1,5 @@
 mod attachment;
-pub use attachment::{Attachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES};
+pub use attachment::{Attachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES, transcode_bmp_to_png};
 /// The largest prompt the gateway admits; generated prompts are built to fit it.
 pub const MAX_PROMPT_BYTES: usize = 262_144;
 mod channel_attachments;
@@ -88,6 +88,7 @@ pub mod bot_desktop;
 pub mod bot_relay;
 pub mod free_tier;
 pub mod accounts;
+pub mod subscription;
 pub mod references;
 pub mod starmap;
 pub mod subagents;
@@ -99,7 +100,7 @@ pub mod media_tools;
 pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_may_have_turns, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub mod cliproxyapi;
 pub mod fallback;
-pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, GOOGLE_AI_STUDIO, MARTLLM, CLIPROXYAPI, OPENCODE_GO, COMMANDCODE};
+pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, GOOGLE_AI_STUDIO, MARTLLM, HARYAI, CLIPROXYAPI, OPENCODE_GO, COMMANDCODE};
 pub use history::{Store as ConversationWriter, persist_with_retry};
 use history::{PromptSnapshot, Store};
 use std::sync::Arc;

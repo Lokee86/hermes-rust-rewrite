@@ -486,7 +486,7 @@ fn a_queued_send_keeps_its_identity_across_offline_and_reconnect() {
             assert!(!app.chat.connected(), "the connection is down");
             assert_eq!(app.chat.pending.as_ref().map(|p| p.id.clone()), Some(first_id.clone()),
                 "the queued admission keeps its identity across the drop");
-            assert!(app.composer.text().trim().is_empty(), "the offline transition empties the composer");
+            assert_eq!(app.composer.text().trim(), "keep this", "the offline transition keeps the draft editable");
 
             // The same chat is reachable again: a new socket, and the draft comes back from disk.
             let again = remote::Connection::new(root.clone(), route.clone(), app.config.clone());
@@ -1003,7 +1003,7 @@ fn recovering_storage_and_reconnecting_retries_the_unsaved_draft_once_without_an
             assert!(iced_runtime::task::into_stream(alert).is_some(), "the incident raises one background alert");
 
             let _ = app.gateway_update(remote::Update::Offline("connection lost".into()));
-            assert!(app.composer.text().is_empty(), "offline clears the editor");
+            assert_eq!(app.composer.text(), "alpha!", "offline keeps the unsaved draft in the editor");
             assert_eq!(app.draft_outbox.pending(&chat.directory), Some("alpha!"), "the unsaved draft survives offline");
             std::fs::remove_dir(chat.directory.join("draft.tmp")).unwrap();
             let _ = app.gateway_update(remote::Update::snapshot(json!({"messages":[],"info":{},"running":false})));

@@ -174,9 +174,8 @@ impl LinkedDevice<'_> {
     }
 }
 
-fn parse_quote(message: &Value) -> Option<SignalQuote> {
-    let quote = message.get("quote")?;
-    let timestamp = quote["id"].as_i64()?;
+fn parse_quote(quote: &Value) -> Option<SignalQuote> {
+    let timestamp = quote["id"].as_i64().filter(|id| *id > 0)?;
     let author = canonical(&quote["authorUuid"], &quote["author"])?;
     Some(SignalQuote {
         author,
@@ -243,13 +242,21 @@ pub fn parse_envelope(
     } else {
         return None;
     };
+    let text = message["message"].as_str().map(str::to_owned);
+    let attachments = parse_attachments(message)?;
+    if text.as_deref().is_none_or(|text| text.trim().is_empty()) && attachments.is_empty() {
+        return None;
+    }
     Some(SignalIntakeEvent::new(
         route,
         sender,
         timestamp,
-        message["message"].as_str().map(str::to_owned),
-        parse_quote(message),
-        parse_attachments(message)?,
+        text,
+        match &message["quote"] {
+            Value::Null => None,
+            quote => Some(parse_quote(quote)?),
+        },
+        attachments,
     ))
 }
 
@@ -444,6 +451,90 @@ mod tests {
             *frame.pointer_mut(path).unwrap() = bad;
             assert!(parse_envelope(local(), &empty_echoes(), &frame).is_none(), "{path}");
         }
+    }
+
+    #[test]
+    fn a_malformed_quote_cannot_turn_a_reply_into_an_unquoted_message() {
+        let frame = |quote: Value| json!({
+            "sourceUuid": PEER_ACI, "timestamp": 12,
+            "dataMessage": {"message": "yes", "quote": quote}
+        });
+        for quote in [
+            json!("broken"),
+            json!({"authorUuid": PEER_ACI}),
+            json!({"id": 10}),
+            json!({"id": 10, "authorUuid": "bad", "author": LOCAL}),
+            json!({"id": 0, "authorUuid": PEER_ACI}),
+            json!({"id": -1, "authorUuid": PEER_ACI}),
+        ] {
+            assert!(parse_envelope(local(), &empty_echoes(), &frame(quote)).is_none());
+        }
+        let plain = parse_envelope(local(), &empty_echoes(), &frame(Value::Null)).unwrap();
+        assert_eq!(plain.quote, None);
+        let reply = frame(json!({"id": 1, "author": LOCAL}));
+        let event = parse_envelope(local(), &empty_echoes(), &reply).unwrap();
+        assert_eq!(event.quote, Some(SignalQuote { author: LOCAL.into(), timestamp: 1, text: None }));
+    }
+
+    #[test]
+    fn a_group_or_self_reply_also_requires_an_identifiable_quote() {
+        let message = json!({"timestamp": 11, "message": "yes", "quote": {"id": 10}});
+        let mut group = message.clone();
+        group["groupInfo"] = json!({"groupId": "team"});
+        let mut sent = message;
+        sent["destinationUuid"] = json!(LOCAL_ACI);
+        for frame in [
+            json!({"sourceUuid": PEER_ACI, "timestamp": 11, "dataMessage": group}),
+            json!({"sourceUuid": LOCAL_ACI, "sourceDevice": 3, "syncMessage": {"sentMessage": sent}}),
+        ] {
+            assert!(parse_envelope(local(), &empty_echoes(), &frame).is_none());
+        }
+    }
+
+    #[test]
+    fn contentless_protocol_messages_are_not_input_in_any_route() {
+        for message in [
+            json!({}),
+            json!({"message": null, "attachments": []}),
+            json!({"message": ""}),
+            json!({"message": " \n\t"}),
+            json!({"reaction": {"emoji": "👍", "targetSentTimestamp": 10}}),
+            json!({"remoteDelete": {"timestamp": 10}}),
+            json!({"expiresInSeconds": 60, "isExpirationUpdate": true}),
+            json!({"quote": {"id": 10, "authorUuid": PEER_ACI, "text": "earlier"}}),
+        ] {
+            assert!(routed_messages(&message).iter().all(Option::is_none), "{message}");
+        }
+    }
+
+    #[test]
+    fn text_and_media_only_messages_remain_input_in_every_route() {
+        for message in [
+            json!({"message": "hello"}),
+            json!({"message": " \nhello\t"}),
+            json!({"attachments": [{"id": "one"}]}),
+            json!({"message": "", "attachments": [{"id": "one"}]}),
+            json!({"message": " \n", "attachments": [{"id": "one"}]}),
+        ] {
+            for event in routed_messages(&message) {
+                let event = event.unwrap();
+                assert_eq!(event.text.as_deref(), message["message"].as_str());
+                assert_eq!(event.attachments.len(), usize::from(message.get("attachments").is_some()));
+            }
+        }
+    }
+
+    fn routed_messages(message: &Value) -> [Option<SignalIntakeEvent>; 3] {
+        let mut group = message.clone();
+        group["groupInfo"] = json!({"groupId": "team", "type": "DELIVER"});
+        let mut sent = message.clone();
+        sent["timestamp"] = json!(11);
+        sent["destinationUuid"] = json!(LOCAL_ACI);
+        [
+            json!({"sourceUuid": PEER_ACI, "timestamp": 11, "dataMessage": message}),
+            json!({"sourceUuid": PEER_ACI, "timestamp": 11, "dataMessage": group}),
+            json!({"sourceUuid": LOCAL_ACI, "sourceDevice": 3, "syncMessage": {"sentMessage": sent}}),
+        ].map(|frame| parse_envelope(local(), &empty_echoes(), &frame))
     }
 
     #[test]

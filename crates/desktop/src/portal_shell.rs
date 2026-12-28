@@ -86,6 +86,55 @@ fn portal_sidebar_keeps_stock_profiles_separate_from_local_agents() {
 }
 #[cfg(test)]
 #[test]
+fn portal_new_session_uses_the_platform_binding_and_respects_remap_and_clear() {
+    use crate::interaction_tests::{click_label, element_texts, isolated_ui_test};
+
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        use iced::keyboard::{Key, Modifiers, key::{Code, Physical}};
+        // A non-Latin layout needs the physical key, even with the hint in English.
+        let starts_session = |app: &Mercury, modifiers| app.shortcuts.bindings().action_for_key(
+            &Key::Character("т".into()), Physical::Code(Code::KeyN), modifiers, false,
+        ) == Some(shortcuts::Action::NewSession);
+        let default = if cfg!(target_os = "macos") { "⌘N" } else { "Ctrl+N" }.to_owned();
+        assert!(starts_session(&app, Modifiers::COMMAND));
+        let labels = element_texts(app.portal_sidebar());
+        assert!(labels.contains(&default));
+        assert!(!labels.iter().any(|s| s == "⌘"));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("desktop-keybinds.json"), r#"{"session.new":["alt+shift+n"]}"#).unwrap();
+        app.shortcuts = shortcuts::State::load(dir.path());
+        let remapped = if cfg!(target_os = "macos") { "⌥⇧N" } else { "Alt+Shift+N" }.to_owned();
+        assert!(starts_session(&app, Modifiers::ALT | Modifiers::SHIFT));
+        assert!(!starts_session(&app, Modifiers::COMMAND));
+        let labels = element_texts(app.portal_sidebar());
+        assert!(labels.contains(&remapped));
+        assert!(!labels.contains(&default));
+
+        let long = shortcuts::format_combo("ctrl+alt+shift+backspace");
+        std::fs::write(dir.path().join("desktop-keybinds.json"), r#"{"session.new":["ctrl+alt+shift+backspace"]}"#).unwrap();
+        app.shortcuts = shortcuts::State::load(dir.path());
+        let layout = crate::interaction_tests::element_text_layout(app.portal_sidebar());
+        let bounds = |label: &str| layout.iter().find(|(value, _)| value == label).unwrap().1;
+        let hint = bounds(&long);
+        let action = bounds(tr("New session"));
+        assert!(hint.x >= action.x + action.width && hint.x + hint.width <= SIDEBAR);
+        assert!(hint.width <= 124.0 && hint.height <= 34.0);
+        assert!(matches!(click_label(app.portal_sidebar(), &long).as_slice(), [Message::NewChat]));
+
+        let _ = app.shortcuts.update(shortcuts::Message::Clear(shortcuts::Action::NewSession));
+        app.shortcuts = shortcuts::State::load(dir.path());
+        assert!(!starts_session(&app, Modifiers::COMMAND));
+        assert!(!starts_session(&app, Modifiers::ALT | Modifiers::SHIFT));
+        let labels = element_texts(app.portal_sidebar());
+        assert!(!labels.contains(&long) && !labels.contains(&remapped) && !labels.contains(&default));
+        assert!(matches!(click_label(app.portal_sidebar(), tr("New session")).as_slice(), [Message::NewChat]));
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn portal_sidebar_keeps_new_sessions_and_routines_in_their_own_context() {
     use crate::interaction_tests::{click_label, element_texts, isolated_ui_test};
 
@@ -115,6 +164,31 @@ fn portal_sidebar_keeps_new_sessions_and_routines_in_their_own_context() {
 /// while the full path stays the group and fold key.
 fn workspace_label(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn new_session_style(dark: bool, foreground: iced::Color, status: button::Status) -> button::Style {
+    let tint = if matches!(status, button::Status::Hovered) { 0.07 } else { 0.05 };
+    button::Style {
+        background: Some(roles::ink(dark, tint).into()),
+        text_color: foreground,
+        border: Border { radius: 3.0.into(), ..Default::default() },
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn new_session_keeps_the_label_visible_in_every_button_state() {
+    use button::Status;
+    for dark in [false, true] {
+        let ink = ui::palette(dark).foreground;
+        for state in [Status::Active, Status::Hovered, Status::Pressed, Status::Disabled] {
+            let style = new_session_style(dark, ink, state);
+            assert_eq!(style.text_color, ink);
+            assert!(style.background.is_some());
+            assert_eq!(style.border.radius, iced::border::Radius::from(3.0));
+        }
+    }
 }
 
 /// A folder row is quiet at rest and tints on hover, like the section heads around it.
@@ -713,10 +787,32 @@ impl Mercury {
         container(self.statusbar()).height(STATUS_BAND).width(Fill).center_y(STATUS_BAND).padding(Padding { left: 4.0, right: 4.0, ..Default::default() }).into()
     }
 
-    /// The chat sidebar (app/chat/sidebar): wordmark head, New chat with its keycaps and agent
+    fn portal_new_session(&self) -> Element<'_, Message> {
+        let dark = self.dark;
+        let p = ui::palette(dark);
+        let muted = roles::ink(dark, 0.6);
+        let mut label = row![icon("comment", 16, p.foreground), Space::new().width(10),
+            text(tr("New session")).size(14).font(medium()), Space::new().width(Fill)]
+            .align_y(Alignment::Center);
+        if let Some(binding) = self.shortcuts.shortcut_label(shortcuts::Action::NewSession) {
+            // Leave room for localized action text. Long bindings can use both
+            // lines of the button, with the whole shortcut available on hover.
+            let fill = roles::ink(dark, 0.10);
+            let hint = container(text(binding.clone()).size(10).color(shell_art::small_text(muted, fill)).wrapping(iced::widget::text::Wrapping::WordOrGlyph))
+                .max_width(134).max_height(40).padding([3, 5]).clip(true)
+                .style(move |_| panel(fill, 3.0, None));
+            label = label.push(tooltip(hint, text(binding).size(12), tooltip::Position::Bottom));
+        }
+        let mut new_chat = button(container(label).center_y(Fill)).height(44).padding([0, 12]).width(Fill)
+            .style(move |_, status| new_session_style(dark, p.foreground, status));
+        if !self.running { new_chat = new_chat.on_press(Message::NewChat); }
+        new_chat.into()
+    }
+
+    /// The chat sidebar (app/chat/sidebar): wordmark head, New chat with its shortcut and agent
     /// pill, then Agents grouped by machine, the current agent's chats under its card.
     fn portal_sidebar(&self) -> Element<'_, Message> {
-        let dark = self.dark; let p = ui::palette(dark);
+        let dark = self.dark;
         let muted = roles::ink(dark, 0.6); let quiet = roles::ink(dark, 0.4);
         let head_button = |glyph: &'static str, label: &'static str, message: Message| -> Element<'_, Message> {
             tooltip(button(container(icon(glyph, 15, muted)).center_x(Fill).center_y(Fill)).width(32).height(32).padding(0).on_press(message)
@@ -734,15 +830,7 @@ impl Mercury {
             || self.chat.connection().is_some_and(|conn| conn.is_stock());
         let agent = if stock { self.connections.stock_profile().to_owned() } else { profiles::current_name() };
         let manage_agents = agents_control(stock, self.connections.stock_profiles.len());
-        // --portal-sidebar-action-key: a step above the action's own fill, so the caps read as keys.
-        let keycap = |label: &'static str| container(text(label).size(11).color(muted)).width(20).height(20).center_x(20).center_y(20)
-            .style(move |_| panel(roles::ink(dark, 0.10), 3.0, None));
-        let mut new_chat = button(container(row![icon("comment", 16, p.foreground), text(tr("New session")).size(14).font(medium()), Space::new().width(Fill), keycap("⌘"), keycap("N")]
-            .spacing(10).align_y(Alignment::Center)).center_y(Fill)).height(44).padding([0, 12]).width(Fill).style(move |_, status| button::Style {
-                background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.07 } else { 0.05 }).into()), text_color: p.foreground,
-                border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
-        if !self.running { new_chat = new_chat.on_press(Message::NewChat); }
-        let actions = new_chat;
+        let actions = self.portal_new_session();
 
         let agents = self.profiles.agents();
         let count = if stock { self.connections.stock_profiles.len() } else { agents.len().max(1) };
@@ -1123,7 +1211,7 @@ impl Mercury {
         let send_label = if show_stop { tr("Stop") } else if self.running { tr("Queue") } else { tr("Send") };
         let send = button(row![text(send_label).size(13).color(send_ink), icon(if show_stop { "primitive-square" } else { "newline" }, 13, send_ink)].spacing(6).align_y(Alignment::Center))
             .padding([3, 6]).style(quiet_button)
-            .on_press_maybe(if show_stop { Some(Message::Stop) } else if has_payload { Some(if self.running { Message::Submit(chat_view::Delivery::Queue) } else { Message::Send }) } else { None });
+            .on_press_maybe(if self.connection_lost() { None } else if show_stop { Some(Message::Stop) } else if has_payload { Some(if self.running { Message::Submit(chat_view::Delivery::Queue) } else { Message::Send }) } else { None });
         // An explicit interrupt: this message and its files run ahead of the waiting queue,
         // and the reply above keeps streaming until the gateway has stored it.
         let send_now = tooltip(

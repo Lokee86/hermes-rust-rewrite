@@ -19,6 +19,7 @@ pub const OPENAI: &str = "https://api.openai.com/v1";
 pub const ANTHROPIC: &str = "https://api.anthropic.com/v1";
 pub const GOOGLE_AI_STUDIO: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 pub const MARTLLM: &str = "https://api.martllm.com/v1";
+pub const HARYAI: &str = "https://api.haryai.com/v1";
 pub const CLIPROXYAPI: &str = "http://127.0.0.1:8317/v1";
 pub const OPENCODE_GO: &str = "https://opencode.ai/inference/go";
 pub const COMMANDCODE: &str = "https://api.commandcode.ai/provider/v1";
@@ -203,6 +204,7 @@ impl Config {
                     | "api.anthropic.com"
                     | "generativelanguage.googleapis.com"
                     | "api.martllm.com"
+                    | "api.haryai.com"
             )
         ) {
             ensure!(
@@ -500,6 +502,7 @@ fn official_key_env(base_url: &str) -> Option<&'static str> {
             "/v1beta/openai" | "/v1beta/openai/chat/completions",
         ) => Some("GEMINI_API_KEY"),
         ("api.martllm.com", "/v1" | "/v1/chat/completions") => Some("MARTLLM_API_KEY"),
+        ("api.haryai.com", "/v1" | "/v1/chat/completions") => Some("HARYAI_API_KEY"),
         ("opencode.ai", "/inference/go" | "/zen/go" | "/zen/go/v1") => Some("OPENCODE_GO_API_KEY"),
         ("api.commandcode.ai", "/provider/v1" | "/provider") => Some("COMMAND_CODE_API_KEY"),
         _ => None,
@@ -553,15 +556,25 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                         batch.begin(calls);
                     }
                     let mut value = json!({"role":"assistant","content":text});
+                    let same_route = continuation.as_ref().is_some_and(|saved| route == Some(saved.route.as_str()));
                     if let Some(saved) = continuation {
-                        let same_route = route == Some(saved.route.as_str());
                         if same_route && !saved.reasoning_content.is_empty() {
                             value["reasoning_content"] = Value::String(saved.reasoning_content.clone());
                         }
                         responses_reasoning::attach(&mut value, &saved.parts, same_route, current_turn);
                     }
                     if !calls.is_empty() {
-                        value["tool_calls"] = calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect();
+                        let extra_map = continuation
+                            .as_ref()
+                            .filter(|_| same_route)
+                            .map(|saved| &saved.call_extra_content);
+                        value["tool_calls"] = calls.iter().map(|call| {
+                            let mut entry = json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}});
+                            if let Some(extra) = extra_map.and_then(|map| map.get(&call.id)) {
+                                entry["extra_content"] = extra.clone();
+                            }
+                            entry
+                        }).collect();
                     }
                     messages.push(value);
                 }
@@ -744,9 +757,10 @@ struct Delta {
 }
 #[derive(Deserialize)]
 struct CallDelta {
-    index: usize,
+    index: Option<usize>,
     id: Option<String>,
     function: Option<FunctionDelta>,
+    extra_content: Option<Value>,
 }
 #[derive(Deserialize)]
 struct FunctionDelta {
@@ -768,12 +782,53 @@ struct OpenAiStream {
     reasoning_content: Option<String>,
     reasoning_field: String,
     calls: BTreeMap<usize, ToolCall>,
+    call_extra_content: BTreeMap<usize, Value>,
+    last_call: Option<usize>,
+    has_indexed_call: bool,
     finish: Option<String>,
     content_bytes: usize,
     usage: Option<crate::usage::Usage>,
 }
 
 impl OpenAiStream {
+    fn accept_call(&mut self, part: CallDelta) -> Result<()> {
+        let index = match (part.index, part.id.as_deref().filter(|id| !id.is_empty())) {
+            (Some(index), _) => {
+                self.has_indexed_call = true;
+                index
+            }
+            (None, Some(id)) => {
+                self.calls.iter().find(|(_, call)| call.id == id)
+                    .map(|(idx, _)| *idx)
+                    .unwrap_or_else(|| self.calls.keys().next_back().map_or(0, |last| last + 1))
+            }
+            (None, None) => self.last_call.context("Tool call fragment has no preceding call")?,
+        };
+        ensure!(index < MAX_TOOL_CALLS, "Too many tool calls in one response");
+        self.last_call = Some(index);
+        let call = self.calls.entry(index).or_insert_with(empty_call);
+        if let Some(id) = part.id && call.id != id {
+            call.id.push_str(&id);
+        }
+        if let Some(function) = part.function {
+            if let Some(name) = function.name {
+                call.name.push_str(&name);
+            }
+            if let Some(arguments) = function.arguments {
+                call.arguments.push_str(&arguments);
+            }
+        }
+        if let Some(extra) = part.extra_content {
+            let encoded = serde_json::to_string(&extra)?;
+            ensure!(
+                encoded.len() <= MAX_ARGUMENT_BYTES,
+                "Tool request exceeded the maximum size"
+            );
+            self.call_extra_content.insert(index, extra);
+        }
+        check_call_size(call)
+    }
+
     fn accept(&mut self, data: &str, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<bool> {
         if data.trim() == "[DONE]" {
             return Ok(true);
@@ -787,12 +842,12 @@ impl OpenAiStream {
         if let Some(usage) = chunk.usage.as_ref().and_then(crate::usage::Usage::chat) {
             self.usage = Some(usage);
         }
-        let field = if self.reasoning_field.is_empty() {
-            "reasoning_content"
-        } else {
-            self.reasoning_field.as_str()
-        };
         for choice in chunk.choices.into_iter().filter(|choice| choice.index == 0) {
+            let field = if self.reasoning_field.is_empty() {
+                "reasoning_content"
+            } else {
+                self.reasoning_field.as_str()
+            };
             if let Some(finish) = self.finish.as_ref() {
                 // Routers can send a usage/metadata frame with choice 0 after
                 // the final delta, before [DONE]. It must not change the reply.
@@ -817,23 +872,7 @@ impl OpenAiStream {
                 emit_text(&mut self.content_bytes, &text, emit)?;
             }
             for part in choice.delta.tool_calls.unwrap_or_default() {
-                ensure!(
-                    part.index < MAX_TOOL_CALLS,
-                    "Too many tool calls in one response"
-                );
-                let call = self.calls.entry(part.index).or_insert_with(empty_call);
-                if let Some(id) = part.id {
-                    call.id.push_str(&id);
-                }
-                if let Some(function) = part.function {
-                    if let Some(name) = function.name {
-                        call.name.push_str(&name);
-                    }
-                    if let Some(arguments) = function.arguments {
-                        call.arguments.push_str(&arguments);
-                    }
-                }
-                check_call_size(call)?;
+                self.accept_call(part)?;
             }
             if choice.finish_reason.is_some() {
                 self.finish = choice.finish_reason;
@@ -845,6 +884,8 @@ impl OpenAiStream {
     fn finish(self) -> Result<Vec<ToolCall>> {
         match self.finish.as_deref() {
             Some("stop") if self.calls.is_empty() && self.content_bytes > 0 => Ok(Vec::new()),
+            // AI Studio ends indexless calls with stop. Indexed calls still need tool_calls.
+            Some("stop") if !self.has_indexed_call && !self.calls.is_empty() => valid_calls(self.calls.into_values().collect()),
             Some("tool_calls") if !self.calls.is_empty() => {
                 valid_calls(self.calls.into_values().collect())
             }
@@ -2936,9 +2977,20 @@ impl Provider {
             }
             let reasoning_summary = std::mem::take(&mut responses.reasoning_summary);
             let response_items = std::mem::take(&mut responses.items);
-            let continuation = openai.reasoning_content.take().map(|reasoning_content| {
+            let call_extra_content: BTreeMap<String, Value> = std::mem::take(&mut openai.call_extra_content)
+                .into_iter()
+                .filter_map(|(idx, extra)| {
+                    let id = openai.calls.get(&idx)?.id.clone();
+                    (!id.is_empty()).then_some((id, extra))
+                })
+                .collect();
+            let reasoning_content = openai.reasoning_content.take();
+            let continuation = (reasoning_content.is_some() || !call_extra_content.is_empty()).then(|| {
                 crate::history::ProviderContinuation {
-                    route: scope.to_owned(), reasoning_content, parts: Vec::new(),
+                    route: scope.to_owned(),
+                    reasoning_content: reasoning_content.unwrap_or_default(),
+                    parts: Vec::new(),
+                    call_extra_content,
                 }
             });
             let truncated = openai.finish.as_deref() == Some("length");

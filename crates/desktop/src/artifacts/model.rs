@@ -84,6 +84,7 @@ pub struct Index {
     pub artifacts: Vec<Artifact>,
     pub(super) updated_images: HashSet<String>,
     pub(super) applied: Option<(String, usize)>,
+    pub(super) live_failed: bool,
     pub failures: Vec<(String, String)>,
     pub sessions: usize,
 }
@@ -624,6 +625,10 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     }
     serde_json::from_reader(file.take(SAFE_LOAD_BYTES + 1)).map_err(|error| error.to_string())
 }
+fn exceeds_artifact_limit(indexed: usize, incoming: usize) -> bool {
+    indexed + incoming > MAX_ARTIFACTS
+}
+
 pub fn load(library: &Library, live: Option<(SessionSummary, History, usize)>) -> Result<Index, String> {
     let sessions = library
         .sessions(None)
@@ -633,6 +638,7 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History, usize)>) -
         ..Default::default()
     };
     for summary in sessions.into_iter().take(RECENT_SESSIONS) {
+        let active = live.as_ref().filter(|(session, _, _)| session.id == summary.id);
         let result = (|| -> Result<Vec<Artifact>, String> {
             let directory = library
                 .session_dir(&summary.id)
@@ -641,7 +647,6 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History, usize)>) -
                 .workspace_for_session(&summary.id)
                 .map_err(|error| format!("{error:#}"))?
                 .unwrap_or_else(|| directory.join("workspace"));
-            let active = live.as_ref().filter(|(session, _, _)| session.id == summary.id);
             let history = if let Some((_, history, _)) = active {
                 history.clone()
             } else {
@@ -664,6 +669,9 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History, usize)>) -
             {
                 return Err(tr("Session artifact index exceeds the Desktop safe-load limit").to_owned());
             }
+            if exceeds_artifact_limit(index.artifacts.len(), artifacts.len()) {
+                return Err(tr("Artifact count exceeds the Desktop safe-load limit").to_owned());
+            }
             // The index deduplicates paths, so an overwritten image need not be a new row.
             if let Some((_, _, since)) = active {
                 let end = settled_end(&history);
@@ -677,14 +685,11 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History, usize)>) -
             Ok(artifacts)
         })();
         match result {
-            Ok(artifacts) if index.artifacts.len() + artifacts.len() <= MAX_ARTIFACTS => {
-                index.artifacts.extend(artifacts)
+            Ok(artifacts) => index.artifacts.extend(artifacts),
+            Err(error) => {
+                index.live_failed |= active.is_some();
+                index.failures.push((summary.title, error));
             }
-            Ok(_) => index.failures.push((
-                summary.title,
-                tr("Artifact count exceeds the Desktop safe-load limit").to_owned(),
-            )),
-            Err(error) => index.failures.push((summary.title, error)),
         }
     }
     index.artifacts.sort_by(|a, b| {

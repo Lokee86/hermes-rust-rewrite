@@ -19,6 +19,15 @@ For an ordinary message, derive the logical identity from the verified local acc
 
 ## Routes, identity and native controls
 
+For DMs, group messages and Note to Self, an absent or null quote means ordinary input.
+If a quote is present, require a positive sent timestamp and a valid author identity.
+Ignore a malformed reply instead of submitting its text without the quoted context.
+Quote text itself is optional.
+Ordinary input also requires non-whitespace message text or at least one valid attachment.
+Reaction, deletion, expiration, group-update and quote-only frames without that content
+advance the receive cursor without starting a turn. Preserve the original text of accepted inputs,
+including whitespace around their content or attachment captions.
+
 - **DMs and groups.** Accept DMs under allowlists, explicit open admission or native DM pairing. The default group policy is disabled. Authorized groups use exact group IDs, current membership and applicable participant or operator grants. Support a group allowlist, an explicit policy for groups the account belongs to, and mention-gated or free-response behavior. Recognize mentions using the authenticated message ranges and verified account identifiers. Use the configured shared or per-sender session and preserve the exact DM or group per reply. An explicitly configured peer bot uses the native handoff grants and loop guard under its verified identity. Honor group send restrictions. Recheck permissions before preparing media, claiming work or dispatching. [Hermes Signal access control](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/messaging/signal.md#access-control) · [signal-cli group commands](https://github.com/AsamK/signal-cli/blob/v0.14.10/man/signal-cli.1.adoc)
 - **Signal identity.** Prefer verified service identities and accept a peer with no visible phone number. Treat ACI, phone-number identifier (PNI), and E.164 number as distinct namespaces. Use daemon-provided account or contact evidence to verify an association. Preserve the original transport address and send to the already authorized identity after any alias resolution. Detect conflicting reassignment. Untrusted identity results block work for the affected recipient until the operator verifies the change through Signal's trust workflow. Mercury's allowlist cannot renew Signal transport trust. [signal-cli recipient identifiers](https://github.com/AsamK/signal-cli/blob/v0.14.10/man/signal-cli.1.adoc#L22) · [Signal phone-number privacy](https://support.signal.org/hc/en-us/articles/6829998083994-Phone-Number-Privacy-and-Usernames-Deeper-Dive) · [Signal safety numbers](https://support.signal.org/hc/en-us/articles/360007060632-What-is-a-safety-number-and-why-do-I-see-that-it-changed)
 - **Note to Self and owner messages.** For verified linked-device sync-sent frames, accept new Note to Self messages from the approved owner device. Allow owner-authored group sync-sents only when that group and actor policy also allow the input. Check the verified local account, source device, exact destination, and durable outbound keys before classifying either kind of event. A known Mercury send is an echo even if it arrives before the RPC response or after a restart. Ambiguous sender or destination evidence starts no turn and invokes no control. Never use a timestamp alone to classify an arbitrary sync-sent frame. [Hermes Note to Self guide](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/messaging/signal.md#note-to-self-single-number-setup) · [Hermes Signal sync-sent fixtures](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/tests/gateway/test_signal.py#L1296)
@@ -34,21 +43,47 @@ For an ordinary message, derive the logical identity from the verified local acc
 
 Keep rate-limit retry deadlines on a verified account and any narrower retry domain. Honor Signal's documented retry evidence and pace attachment batches before leasing another publish attempt. Retry only on confirmed non-acceptance. Consume delivery, read and viewed receipts as later evidence. Associate a receipt timestamp with the reserved message identity and verify its account and sender against the recorded intended recipient. A status for one member proves nothing about other members. A matching authenticated receipt may settle that member's uncertain attempt. Keep the remaining uncertainty or verified partial outcome visible. [Hermes Signal attachment pacing](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/plugins/platforms/signal/signal_rate_limit.py) · [signal-cli receipt schema](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/json/JsonReceiptMessage.java)
 
+## Direct text in one profile
+
+Build the gateway with `cargo build --locked -p mercury-gateway --features signal`. The default build leaves Signal out. The separate `signal-delivery` feature alone registers no profile methods.
+
+This opt-in adapter handles plain direct messages with selected ACI peers. Use a dedicated test device. The receive stream consumes events for the account. Groups, Note to Self, phone-only senders, local echoes and messages with attachments do not start turns. Their events can advance the receive cursor. This adapter has no interactive approval, tool or media support. Live-device qualification remains open.
+
+1. Link the device in signal-cli and start its [multi-account HTTP daemon](https://github.com/AsamK/signal-cli/blob/v0.14.10/man/signal-cli-jsonrpc.5.adoc) on loopback with receive-on-connection enabled. Use signal-cli 0.14.10 or a later 0.14 release. Keep the daemon private. If the account is absent from `listAccounts`, Mercury [asks the daemon to load it by ACI](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/jsonrpc/SignalJsonRpcCommandHandler.java#L62-L71) using [the version command](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/commands/VersionCommand.java) and checks the list again before opening a stream.
+2. On the profile owner's private gateway connection, call `messaging.profile.signal.create` with the following parameters. Replace the example endpoint, linked account ACI, device ID and peer ACI. The device ID distinguishes the receive checkpoint. The daemon identifies the account by ACI. Keep `access.users` limited to the peers you intend to receive messages from.
+
+```json
+{
+  "name": "phone",
+  "settings": {
+    "endpoint": "http://127.0.0.1:8080",
+    "aci": "01234567-89ab-4def-8123-0123456789ab",
+    "device": 2,
+    "access": { "users": ["aci:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"] }
+  }
+}
+```
+
+3. Check the saved, initially disabled connection with `messaging.profile.signal.list`. To start it, call `messaging.profile.enable` with `{"name":"phone","enabled":true}`. Use `false` to stop it. To change settings, use `messaging.profile.signal.update` with the saved name, current revision and complete settings.
+4. Read `connections` and `verification.phone` from `messaging.status`. A ready connection has a verified account and an open event stream. The repair action describes the next step for a failed check. The gateway retries automatically. For `account_in_use`, disable the connection in its original profile before switching owners.
+
+A restart restores the profile's enabled state and last committed event ID. Replay depends on [signal-cli's event buffer](https://github.com/AsamK/signal-cli/blob/v0.14.10/man/signal-cli-jsonrpc.5.adoc). Direct replies reserve a [send timestamp](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/commands/SendCommand.java) for each outbox attempt. A restart can retry an interrupted check only if the saved attempt shows dispatch never started. An ambiguous response stays uncertain and holds later replies to that peer. Check the conversation on the linked phone. Use `messaging.resolve_delivery` with the row's `connection`, `id` as `delivery`, `part`, `attempt` and a `resolution` of `delivered` for confirmed delivery or `discard` to abandon that attempt. Both choices release the queue without resending the message.
+
 ## Offline delivery evidence
 
-The optional `signal-delivery` gateway build feature exposes [group send result handling](../plugins/signal/src/lib.rs) through `mercury_gateway::signal_delivery`. It starts no process, registers no listener and has no account setup. Live transport remains unavailable.
+The optional `signal-delivery` gateway build feature exposes [group send result handling](../plugins/signal/src/lib.rs) through `mercury_gateway::signal_delivery`. The helper alone starts no process and registers no listener.
 
 After the owner verifies an account, the caller must supply its original send attempt, numeric RPC ID, reserved timestamp and corresponding response. The mapper expects the exact base64 group ID and canonical `aci:<uuid>` recipients. It reads [signal-cli send results](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/util/SendMessageResultUtils.java) in the result or [error data](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/jsonrpc/SignalJsonRpcCommandHandler.java). Only read nested results from a [JSON-RPC error](https://www.jsonrpc.org/specification#error_object) with an integer code and a string message. A malformed envelope leaves delivery uncertain. A missing member stays uncertain. A partial refusal cannot cause an automatic resend. Only a complete set of explicit rate-limit refusals without challenges permits retry after the longest reported delay.
 
-Run `cargo test --locked -p mercury-signal-plugin --lib` for offline fixtures. The owner still needs to lease sends, persist results, recover observations after restart and pass the transport cases below.
+Run `cargo test --locked -p mercury-signal-plugin --lib` for offline fixtures. Group delivery still needs a transport that reserves timestamps and reconciles per-recipient results.
 
 ## Device readiness
 
-[`readiness::Link`](../plugins/signal/src/readiness.rs) checks one configured device and holds its only receive stream. It is available with the same `signal-delivery` feature. Nothing in the gateway opens a link yet, so ordinary chat needs no daemon and a build without the feature has no Signal code. For raw bytes use `Link::open` with the loopback address, account service ID and a sink.
+[`readiness::Link`](../plugins/signal/src/readiness.rs) checks one configured device and holds its only receive stream. It is available with the same `signal-delivery` feature. The profile adapter runs the same receiver under the gateway account lease. Ordinary chat needs no daemon. For raw bytes use `Link::open` with the loopback address, account service ID and a sink.
 
 For native intake, call [`Link::intake`](../plugins/signal/src/readiness/receive.rs) with the same device, verified linked identity and existing gateway ingress. Keep that link for status and repair. Run its consumer with current outbound timestamps and a callback that stages attachments using gateway media grants. On admission failure, drop the link and reopen against the same profile. The consumer checkpoints the position before the first event, then commits each input with its cursor. Reconnect uses [signal-cli replay](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/http/SseEventBuffer.java). A cursor cannot prove delivery outside the daemon buffer.
 
-[Loopback tests](../plugins/signal/src/readiness/tests/intake.rs) exercise direct, Note to Self and group input, including a failed first admission and profile restart. Profile activation, live media retrieval and controlled-device qualification remain open.
+[Intake tests](../plugins/signal/src/readiness/tests.rs) exercise direct, Note to Self and group parsing through the lower-level API. [Profile tests](../plugins/signal/src/readiness/tests/profile.rs) use a disposable daemon and a local model for the direct text workflow. Live media retrieval and controlled-device qualification remain open.
 
 | State | What it means | What the operator does |
 | --- | --- | --- |
@@ -60,6 +95,8 @@ For native intake, call [`Link::intake`](../plugins/signal/src/readiness/receive
 | `ready` | The account is listed and its stream is open | None |
 
 The link checks the account before opening the stream, because a daemon hands each message out once. It checks again afterwards. A daemon loads an account linked since it started only when asked for it by ID, so an earlier listing can miss it. An unlinked account keeps its open stream, so the link repeats the check every minute. Keep the daemon's `--sse-keepalive-interval` below 50 seconds.
+
+Readiness and account RPC replies require JSON-RPC `2.0`, the exact request ID and exactly one result or error. An error must carry an integer code and string message, matching [signal-cli's response type](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/jsonrpc/JsonRpcResponse.java). Malformed or contradictory evidence is unavailable, even when it contains a supported version or the selected account. It cannot open a new receive stream or pass a reply's preflight check. Diagnostics do not repeat the daemon's error text. Correctly formed errors retain their account and repair classifications.
 
 `repair` checks the account and daemon version at once. A temporary RPC failure changes the status to `daemon_unavailable` while the receive stream keeps delivering. A successful check restores `ready` on that same stream. A missing account or incompatible daemon ends the stream. Retries start after about a second and slow to a minute. A stream has to last that long before the wait starts over. The sink sees `Opened` before each new stream and must drop any partial event it holds. The intake owner manages replay, the account lease and the profile connection settings.
 

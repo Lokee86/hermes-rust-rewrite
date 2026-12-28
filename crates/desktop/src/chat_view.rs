@@ -7,6 +7,8 @@ pub(crate) mod submission;
 pub(crate) use self::submission::{Delivery, Origin, PendingSubmission, kept_target, retry_interrupt};
 pub(super) mod listing;
 pub(super) mod machines;
+mod rules;
+use self::rules::{draft_after_open, has_workspace, scope_flags, still_draft};
 #[cfg(test)]
 mod plugin_command_tests;
 #[cfg(test)]
@@ -14,25 +16,6 @@ mod plugin_command_tests;
 mod quick_entry_tests;
 #[cfg(test)]
 mod stock_transcript_tests;
-
-/// `(audience_available, project_scope_available)` from a session-list reply. Project scopes are a
-/// feature of the audience surface, so they stay off when it is off: a gateway that reports the one
-/// without the other never gets project-scoped listings.
-fn scope_flags(rows: &Value) -> (bool, bool) {
-    let audience = rows["audience_available"].as_bool() == Some(true);
-    (audience, rows["project_scope_available"].as_bool() == Some(true) && audience)
-}
-
-/// A draft belongs to a session that has nothing in it yet, and only to a local one: a remote chat
-/// exists on the backend the moment it is created, so opening it is never a draft.
-fn draft_after_open(empty: bool, remote: bool) -> bool {
-    empty && !remote
-}
-
-/// A draft survives a snapshot only while the session is still empty and nothing is running.
-fn still_draft(was_draft: bool, empty: bool, running: bool) -> bool {
-    was_draft && empty && !running
-}
 
 /// The row a stored page must not take away: the chat this window has open is not in a stored
 /// listing (it is a resume inventory), so its own row, its position in the list and its folder are
@@ -50,11 +33,6 @@ fn keep_open_row(
         sessions.iter().position(|session| session.id == current.id).unwrap_or(0),
         workspaces.get(&current.id).cloned(),
     ))
-}
-
-/// A workspace group needs a path to name itself after.
-fn has_workspace(path: &str) -> bool {
-    !path.trim().is_empty()
 }
 
 /// The model a messaging chat's own channel route resolves, from the gateway's
@@ -101,6 +79,9 @@ pub(super) struct View {
     sid: Option<String>,
     pub detach: Option<CancellationToken>,
     pub ready: bool,
+    /// The open chat's machine dropped and its reconnect has not answered yet. The painted
+    /// transcript and draft stay; Send is held and the composer strip names the machine.
+    pub offline: bool,
     pub(super) pause: super::reply_pause::ReplyPause,
     draft_loaded: bool,
     pub remote_projects: Vec<(String, String)>,
@@ -512,6 +493,7 @@ impl Mercury {
         let conn = self.pooled_gateway(root, route);
         if self.chat.pending_plugin.as_ref().is_some_and(|pending|!Arc::ptr_eq(&pending.connection,&conn)){self.chat.pending_plugin=None;}
         self.chat.connection = Some(conn.clone());
+        self.chat.offline = false;
         self.chat.mark_unready();
         self.chat.draft_loaded = false;
         Ok(conn)
@@ -1457,6 +1439,7 @@ impl Mercury {
                 };
                 self.chat.approval.snapshot(self.chat.sid.as_deref(), &snapshot);
                 self.chat.ready = true;
+                self.chat.offline = false;
                 if keep_typed && let Err(error) = self.save_draft() { self.error(error); }
                 self.draft_outbox.retry();
                 if !was_ready { self.list_gateway_chats(); }
@@ -1464,20 +1447,19 @@ impl Mercury {
                     let task=super::bots::update_remote(self,super::bots::Action::RemoteRefresh); self.chat.tasks.push(task);
                 }
                 if !was_running { self.sync_terminal_context(); }
-                self.chat.generation = snapshot["execution_generation"]
-                    .as_u64()
-                    .or(snapshot["info"]["execution_generation"].as_u64())
-                    .unwrap_or_default();
+                let previous_generation = was_ready.then_some(self.chat.generation);
+                let fallback = remote::frame_generation(&snapshot["info"], 0);
+                self.chat.generation = remote::frame_generation(&snapshot, fallback);
                 self.running = snapshot["running"].as_bool().unwrap_or(false);
+                self.artifacts.observe_generation(previous_generation, self.chat.generation, self.running);
                 self.chat.pause.snapshot(self.chat.generation, self.running);
                 let pending = snapshot["pending"].as_array().into_iter().flatten();
-                self.chat.active_admission = pending
-                    .clone()
-                    .find(|row| row["status"] == "started")
+                let previous_admission = self.chat.active_admission.take().filter(|_| was_ready);
+                let active = pending.clone().find(|row| row["status"] == "started");
+                self.chat.active_admission = active
                     .and_then(|row| row["admission_id"].as_str())
                     .map(str::to_owned);
                 self.chat.pending_queue = pending
-                    .clone()
                     .filter_map(|p| {
                         let status = p["status"].as_str()?;
                         if status == "started" {
@@ -1491,7 +1473,7 @@ impl Mercury {
                         })
                     })
                     .collect();
-                if let Some(active) = pending.into_iter().find(|p| p["status"] == "started")
+                if let Some(active) = active
                     && active["turn_index"].as_u64() == Some(history.turns.len() as u64)
                     && let Some(prompt) = active["text"].as_str()
                 {
@@ -1523,7 +1505,7 @@ impl Mercury {
                         self.refresh_sessions();
                     }
                 }
-                let library = super::artifacts::on_snapshot(self, &history, was_running);
+                let library = super::artifacts::on_snapshot(self, &history, was_running, previous_admission.as_deref());
                 self.accept_snapshot(history);
                 let plugin= self.chat.sid.clone().map(|sid|self.dispatch_pending_plugin(&sid)).unwrap_or_else(Task::none);
                 if was_running && !self.running && let Some(sid) = self.chat.sid.clone()
@@ -1636,26 +1618,27 @@ impl Mercury {
             }
             Update::Offline(e) => {
                 crate::accounts::sign_in::gateway_down(self);
+                self.chat.offline = true;
                 if matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
                     if self.chat.ready { let _ = self.save_draft(); }
                     self.bots.clear_remote();
-                    self.history = History::default(); self.rebuild_markdown(); self.chat.thinking.clear();
-                    self.approvals.clear(); self.subagents.clear(); self.sessions.clear();
+                    // Keep the open chat painted through the disconnect (transcript, title, draft,
+                    // tabs): the reconnect resumes the same session and sends a fresh snapshot.
+                    // Only live gateway state belonging to the dead socket is cleared here.
+                    self.approvals.clear(); self.subagents.clear();
                     self.chat.pending_queue.clear(); self.chat.pending_plugin=None; self.chat.quick_prompt=None;
                     if !self.chat.pause.active() {
                         // The gateway replays an admission by its submission identity, so an
-                        // uncertain send keeps that identity across the reconnect: the restored
-                        // draft replays the same admission, and switching its delivery is still
+                        // uncertain send keeps that identity across the reconnect: the kept draft
+                        // replays the same admission, and switching its delivery is still
                         // refused as a mode switch.
                         self.chat.submitting = false;
                         self.chat.submitting_cancel = None;
                     }
-                    self.composer = text_editor::Content::new(); self.draft_files = attachments::DraftFiles::default();
                     self.advance_draft_epoch();
-                    self.tabs = tabs::State::default();
+                    // If this was the first connection, the saved draft still needs loading.
+                    self.running = false; self.stopping = false;
                     self.terminal.clear_context();
-                    if let Some(current) = &mut self.current { current.title = "New chat".into(); }
-                    self.chat.draft_loaded = false;
                 }
                 self.chat.mark_unready();
                 self.error(e);

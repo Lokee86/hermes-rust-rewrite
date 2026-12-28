@@ -643,6 +643,15 @@ impl Scheduled {
     pub fn jobs(&self) -> &[Job] { &self.jobs }
     /// Seconds the job has been running, if a run of it is active.
     pub fn running_for(&self, job: &str) -> Option<u64> { self.live.iter().filter(|run| run.job_id == job).map(running_seconds).max() }
+    /// Step back one active Routines sub-layer on Escape: cancel a pending delete confirmation,
+    /// close the templates gallery, close the routine editor, or clear a routine search filter.
+    pub(crate) fn escape_action(&self) -> Option<Action> {
+        if self.delete.is_some() { return Some(Action::DeleteCancel); }
+        if self.templates { return Some(Action::TemplatesClose); }
+        if self.editor.is_some() { return Some(Action::EditorClose); }
+        if !self.search.is_empty() { return Some(Action::Search(String::new())); }
+        None
+    }
     /// The job's newest live run: seconds running. Its chat shows what it has written.
     pub fn live(&self, job: &str) -> Option<u64> { self.live.iter().filter(|run| run.job_id == job).map(running_seconds).min() }
     fn runs_for(&self, job: &str) -> &[Run] {

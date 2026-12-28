@@ -234,7 +234,6 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     if !in_isolated_profile() {
         return;
     }
-    use axum::{Json, Router, http::header, routing::post};
     let root = test_root();
     let _fixture_host = fixture_host::FixtureHost::for_profile(&root);
     let workspace = root.join("fixture-project");
@@ -242,33 +241,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     let library = Library::open(&root).unwrap();
     let project = library.add_project(&workspace).unwrap();
     library.select_project(Some(&project.id)).unwrap();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let addr = listener.local_addr().unwrap();
-    let provider = tokio::spawn(async move {
-        axum::serve(listener, Router::new().route("/v1/chat/completions",post(|Json(body):Json<Value>| async move {
-            let message = body["messages"].as_array().unwrap().last().unwrap();
-            if message["content"] == "provider-error" {
-                return ([(header::CONTENT_TYPE,"text/event-stream")], "data: {\"error\":{\"message\":\"fixture rejected\"}}\n\n".to_owned());
-            }
-            let (delta, finish) = if message["role"] == "tool" { (json!({"content":"Clock read."}), "stop") }
-                else { (json!({"tool_calls":[{"index":0,"id":"clock","function":{"name":"get_current_time","arguments":"{}"}}]}), "tool_calls") };
-            let frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
-            ([(header::CONTENT_TYPE,"text/event-stream")], format!("data: {frame}\n\ndata: [DONE]\n\n"))
-        }))).await.unwrap();
-    });
-    let mut changes = serde_json::Map::new();
-    changes.insert("approval_mode".into(), json!("manual"));
-    mercury_engine::settings::ProfileSettings::update(&root, &changes).unwrap();
-    let config = Config {
-        kind: Default::default(),
-        commandcode_env_zdr: None,
-        cliproxyapi: None,
-        base_url: format!("http://{addr}/v1"),
-        model: "fixture-model".into(),
-        api_key: String::new(),
-    };
+    let (config, provider) = isolation::clock_provider(&root).await;
     let mut child = None;
     let mut remote_owner = None;
     if let Some(exe) = std::env::var_os("MERCURY_TEST_DESKTOP_EXE") {
@@ -510,6 +483,8 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
 }
 
 mod profile_environment;
+#[path = "interaction_tests/profile_switch_tests.rs"]
+mod profile_switch;
 #[cfg(feature = "onboarding-guide")]
 mod onboarding_guide_tests;
 #[path = "interaction_tests/isolation_tests.rs"]

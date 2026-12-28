@@ -57,6 +57,8 @@ From the floating HUD, opening **Keyboard Shortcuts** or another settings page b
 
 A link to `mercury://launch` opens Mercury or brings its main window forward. It preserves the current chat and draft and ignores any path or query on the link. When another window changes the usage-sharing choice for this profile, returning to this window refreshes the consent prompt and Settings.
 
+To switch local profiles, select another profile under **Agents** and choose **Open in its window**. Your unsent text, attached files and any pending tool approval stay in the original chat. Return to that window to approve the tool or send the draft.
+
 ## Open a Hermes Cloud chat
 
 Open **Settings → Gateways → Hermes Cloud**. Choose **Account**, sign in, select a cloud agent, and choose **Connect**. If Mercury prompts for certificate trust, check the gateway and certificate before accepting.
@@ -91,7 +93,7 @@ Command Code publishes no usage or balance API, so the Go-style meters are not s
 
 Sign in to Nous Portal and open **Settings → Billing** to read the balance, spending cap and other details your role can see. **Usage** in the sidebar and `/usage` open the same page. Mercury reads the details when you choose **Refresh billing details**. The page has no purchase or payment action. **Manage billing in Nous Portal** opens your browser.
 
-If Portal cannot answer, the page says the balance is unknown. An account or role without billing access gets its own message, and so does a sign-in that Portal no longer accepts. Reopening Settings on Billing checks the current sign-in before showing a balance. A reply for a previous sign-in is discarded.
+If Portal cannot answer, or returns an unreadable amount or billing switch, the page says the balance is unknown. A reported zero balance and an explicitly disabled setting remain visible. An account or role without billing access gets its own message, and so does a sign-in that Portal no longer accepts. Reopening Settings on Billing checks the current sign-in before showing a balance. A reply for a previous sign-in is discarded.
 
 Under **Settings → Providers → Accounts**, turn off **Show Portal billing and free-tier offers** to hide this page, `/subscription`, `/topup`, the one-time offer and the sidebar sign-in prompt for this profile. Mercury stops requesting balances and **Usage** opens model settings. You can still sign in under **Accounts**, set up providers and chat.
 
@@ -174,6 +176,9 @@ This read-only view uses the existing keyboard commands. Floating windows, embed
 | Open a new session | Ctrl+N | Command+N |
 | Open the model picker | Ctrl+Shift+M | Command+Shift+M |
 | Open the command palette | Ctrl+K or Ctrl+P | Command+K or Command+P |
+| Zoom in | Ctrl+= | Command+= |
+| Zoom out | Ctrl+- | Command+- |
+| Reset zoom | Ctrl+0 | Command+0 |
 
 To attach a file from a chat, open the command palette, type **Attach file**, and press Enter. Choose a file in the system dialog or press Esc to cancel. Your draft stays in the composer.
 
@@ -187,6 +192,8 @@ When the terminal pane is open beside chat, click the pane you want to type in. 
 
 To send a separate prompt while keeping an unfinished draft, open **Quick Entry**, choose **Current chat**, and send. The draft text and its attachments stay in the main composer.
 
+Zoom in, Zoom out and Reset zoom change **Settings → Appearance → UI Scale** by one offered step and stop at both ends. On a keyboard where `+` shares the `=` key, Ctrl+Shift+= and Command+Shift+= also zoom in. These shortcuts keep working while the composer has focus.
+
 Open **Settings → Keyboard Shortcuts** to view or customize the available bindings. A keyboard layout or an existing custom binding can change what the app displays.
 
 ![The Keyboard Shortcuts settings page with bindings grouped by task](../assets/docs/keyboard-shortcuts.png)
@@ -196,6 +203,8 @@ Open **Settings → Keyboard Shortcuts** to view or customize the available bind
 In the composer, use the reference picker to include a file’s contents or a folder’s directory listing in your message. You can also browse into a directory to select a file. The picker quotes paths containing spaces so the complete name reaches the gateway.
 
 You can leave **Library** (called **Artifacts** in the other layout) open while a local reply finishes. New files from that turn appear automatically. To inspect a file, select it in the list. If you were already reading another file, its preview stays open.
+
+If the scan fails or the current chat can't be read, Desktop retries once. If a file is still missing, check that the chat and its files are available, then choose **Refresh**. When a reply rewrites an image you're viewing in Library, the viewer reloads the image and keeps your zoom.
 
 If a file has both staged and unstaged edits, open **Review**, select the file, and use **Staged** or **Unstaged** to inspect each change.
 

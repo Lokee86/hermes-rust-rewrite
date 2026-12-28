@@ -2,14 +2,49 @@
 //! A plugin uses these operations under its connection lease to commit its
 //! protocol state together with the gateway's cursor or delivery receipt.
 
-use super::{Advance, GatewayError, Ingress, IntakeResult, intake::Staged};
+use super::{Advance, GatewayError, Ingress, IntakeResult, intake::Staged, runtime::{Host, valid_id}};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, Transaction};
 
 pub use super::store::{
     Action, Candidate, Route, check_advance, decode, enqueue, ingress_replay, install_plan,
-    intake_receipt, key, optional_decode, read_route, write_advance,
+    intake_receipt, key, optional_decode, queue_notification, read_notification_text, read_route, write_advance,
 };
+
+impl Host {
+    pub(crate) fn plugin_command(
+        &self,
+        plugin: crate::stock_plugins::MessagingPlugin,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.store.write(|tx| (plugin.command)(tx, method, params))
+    }
+
+    pub fn manual_notification(&self, route: &str, request: &str, text: String) -> Result<String> {
+        ensure!(valid_id(route) && valid_id(request), "Invalid messaging destination or request identity");
+        let producer = key("manual", &(route, request))?;
+        self.store.write(|tx| queue_notification(tx, route, &producer, text))
+    }
+}
+
+/// Resolve an exact route and delivery, independent of the recent status window.
+/// A planned multipart message can still be waiting for operator reconciliation.
+pub fn delivery_state(db: &Connection, route: &str, delivery: &str) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT CASE
+           WHEN d.stage NOT IN ('pending','planned') THEN d.stage
+           WHEN EXISTS (SELECT 1 FROM messaging_parts WHERE delivery=d.id AND stage='uncertain')
+             THEN 'uncertain'
+           WHEN r.blocked OR EXISTS (SELECT 1 FROM messaging_parts
+             WHERE delivery=d.id AND stage='pending' AND reason LIKE 'eligibility_%') THEN 'blocked'
+           ELSE 'pending' END
+         FROM messaging_deliveries d JOIN messaging_routes r ON r.id=d.route
+         WHERE d.id=?1 AND d.route=?2",
+        [delivery, route],
+        |row| row.get(0),
+    )?)
+}
 
 pub struct AdapterStorage<'a> {
     scope: &'a Ingress,

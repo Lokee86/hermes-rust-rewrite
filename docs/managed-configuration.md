@@ -113,9 +113,13 @@ If several entries match, the command stops before opening the store. Remove dup
 entries or give each version a distinct name. Other names remain installable.
 
 Fleet feeds are UTF-8 JSON documents up to 16 MiB. The limit applies to local files and
-response bodies, including downloads with no declared length. A failed refresh leaves the
-installed layer in place. For a JSON parse error, the command reports a line and column
-without printing the offending value.
+response bodies, including downloads with no declared length. Mercury rejects HTTP 206
+responses and responses carrying `Content-Range`, even when the fragment parses as a
+valid feed. Serve the complete document in one response. A failed refresh leaves the
+installed layer in place. Service names, profile names and pin keys must be unique within
+each map; duplicate entries, including equivalent JSON-escaped keys, are rejected before
+replacing the layer. A profile may still override its service's pin in its own map. For a JSON
+parse error, the command reports a line and column without printing the offending key or value.
 
 ## Reporting the effective setting and its source
 

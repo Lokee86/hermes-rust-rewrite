@@ -38,15 +38,56 @@ impl Peer {
 }
 
 impl Peer {
-    fn history_owner(&self) -> bool {
+    fn private_plugin_owner(&self) -> bool {
         self.canonical && self.local_native && !self.scoped()
             && self.peer_route().is_none() && self.member.is_none()
     }
 }
 
 impl Shared {
+    pub(crate) async fn worker_or_profile_method(
+        self: &Arc<Self>,
+        method: &str,
+        params: &Value,
+        peer: &Peer,
+    ) -> RpcResult {
+        if matches!(method, "prompt.history.list" | "prompt.history.add") {
+            return self.history_method(method, params, peer).await;
+        }
+        if let Some(plugin) = self.messaging_plugin.filter(|p| p.methods.contains(&method)) {
+            if !self.messaging_plugin_methods(peer).contains(&method) {
+                return Err(RpcError::new(-32601, "method_not_found", "Messaging plugin unavailable"));
+            }
+            let admission = self.admit_operation()?;
+            let owner = self.clone();
+            let method = method.to_owned();
+            let params = params.clone();
+            return tokio::task::spawn_blocking(move || {
+                let _admission = admission;
+                owner.messaging.plugin_command(plugin, &method, &params).map_err(|error| {
+                    match error.downcast_ref::<rusqlite::Error>() {
+                        None | Some(rusqlite::Error::QueryReturnedNoRows) => {
+                            RpcError::invalid("Messaging plugin request refused")
+                        }
+                        Some(_) => RpcError::internal("Messaging storage unavailable"),
+                    }
+                })
+            }).await.map_err(RpcError::internal)?;
+        }
+        match self.worker_plugin.filter(|p| p.methods.contains(&method)) {
+            Some(plugin) => self.worker_plugin_method(plugin, method, params, peer).await,
+            None => self.profile_method(method, params, peer).await,
+        }
+    }
+
+    pub(crate) fn messaging_plugin_methods(&self, peer: &Peer) -> &'static [&'static str] {
+        self.messaging_plugin
+            .filter(|p| peer.private_plugin_owner() && (p.enabled)(self.library.root()))
+            .map_or(&[], |p| p.methods)
+    }
+
     pub(crate) fn history_methods(&self, peer: &Peer) -> &'static [&'static str] {
-        if peer.history_owner()
+        if peer.private_plugin_owner()
             && self.prompt_history.and_then(|p| (p.consent)(self.library.root())).is_some()
         {
             &["prompt.history.list", "prompt.history.add"]
@@ -56,7 +97,7 @@ impl Shared {
     }
 
     pub(crate) async fn history_method(&self, method: &str, params: &Value, peer: &Peer) -> RpcResult {
-        if !peer.history_owner() {
+        if !peer.private_plugin_owner() {
             return Err(RpcError::new(4403, "permission_denied", "Private profile owner required"));
         }
         let unavailable = || RpcError::new(-32601, "method_not_found", "Prompt recall unavailable");

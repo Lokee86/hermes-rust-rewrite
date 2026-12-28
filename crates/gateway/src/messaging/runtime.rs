@@ -55,7 +55,7 @@ pub fn valid_advance(advance: Option<&Advance>) -> bool {
 }
 
 pub(crate) struct Host {
-    store: Arc<Store>,
+    pub(super) store: Arc<Store>,
     slots: AsyncMutex<BTreeMap<String, Managed>>,
     factories: Mutex<BTreeMap<String, Arc<dyn AdapterFactory>>>,
     stock: BTreeMap<&'static str, StockAdapter>,
@@ -1408,14 +1408,6 @@ impl Host {
         ensure!(slot.descriptor.capabilities.wake && state.accepting, "Wake connection is unavailable");
         let identity = state.identity.as_deref().context("Unverified wake connection")?;
         self.store.set_wake_target(identity, &target)
-    }
-
-    pub fn manual_notification(&self, route: &str, request: &str, text: String) -> Result<String> {
-        ensure!(valid_id(route) && valid_id(request), "Invalid messaging destination or request identity");
-        let route = self.store.route(route)?.context("Unknown messaging destination")?;
-        ensure!(!route.blocked && !route.is_background(), "Messaging destination is unavailable");
-        let producer = store::key("manual", &(&route.id, request))?;
-        self.store.notification(&route, &producer, text)
     }
 
     pub fn attributed_result(&self, source: &str, route: &str, request: &str) -> Result<String> {

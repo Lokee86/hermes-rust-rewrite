@@ -76,7 +76,21 @@ impl Palette {
     /// The foreground at `alpha` over the page background, resolved to an opaque colour: iced
     /// blends translucent colours in linear light, so CSS's sRGB ink ladder would read too bright.
     pub fn ink(&self, alpha: f32) -> Color { appearance::srgb_mix(self.background, self.foreground, alpha) }
+    fn notice_ink(&self, error: bool) -> Color {
+        shell_art::small_text(if error { hex(0xcf222e) } else { self.muted }, self.background)
+    }
 }
+#[cfg(test)]
+#[test]
+fn notices_use_the_error_or_muted_ink_adjusted_for_their_panel() {
+    for background in [Color::BLACK, Color::WHITE] {
+        let p = Palette { background, muted: hex(0x888888), ..palette(false) };
+        assert_eq!(p.notice_ink(true), shell_art::small_text(hex(0xcf222e), background));
+        assert_eq!(p.notice_ink(false), shell_art::small_text(p.muted, background));
+        assert_ne!(p.notice_ink(true), p.notice_ink(false));
+    }
+}
+
 const fn hex(value: u32) -> Color {
     Color::from_rgb(((value >> 16) & 255) as f32 / 255.0, ((value >> 8) & 255) as f32 / 255.0, (value & 255) as f32 / 255.0)
 }
@@ -1085,7 +1099,7 @@ impl Mercury {
 
     pub(super) fn banner_view<'a>(&self, banner: &'a Banner) -> Element<'a, Message> {
         let p = palette(self.dark);
-        let mut actions = row![text(&banner.text).size(12).color(if banner.error { hex(0xcf222e) } else { p.muted }).width(Fill)];
+        let mut actions = row![text(&banner.text).size(12).color(p.notice_ink(banner.error)).width(Fill)];
         if let Some(undo) = crate::archive_undo::available(self) {
             actions = actions.push(button(text(tr("Undo")).size(12))
                 .on_press(Message::UndoArchive(undo.token.clone())).style(quiet_button));
@@ -1099,7 +1113,7 @@ impl Mercury {
     /// the generic banner, so a startup error and the notice can show together.
     fn recovery_notice_view<'a>(&self, notice: &'a str) -> Element<'a, Message> {
         let p = palette(self.dark);
-        container(row![text(notice).size(12).color(p.muted).width(Fill),
+        container(row![text(notice).size(12).color(p.notice_ink(false)).width(Fill),
             icon_button("close", tr("Dismiss"), Message::DismissRecovery, p)]
             .spacing(10).align_y(Alignment::Center)).id(accessibility::RECOVERY).padding([8, 20]).width(Fill)
             .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
@@ -1286,7 +1300,10 @@ impl Mercury {
                     turn_block = turn_block.push(text(tr("Continuing…")).size(11).color(p.muted));
                 }
                 Status::Interrupted => turn_block = turn_block.push(text(tr("Stopped. Partial response saved.")).size(11).color(p.muted)),
-                Status::Failed(reason) => turn_block = turn_block.push(container(column![text(reason).size(12).color(hex(0xcf222e)), text(tr("Send a follow-up to try again.")).size(11).color(p.muted)].spacing(5)).padding([8, 12])),
+                Status::Failed(reason) => turn_block = turn_block.push(container(column![
+                    text(reason).size(12).color(p.notice_ink(true)),
+                    text(tr("Send a follow-up to try again.")).size(11).color(p.notice_ink(false)),
+                ].spacing(5)).padding([8, 12]).style(move |_| panel(p.background, 8.0, None))),
                 _ => {},
             }
             messages = messages.push(container(turn_block).id(super::chat_scroll::turn_id(hud, turn_index)).width(Fill));
@@ -1344,6 +1361,15 @@ impl Mercury {
         crate::tr_format!("Channel route on {provider}", "渠道路由：{provider}", "通路路由：{provider}", provider = channel.provider)
     }
 
+    fn connection_strip(&self, p: Palette) -> Option<Element<'_, Message>> {
+        let notice = self.connection_notice()?;
+        let mut strip = row![icon("warning", 12, p.muted), text(notice).size(11).color(p.muted)].spacing(6).align_y(Alignment::Center);
+        if self.chat.is_remote() && self.chat.session_id().is_some() {
+            strip = strip.push(button(text(crate::tr_format!("Retry", "重试", "重試")).size(11)).on_press(Message::RetryConnection).padding([3, 8]).style(quiet_button));
+        }
+        Some(strip.into())
+    }
+
     /// A messaging chat keeps the name of a `/model` pick it can no longer run, so the composer
     /// says why that name is not the profile's model.
     fn channel_notice(&self, p: Palette) -> Option<Element<'_, Message>> {
@@ -1368,7 +1394,7 @@ impl Mercury {
         let show_stop = shows_stop(self.running, self.chat.submitting, has_payload);
         let mut action = button(icon(if show_stop { "primitive-square" } else { "arrow-up" }, 14, p.background)).width(26).height(26).padding(6).style(send_button);
         if show_stop { action = action.on_press(Message::Stop); }
-        else if has_payload { action = action.on_press(Message::Send); }
+        else { action = action.on_press_maybe((has_payload && !self.connection_lost()).then_some(Message::Send)); }
         let shown = self.composer_config();
         let model = self.models.model_label(&shown);
         let pill = self.model_pill(&short(model, 24), p);
@@ -1420,6 +1446,7 @@ impl Mercury {
         if dictation_busy { dock=dock.push(self.dictation_status(p)); }
         if let Some(error)=&self.voice.error {dock=dock.push(text(error).size(11).color(p.muted));}
         dock = dock.extend(self.channel_notice(p));
+        dock = dock.extend(self.connection_strip(p));
         if let Some(current) = &self.current {
             for entry in &self.chat.pending_queue {
                 let mut item = row![text(format!("{} · {}", entry.status, short(&entry.text, 100))).size(12).color(p.muted), Space::new().width(Fill)].spacing(6);
@@ -1599,7 +1626,7 @@ fn shortcut_tooltip(label: &str, shortcut: Option<String>) -> String {
 impl Mercury {
     /// A draft can be queued behind a running reply or one that is continuing after a pause.
     pub(super) fn offers_queue(&self, has_payload: bool) -> bool {
-        (self.running || self.chat.pause.active()) && has_payload && !self.chat.held.blocks_queue()
+        (self.running || self.chat.pause.active()) && has_payload && !self.chat.held.blocks_queue() && !self.connection_lost()
     }
 }
 

@@ -577,7 +577,7 @@ fn api_keys(app: &Mercury) -> Element<'_, Message> {
     use super::models::{Action, Preset};
     let p=ui::palette(app.dark);
     let mut content=column![section_heading("key",tr("API keys"),app.dark)].spacing(12);
-    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::GoogleAiStudio,Preset::MartLlm,Preset::OpenCodeGo,Preset::CommandCode] {
+    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::GoogleAiStudio,Preset::MartLlm,Preset::HaryAi,Preset::OpenCodeGo,Preset::CommandCode] {
         content=content.push(button(row![text(tr(preset.name())).size(14).font(semibold()),Space::new().width(Fill),icon("chevron",16.0,p.muted)].spacing(10)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(preset)))).padding([10,12]).width(Fill).style(button::text));
     }
     if app.is_portal() {
@@ -891,7 +891,7 @@ pub(super) fn icon(name: &str, size: f32, color: Color) -> Element<'static, Mess
 
 /// Port of about-settings.tsx: VersionHero (BrandMark, app name, version ·
 /// channel), the Updates section, and the VersionDetails card.
-fn about(app:&Mercury)->Element<'_,Message>{
+pub(super) fn about(app:&Mercury)->Element<'_,Message>{
     let p=ui::palette(app.dark);
     let revision=super::statusbar::source_revision();
     let version=crate::updates::current();
@@ -907,8 +907,7 @@ fn about(app:&Mercury)->Element<'_,Message>{
     let state=&app.updates;
     let act=|action|Message::Updates(action);
     let mut buttons=row![].spacing(8);
-    if state.update.is_some()&&state.saved.is_none() {buttons=buttons.push(button(text(tr("Download update")).size(12)).padding([5,10]).on_press_maybe((!state.busy).then(||act(super::updates::Action::Download))));}
-    if state.saved.is_some() {buttons=buttons.push(button(text(if cfg!(target_os="linux") {tr("Show in folder")} else {tr("Quit and install")}).size(12)).padding([5,10]).on_press_maybe((!state.busy).then(||act(super::updates::Action::Install))));}
+    if state.update.is_some() {buttons=buttons.push(button(text(tr("Update now")).size(12)).padding([5,10]).on_press_maybe((!state.busy).then(||act(super::updates::Action::UpdateNow))));}
     buttons=buttons.push(button(text(if state.busy {tr("Working…")} else {tr("Check for updates")}).size(12)).padding([5,10]).style(ui::quiet_button).on_press_maybe((!state.busy).then(||act(super::updates::Action::Check))))
         .push(button(text(tr("Release notes")).size(12)).padding([5,10]).style(ui::quiet_button).on_press(Message::Link(super::updates::RELEASES.into())));
     let updates=card(column![

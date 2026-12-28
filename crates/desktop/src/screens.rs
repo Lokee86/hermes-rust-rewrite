@@ -109,7 +109,7 @@ async fn capture_screens() {
     assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("high"), "effort survives restart");
     shoot(&app, &mut renderer, "07-reasoning-restart").await;
 
-    // Statusbar: every Electron item on, and the approval mode switched to Off.
+    // No gateway tasks run in this fixture. Restored chats must leave profile policy alone.
     for id in ["cache-hit-rate", "tokens-per-second", "system-resources", "context-usage"] {
         let _ = app.update(Message::Statusbar(statusbar::Action::ToggleItem(id)));
     }
@@ -122,9 +122,19 @@ async fn capture_screens() {
     let _ = app.update(Message::Statusbar(statusbar::Action::Gpu(statusbar::sample_gpu())));
     shoot(&app, &mut renderer, "08c-statusbar-resources").await;
     let _ = app.update(Message::Statusbar(statusbar::Action::Close));
-    let _ = app.update(Message::Statusbar(statusbar::Action::SetApproval("off")));
     let root = app.library.as_ref().unwrap().root().to_owned();
-    assert_eq!(mercury_engine::settings::ProfileSettings::load(&root).unwrap().approval_mode, "off", "approval choice is saved for the agent");
+    let saved_mode = || mercury_engine::settings::ProfileSettings::load(&root).unwrap().approval_mode;
+    let original = saved_mode();
+    assert_eq!(original, "smart", "both attempted changes must differ from the initial mode");
+    let unavailable = tr("Approval mode unavailable. Reconnect or reopen this chat.");
+    assert_eq!(app.approval_unavailable(), Some(unavailable));
+    let _ = app.update(Message::Statusbar(statusbar::Action::SetApproval("off")));
+    assert_eq!(saved_mode(), original);
+    assert_eq!(app.profile_settings.saved.approval_mode, original);
+    assert_eq!(app.approval_mode(), "unknown");
+    assert!(app.banner.as_ref().is_some_and(|b| b.error && b.text == unavailable));
+    shoot(&app, &mut renderer, "08d-statusbar-offline").await;
+    let _ = app.update(Message::Dismiss);
     let _ = app.update(Message::Statusbar(statusbar::Action::Customize));
     shoot(&app, &mut renderer, "09-statusbar-customize").await;
     let _ = app.update(Message::Statusbar(statusbar::Action::Close));
@@ -166,7 +176,11 @@ async fn capture_screens() {
     assert_eq!(slash::items(&app).first().map(|i| i.name.as_str()), Some("/approvals"));
     app.composer = text_editor::Content::with_text("/approvals manual");
     let _ = app.update(Message::Send);
-    assert_eq!(mercury_engine::settings::ProfileSettings::load(app.library.as_ref().unwrap().root()).unwrap().approval_mode, "manual", "/approvals sets the mode");
+    assert_eq!(saved_mode(), original);
+    assert_eq!(app.profile_settings.saved.approval_mode, original);
+    assert_eq!(app.approval_mode(), "unknown");
+    assert!(app.banner.as_ref().is_some_and(|b| b.error && b.text == unavailable));
+    let _ = app.update(Message::Dismiss);
     assert!(app.composer.text().trim().is_empty(), "a command clears the composer");
     app.composer = text_editor::Content::with_text("/nonsense");
     let _ = app.update(Message::Send);

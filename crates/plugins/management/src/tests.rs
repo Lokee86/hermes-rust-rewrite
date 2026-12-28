@@ -105,6 +105,48 @@ fn a_malformed_feed_keeps_the_previous_profile_layer_and_omits_private_values() 
 }
 
 #[test]
+fn duplicate_feed_map_entries_preserve_the_previous_layer_and_private_diagnostics() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    refresh(root, "alpha", &feed_file(root, &feed_document()), &Https).unwrap();
+    let installed = root.join(managed::REMOTE_DOCUMENT);
+    let before = fs::read(&installed).unwrap();
+    let entries = [
+        r#""services":{"research-team":{"pins":{"approval_mode":"manual"}},"research-team":{}}"#,
+        r#""profiles":{"alpha":{"pins":{"approval_mode":"manual"}},"alpha":{}}"#,
+        r#""services":{"research-team":{"pins":{"approval_mode":"manual","approval_mode":"off"}}}"#,
+        r#""profiles":{"alpha":{"pins":{"approval_mode":"manual","approval_mode":null}}}"#,
+        r#""profiles":{"alpha":{"pins":{"approval_mode":"manual","approval\u005fmode":"off"}}}"#,
+        r#""profiles":{"alpha":{"pins":{"approval_mode":"off","approval_mode":"manual"}}}"#,
+        r#""services":{"fixture-value-not-a-key":{},"fixture-value-not-a-key":{}}"#,
+    ];
+    for entry in entries {
+        let body = format!(r#"{{"version":1,{entry},"api_key":"{SECRET}"}}"#);
+        let path = feed_file(root, &body);
+        for (source, fetch) in [(&*path, &Https as &dyn Fetch), ("https://fleet.example/feed.json", &Static(body.clone()))] {
+            let error = refresh(root, "alpha", source, fetch).unwrap_err();
+            let diagnostic = format!("{error:#}");
+            assert!(diagnostic.contains("not a valid JSON document"), "{diagnostic}");
+            assert!(diagnostic.contains("line 1"), "{diagnostic}");
+            assert!(!diagnostic.contains(SECRET), "{diagnostic}");
+            assert_eq!(fs::read(&installed).unwrap(), before, "{entry}");
+        }
+    }
+}
+
+#[test]
+fn feed_maps_require_objects_and_accept_missing_or_empty_maps() {
+    for body in [r#"{"version":1}"#, r#"{"version":1,"services":{},"profiles":{"alpha":{"pins":{}}}}"#] {
+        let feed: Feed = serde_json::from_str(body).unwrap();
+        assert!(pins_for(&feed, "alpha").unwrap().1.is_empty());
+    }
+    for entry in [r#""services":[]"#, r#""profiles":[]"#, r#""services":{"s":{"pins":[]}}"#, r#""profiles":{"alpha":{"pins":[]}}"#] {
+        let error = serde_json::from_str::<Feed>(&format!(r#"{{"version":1,{entry}}}"#)).unwrap_err();
+        assert!(error.to_string().contains("a map with unique keys"), "{error}");
+    }
+}
+
+#[test]
 fn changing_a_damaged_remote_layer_omits_its_values_and_leaves_it_in_place() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
@@ -180,6 +222,22 @@ fn the_feed_client_bounds_a_response_without_a_content_length() {
     assert!(diagnostic.contains("too large"));
     assert!(!diagnostic.contains(SECRET));
     peer.join().unwrap();
+}
+
+#[test]
+fn a_partial_response_cannot_replace_the_installed_layer_even_when_it_parses() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    refresh(root, "alpha", &feed_file(root, &feed_document()), &Https).unwrap();
+    let installed = root.join(managed::REMOTE_DOCUMENT);
+    let before = fs::read(&installed).unwrap();
+    for status in ["206 Partial Content", "200 OK\r\nContent-Range: bytes 0-12/40"] {
+        let url = serve(status, r#"{"version":1}"#);
+        let source = format!("{url}?key={SECRET}");
+        let error = refresh(root, "alpha", &source, &Https).unwrap_err();
+        assert_eq!(format!("{error:#}"), format!("The management feed at {} returned partial content", managed::source_label(&url)));
+        assert_eq!(fs::read(&installed).unwrap(), before);
+    }
 }
 
 #[test]

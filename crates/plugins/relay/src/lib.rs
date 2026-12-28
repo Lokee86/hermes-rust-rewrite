@@ -7,11 +7,17 @@ use mercury_gateway_core::messaging::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 pub mod cli;
 mod enrollment;
+mod redial;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -67,11 +73,72 @@ fn configure(_: &Path, document: Value) -> Result<StockConfiguration> {
             users: settings.users,
             ..Default::default()
         },
-        factory: Arc::new(settings.identity),
+        factory: Arc::new(Factory::new(settings.identity)),
     })
 }
 
-impl AdapterFactory for Identity {
+struct Factory {
+    identity: Identity,
+    dial: Arc<Mutex<redial::Dial>>,
+}
+
+impl Factory {
+    fn new(identity: Identity) -> Self {
+        Self {
+            identity,
+            dial: Arc::new(Mutex::new(redial::Dial::new())),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, redial::Dial> {
+        self.dial.lock().expect("relay dial state")
+    }
+
+    async fn connect(
+        &self,
+        credential: EnrollmentCredential,
+        cancel: CancellationToken,
+    ) -> Result<VerifiedAdapter, ConnectionFailure> {
+        let delay = self.state().delay(self.identity.dial_delay());
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ConnectionFailure::Stopped),
+            _ = tokio::time::sleep(delay) => {}
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ConnectionFailure::Stopped),
+            result = tokio::time::timeout(DEADLINE, self.identity.open(credential)) => {
+                match result {
+                    Ok(Ok(opened)) => {
+                        let generation = self.state().connected(std::time::Instant::now());
+                        Ok(VerifiedAdapter {
+                            account: self.identity.bot_id.clone(),
+                            adapter: Arc::new(session::Session::new(
+                                opened.socket,
+                                &self.identity,
+                                opened.origin,
+                                opened.limits,
+                                Arc::clone(&self.dial),
+                                generation,
+                            )),
+                        })
+                    }
+                    Ok(Err(closed)) => {
+                        self.state().failed(closed.close, std::time::Instant::now());
+                        Err(closed.failure)
+                    }
+                    Err(_) => {
+                        self.state().failed(None, std::time::Instant::now());
+                        Err(ConnectionFailure::Retryable)
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AdapterFactory for Factory {
     fn descriptor(&self) -> Descriptor {
         Descriptor {
             platform: PLATFORM.into(),
@@ -92,13 +159,6 @@ impl AdapterFactory for Identity {
         credential: EnrollmentCredential,
         cancel: CancellationToken,
     ) -> AdapterFuture<'_, Result<VerifiedAdapter, ConnectionFailure>> {
-        Box::pin(async move {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(ConnectionFailure::Stopped),
-                result = tokio::time::timeout(DEADLINE, self.open(credential)) =>
-                    result.unwrap_or(Err(ConnectionFailure::Retryable)),
-            }
-        })
+        Box::pin(self.connect(credential, cancel))
     }
 }

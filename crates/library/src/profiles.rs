@@ -5,7 +5,7 @@
 use crate::Library;
 use anyhow::{Context, Result, bail, ensure};
 use mercury_engine::db::LIVE_DATABASE_FILES;
-use mercury_engine::profile_home::{DELETE_RECORD_PREFIX, is_named_home, lock_named_registries, lock_registry};
+use mercury_engine::profile_home::{DELETE_RECORD_PREFIX, RegistryLock, is_named_home, lock_named_registries, lock_registry};
 use std::{fs, io::Write, path::{Path, PathBuf}, process::Command};
 
 mod archive;
@@ -118,13 +118,13 @@ impl Library {
     }
     fn profiles_dir(&self) -> PathBuf { self.root().join("profiles") }
     /// A named library owns its children but is itself subject to rename or replacement.
-    fn lock_soul(&self, name: &str) -> Result<Vec<fs::File>> {
+    fn lock_soul(&self, name: &str) -> Result<Vec<RegistryLock>> {
         if name == "default" && is_named_home(self.root()) {
             return lock_named_registries(self.root(), self.identity());
         }
         self.lock_profiles()
     }
-    pub(crate) fn lock_profiles(&self) -> Result<Vec<fs::File>> {
+    pub(crate) fn lock_profiles(&self) -> Result<Vec<RegistryLock>> {
         let mut locks = lock_named_registries(self.root(), self.identity())?;
         locks.push(lock_registry(self.root())?);
         Ok(locks)
@@ -276,7 +276,7 @@ impl Library {
     /// keeps it across the read, the binding and the cleanup, because a record read without it can be
     /// out of date by the time it is cleared: a locked mutation finishes that repair and records a
     /// newer rename, and removing the record "the one that was read" would delete the newer one.
-    pub(crate) fn recover_projection_binding(&self, held: Option<&fs::File>) -> Result<()> {
+    pub(crate) fn recover_projection_binding(&self, held: Option<&RegistryLock>) -> Result<()> {
         if name_for_home(self.root()) == "default" { return Ok(()) }
         let Some(registry) = self.root().parent().and_then(Path::parent) else { return Ok(()) };
         // An open usually has nothing to repair, and taking the registry lock on every profile open
@@ -566,7 +566,7 @@ fn bind_projection_at(profile: &Path, home: &Path) -> Result<()> {
 struct RenameRecord { from: String, to: String }
 
 /// Hold the registry through named-home initialization and recovery. Export already owns it.
-pub(crate) fn lock_named_open(home: &Path, held: Option<&fs::File>) -> Result<Vec<fs::File>> {
+pub(crate) fn lock_named_open(home: &Path, held: Option<&RegistryLock>) -> Result<Vec<RegistryLock>> {
     if !is_named_home(home) { return Ok(Vec::new()) }
     let registry = registry_root(home)?;
     if held.is_none() && is_named_home(registry) { return lock_named_registries(home, None) }
@@ -596,10 +596,12 @@ pub(crate) fn named_home_identity(home: &Path) -> Result<Option<String>> {
 fn rename_record_path(registry: &Path) -> PathBuf { registry.join(RENAME_RECORD) }
 
 fn write_rename_record(registry: &Path, from: &str, to: &str) -> Result<()> {
-    // The record only has to be complete before the move. A torn write reads as no record, and at
-    // that point the folder has not moved, so there is nothing to finish.
+    // The complete record goes down before the move. Publish a sibling over the journal entry,
+    // so a link cannot redirect this write into an operator-owned file.
     let body = serde_json::to_vec(&RenameRecord { from: from.into(), to: to.into() })?;
-    fs::write(rename_record_path(registry), body).context("Could not record the profile rename")?;
+    let mut record = tempfile::NamedTempFile::new_in(registry).context("Could not record the profile rename")?;
+    record.write_all(&body).context("Could not record the profile rename")?;
+    record.persist(rename_record_path(registry)).context("Could not record the profile rename")?;
     Ok(())
 }
 
@@ -1821,7 +1823,8 @@ mod tests {
         fs::remove_file(dir.path().join("profiles.lock")).unwrap();
         // An export hands the registry lock it holds to the open it makes, so the recovery uses that
         // lock and takes no second one: an open never waits for a lock its own caller holds.
-        let held = tempfile::tempfile().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let held = lock_registry(elsewhere.path()).unwrap();
         Library::open_holding(&office, Some(&held)).unwrap();
         assert!(!dir.path().join("profiles.lock").exists(), "an open handed a lock takes none");
         assert_eq!(claimed(&office), ordinary(&fs::canonicalize(&office).unwrap()).to_string_lossy(), "the recovery still binds the projection");

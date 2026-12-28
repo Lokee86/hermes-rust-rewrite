@@ -168,6 +168,12 @@ The shared interface can use the existing `AdapterFactory`, `Ingress`, `Delivery
 
 Build the shared additions in dependency order. Profile setup and policy establish the trusted account and actor. Conversation and destination bindings then support deferred intake, commands and producer routing. Media and audio preparation and ordered delivery use those same bindings. Exercise the combined paths before handing the interfaces to a production plugin.
 
+### Channel handoff receipts
+
+The [optional messaging plugin](../plugins/handoff/src/lib.rs) owns the [channel queue and its methods](README.md#channel-handoffs). Core validates the private profile owner, admits the operation and supplies the same transaction used to stage the notification. Core retains policy, intake checkpoints, approvals, outbox retries and receipts. Protocol adapters retain presentation and transport behavior.
+
+Match the exact route and delivery ID even after the receipt leaves the recent status page. Settle once from the gateway's recorded outcome. A caller reporting failure cannot settle an uncertain send, cause retransmission or undo a confirmed delivery. [Owner tests](tests/handoff.rs) exercise restart, opt-out, profile isolation and rollback with a synthetic channel.
+
 ## Package migration and Labs
 
 Use the [library's messaging report](../library/README.md#review-messaging-connections) to review a profile. A catalog pin, installed plugin or saved Desktop setting cannot by itself receive or send a message.

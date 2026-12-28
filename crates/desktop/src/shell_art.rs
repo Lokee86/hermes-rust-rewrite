@@ -212,13 +212,22 @@ fn contrast_ink(background: Color) -> Color {
 
 /// Keep readable brand ink. Otherwise move it toward the endpoint with more contrast.
 fn legible(color: Color, ground: Color) -> Color {
-    if contrast(color, ground) >= 3.0 {
+    with_contrast(color, ground, 3.0)
+}
+
+/// Small labels need more contrast than the existing accent decorations.
+pub(super) fn small_text(color: Color, ground: Color) -> Color {
+    with_contrast(color, ground, 4.5)
+}
+
+fn with_contrast(color: Color, ground: Color, minimum: f32) -> Color {
+    if contrast(color, ground) >= minimum {
         return color;
     }
     let target = contrast_ink(ground);
     for step in 1..=10 {
         let out = mix(color, target, step as f32 / 10.0);
-        if contrast(out, ground) >= 3.0 {
+        if contrast(out, ground) >= minimum {
             return out;
         }
     }
@@ -606,6 +615,26 @@ mod ground_tests {
         // Adjacent 8-bit colors on either side of the sRGB transfer threshold.
         assert!((contrast(rgb(10, 10, 10), black) - 1.0607).abs() < 1e-4);
         assert!((contrast(rgb(11, 11, 11), black) - 1.0669).abs() < 1e-4);
+    }
+
+    #[test]
+    fn small_notices_and_keycaps_stay_readable_on_every_ground() {
+        let error = rgb(0xcf, 0x22, 0x2e);
+        let neutral = rgb(0x77, 0x77, 0x77);
+        for ground in GROUNDS.into_iter().chain([Ground::Custom(neutral)]) {
+            for dark in [false, true] {
+                let colors = ground.colors(dark);
+                let ink = if dark { Color::WHITE } else { rgb(18, 18, 18) };
+                let muted = mix(colors.ink_ground, ink, 0.6);
+                let cap = mix(colors.ink_ground, ink, 0.1);
+                for (text, fill) in [(error, colors.base), (muted, colors.base), (muted, cap)] {
+                    let adjusted = small_text(text, fill);
+                    assert!(contrast(adjusted, fill) >= 4.5, "{ground:?}, dark={dark}");
+                    if contrast(text, fill) >= 4.5 { assert_eq!(adjusted, text); }
+                }
+            }
+        }
+        assert!(contrast(small_text(neutral, neutral), neutral) >= 4.5);
     }
 
     #[test]

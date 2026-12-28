@@ -21,6 +21,14 @@ fn note_store(library: &Library) -> Result<MemoryStore> {
     MemoryStore::open(&library.root().join("memories"))
 }
 
+fn forget_seed(library: &Library) -> Result<()> {
+    let mut notes = note_store(library)?;
+    let remove =
+        notes.prepare(&json!({"target":"memory","action":"remove","old_text":"Violet seed"}))?;
+    assert_eq!(notes.apply_approved(remove)?["success"], true);
+    Ok(())
+}
+
 #[test]
 fn a_forgotten_fact_and_a_removed_persona_stay_gone_on_retry_after_restart() -> Result<()> {
     let (dir, root, library) = setup("memory: {provider: notes}")?;
@@ -53,10 +61,7 @@ fn a_forgotten_fact_and_a_removed_persona_stay_gone_on_retry_after_restart() -> 
     let other = Library::open(dir.path().join("other"))?;
     assert!(note_store(&other)?.frozen_context().is_empty());
 
-    let mut notes = note_store(&library)?;
-    let remove =
-        notes.prepare(&json!({"target":"memory","action":"remove","old_text":"Violet seed"}))?;
-    assert_eq!(notes.apply_approved(remove)?["success"], true);
+    forget_seed(&library)?;
     fs::remove_file(library.root().join(PERSONA))?;
     fs::write(library.root().join(USER), "  \n")?;
     let target = library.root().to_owned();
@@ -181,20 +186,143 @@ fn external_stores_require_separate_consent_and_keep_the_destinations_choice() -
         ("honcho", "honcho"),
         ("mem0", "mem0"),
         ("reliquary", "shared stores"),
-        ("plugin:custom", "External or plugin"),
-        ("external", "External or plugin"),
+        ("plugin:custom", "Memory plugin"),
+        ("external", "External memory"),
+        // Settings only recognize an exact opt-out. Preserve the review notice for other spellings.
+        (" off ", "External or plugin"),
     ] {
         fs::write(
             root.join("config.yaml"),
-            format!("memory:\n  provider: {source}\n"),
+            format!("memory:\n  provider: '{source}'\n"),
         )?;
-        let report = import(&library, &root)?;
+        let preview = preview_upstream_profile(&root)?;
+        let report = library.import_upstream_profile(&root, &preview)?;
         assert_eq!(report.pending.len(), 1);
         assert!(report.pending[0].reason.contains(message));
+        assert!(preview.items.contains(&report.pending[0]));
         assert_eq!(
             ProfileSettings::load(library.root())?.memory_provider,
             MemoryProvider::Notes
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn opting_out_keeps_provider_boundaries_in_preview_and_report() -> Result<()> {
+    for (source, boundary) in [
+        ("reliquary", "project grants"),
+        ("external", "External memory"),
+        ("plugin:personal", "Memory plugin"),
+        ("mem0", "mem0"),
+        ("private-store", "External or plugin"),
+        (" off ", "External or plugin"),
+    ] {
+        let config =
+            format!("agent: {{disabled_toolsets: [memory]}}\nmemory: {{provider: '{source}'}}");
+        let (_dir, root, library) = setup(&config)?;
+        let preview = preview_upstream_profile(&root)?;
+        let report = library.import_upstream_profile(&root, &preview)?;
+        for items in [&preview.items, &report.pending] {
+            let mut notices = items
+                .iter()
+                .filter(|item| item.origin == "upstream:memory:provider");
+            let item = notices.next().expect("missing provider notice");
+            assert!(notices.next().is_none());
+            assert_eq!(item.disposition, Disposition::Skip);
+            assert!(item.reason.contains("switched off"));
+            assert!(item.reason.contains(boundary), "{source}: {}", item.reason);
+            assert!(!item.reason.contains("personal") && !item.reason.contains("private-store"));
+            assert!(!item.reason.contains("' off '"));
+        }
+        assert_eq!(
+            ProfileSettings::load(library.root())?.memory_provider,
+            MemoryProvider::Off
+        );
+        assert!(!library.root().join(MEMORY).exists() && !library.root().join(USER).exists());
+        assert_eq!(preview_upstream_profile(&root)?, preview);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_forgotten_note_stays_inactive_across_providers_and_transfers() -> Result<()> {
+    for mode in [
+        "auto",
+        "notes",
+        "off",
+        "reliquary",
+        "external",
+        "plugin:fixture",
+    ] {
+        let (dir, root, library) = setup("memory: {provider: notes}")?;
+        assert!(import(&library, &root)?.pending.is_empty());
+        let archive = dir.path().join("before.json");
+        library.export_native_backup(&archive)?;
+        forget_seed(&library)?;
+        ProfileSettings::update(
+            library.root(),
+            json!({"memory_provider":mode}).as_object().unwrap(),
+        )?;
+        drop(library);
+
+        let library = Library::open(dir.path().join("target"))?;
+        let reviewed = library.review_native_backup(&archive)?;
+        let restored = library.restore_native_backup(&reviewed)?.recovery_directory;
+        assert_eq!(
+            fs::read(restored.join("profile").join(MEMORY))?,
+            b"Violet seed\n"
+        );
+        assert!(
+            note_store(&library)?.entries("memory")?.is_empty(),
+            "{mode}"
+        );
+        assert_eq!(
+            ProfileSettings::load(library.root())?
+                .memory_provider
+                .as_id(),
+            mode
+        );
+
+        // Retry a forward import from a source now using the same provider.
+        fs::write(
+            root.join("config.yaml"),
+            format!("memory: {{provider: '{mode}'}}"),
+        )?;
+        fs::write(root.join("memories/provider.db"), "source record")?;
+        let preview = preview_upstream_profile(&root)?;
+        let report = library.import_upstream_profile(&root, &preview)?;
+        let reason = if mode == "off" { "disabled" } else { "cleared" };
+        assert!(
+            report
+                .pending
+                .iter()
+                .any(|i| i.label == MEMORY && i.reason.contains(reason)),
+            "{mode}"
+        );
+        assert!(
+            report
+                .pending
+                .iter()
+                .any(|i| i.origin == "upstream:memory:other")
+        );
+        assert!(!library.root().join("memories/provider.db").exists());
+        assert_eq!(
+            fs::read(root.join("memories/provider.db"))?,
+            b"source record"
+        );
+        assert_eq!(preview_upstream_profile(&root)?, preview);
+        assert_eq!(
+            ProfileSettings::load(library.root())?
+                .memory_provider
+                .as_id(),
+            mode
+        );
+        assert!(
+            note_store(&library)?.entries("memory")?.is_empty(),
+            "{mode}"
+        );
+        assert_eq!(note_store(&library)?.entries("user")?, ["Uses tabs."]);
     }
     Ok(())
 }
@@ -216,19 +344,26 @@ fn independently_disabled_notes_and_a_full_opt_out_survive_import() -> Result<()
         assert_eq!(settings[flag], false);
         assert_eq!(settings["memory_provider"], "auto");
     }
-    for config in [
-        "agent: {disabled_toolsets: [web, memory]}\nmemory: {provider: honcho}",
-        "memory: {provider: off}",
+    for (config, named_provider) in [
+        (
+            "agent: {disabled_toolsets: [web, memory]}\nmemory: {provider: honcho}",
+            true,
+        ),
+        ("memory: {provider: off}", false),
     ] {
         let (_dir, root, library) = setup(config)?;
         let report = import(&library, &root)?;
         assert_eq!(report.pending.len(), 3);
-        assert!(
-            report
-                .pending
-                .iter()
-                .any(|item| item.reason.contains("switched off"))
-        );
+        let mut providers = report
+            .pending
+            .iter()
+            .filter(|item| item.origin == "upstream:memory:provider");
+        let reason = &providers.next().unwrap().reason;
+        assert!(providers.next().is_none());
+        assert!(reason.contains("switched off"));
+        assert_eq!(reason.contains("honcho"), named_provider);
+        assert!(!reason.contains("External or plugin"));
+        assert!(!reason.contains("Only enabled Markdown notes"));
         let reopened = Library::open(library.root())?;
         assert_eq!(
             ProfileSettings::load(reopened.root())?.memory_provider,

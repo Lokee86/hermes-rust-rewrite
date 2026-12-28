@@ -76,6 +76,7 @@ pub(super) enum Preset {
     Anthropic,
     GoogleAiStudio,
     MartLlm,
+    HaryAi,
     OpenCodeGo,
     CommandCode,
     /// An endpoint the user describes from scratch: no name and no address to delete first.
@@ -95,6 +96,7 @@ impl Preset {
             Self::Anthropic => "Anthropic",
             Self::GoogleAiStudio => "Google AI Studio",
             Self::MartLlm => "MartLLM",
+            Self::HaryAi => "HaryAI",
             Self::OpenCodeGo => "OpenCode Go",
             Self::CommandCode => "Command Code",
             Self::Custom => "",
@@ -111,7 +113,7 @@ impl Preset {
         match self {
             Self::Nous => settings::View::Accounts,
             Self::Custom | Self::Ollama | Self::LmStudio | Self::LlamaCpp | Self::Vllm | Self::CliProxyApi => settings::View::CustomEndpoints,
-            Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::GoogleAiStudio | Self::MartLlm | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
+            Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::GoogleAiStudio | Self::MartLlm | Self::HaryAi | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
         }
     }
     fn base(self) -> &'static str {
@@ -122,6 +124,7 @@ impl Preset {
             Self::Anthropic => mercury_engine::ANTHROPIC,
             Self::GoogleAiStudio => mercury_engine::GOOGLE_AI_STUDIO,
             Self::MartLlm => mercury_engine::MARTLLM,
+            Self::HaryAi => mercury_engine::HARYAI,
             Self::OpenCodeGo => OPENCODE_GO,
             Self::CommandCode => mercury_engine::COMMANDCODE,
             Self::Custom => "",
@@ -1983,6 +1986,7 @@ pub(super) fn builtin_api_key_provider(kind: ProviderKind, base_url: &str) -> Op
         "api.anthropic.com" => Some("Anthropic"),
         "generativelanguage.googleapis.com" => Some("Google AI Studio"),
         "api.martllm.com" => Some("MartLLM"),
+        "api.haryai.com" => Some("HaryAI"),
         _ => None,
     }
 }
@@ -2290,6 +2294,7 @@ mod tests {
         assert_eq!((Preset::Anthropic.name(), Preset::Anthropic.base()), ("Anthropic", mercury_engine::ANTHROPIC));
         assert_eq!((Preset::GoogleAiStudio.name(), Preset::GoogleAiStudio.base()), ("Google AI Studio", mercury_engine::GOOGLE_AI_STUDIO));
         assert_eq!((Preset::MartLlm.name(), Preset::MartLlm.base()), ("MartLLM", mercury_engine::MARTLLM));
+        assert_eq!((Preset::HaryAi.name(), Preset::HaryAi.base()), ("HaryAI", mercury_engine::HARYAI));
         assert_eq!((Preset::OpenCodeGo.name(), Preset::OpenCodeGo.base()), ("OpenCode Go", OPENCODE_GO));
         assert_eq!((Preset::CommandCode.name(), Preset::CommandCode.base()), ("Command Code", mercury_engine::COMMANDCODE));
         assert_eq!((Preset::Custom.name(), Preset::Custom.base()), ("", ""), "a new endpoint starts empty");
@@ -2327,6 +2332,21 @@ mod tests {
             assert_eq!(app.config.base_url, mercury_engine::MARTLLM);
             assert_eq!(app.models.endpoint_name, "MartLLM");
             assert_eq!(provider_label(&app), "MartLLM");
+        });
+    }
+
+    #[test]
+    fn haryai_preset_selects_api_keys_view_and_base_url() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.portal_connected = false;
+            app.models.endpoints.clear();
+            let _ = app.update(Message::Models(Action::Preset(Preset::HaryAi)));
+            assert_eq!(app.settings_view, settings::View::ApiKeys);
+            assert_eq!(app.config.kind, ProviderKind::Auto);
+            assert_eq!(app.config.base_url, mercury_engine::HARYAI);
+            assert_eq!(app.models.endpoint_name, "HaryAI");
+            assert_eq!(provider_label(&app), "HaryAI");
         });
     }
 
@@ -2688,6 +2708,7 @@ mod tests {
                 ("https://api.anthropic.com/v1", "Anthropic"),
                 ("https://generativelanguage.googleapis.com/v1beta/openai", "Google AI Studio"),
                 ("https://api.martllm.com/v1", "MartLLM"),
+                ("https://api.haryai.com/v1", "HaryAI"),
                 ("https://example.test/v1", "Custom endpoint"),
             ] {
                 app.config.base_url = base.into();

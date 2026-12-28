@@ -29,9 +29,9 @@ const MAX_FEED_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Feed {
     pub version: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unique_map")]
     pub services: BTreeMap<String, Service>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unique_map")]
     pub profiles: BTreeMap<String, ProfileConfig>,
     #[serde(default)]
     pub distributions: Vec<Distribution>,
@@ -40,7 +40,7 @@ pub struct Feed {
 /// One service's remote configuration: the settings it pins for every profile it serves.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Service {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unique_map")]
     pub pins: BTreeMap<String, Value>,
 }
 
@@ -49,8 +49,37 @@ pub struct Service {
 pub struct ProfileConfig {
     #[serde(default)]
     pub service: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unique_map")]
     pub pins: BTreeMap<String, Value>,
+}
+
+/// Reject ambiguous entries before they can replace an installed restriction.
+fn unique_map<'de, D, T>(deserializer: D) -> std::result::Result<BTreeMap<String, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct UniqueMap<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for UniqueMap<T> {
+        type Value = BTreeMap<String, T>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map with unique keys")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut entries: A) -> std::result::Result<Self::Value, A::Error> {
+            let mut map = BTreeMap::new();
+            while let Some((key, value)) = entries.next_entry::<String, T>()? {
+                if map.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate map entry"));
+                }
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueMap(std::marker::PhantomData))
 }
 
 /// One distribution the fleet feed offers.
@@ -101,6 +130,12 @@ impl Fetch for Https {
             .map_err(reqwest::Error::without_url)
             .with_context(|| format!("Could not read the management feed at {origin}"))?;
         ensure!(response.status().is_success(), "The management feed at {origin} answered {}", response.status().as_u16());
+        // A fragment may parse as a valid feed with no profile pins.
+        ensure!(
+            response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                && !response.headers().contains_key(reqwest::header::CONTENT_RANGE),
+            "The management feed at {origin} returned partial content"
+        );
         feed_text(response)
     }
 }

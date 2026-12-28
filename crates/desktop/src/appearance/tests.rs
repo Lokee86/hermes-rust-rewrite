@@ -281,3 +281,41 @@ fn installed_chinese_ui_fonts_shape_both_scripts_without_missing_glyphs() {
         assert!(!glyphs.is_empty() && glyphs.iter().all(|glyph| glyph.glyph_id != 0), "{name}: {sample}");
     }
 }
+
+#[test]
+fn zoom_steps_the_offered_ui_scales_and_clamps_at_both_ends() {
+    for (current, larger, expected) in [
+        (90, true, 100),
+        (100, true, 110),
+        (125, true, 150),
+        (150, true, 175),
+        (175, true, 175),
+        (175, false, 150),
+        (125, false, 110),
+        (110, false, 100),
+        (100, false, 90),
+        (90, false, 90),
+        (113, true, 125),
+        (113, false, 110),
+    ] {
+        assert_eq!(zoom_step(current, larger), expected, "{current} larger={larger}");
+    }
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_path_buf();
+        let _ = app.update(Message::Appearance(Action::UiScale(90)));
+        for expected in [100, 110, 125, 150, 175, 175] {
+            let _ = app.update(Message::Appearance(Action::Zoom(true)));
+            assert_eq!(app.appearance.preferences.ui_scale, expected);
+        }
+        for expected in [150, 125, 110, 100, 90, 90] {
+            let _ = app.update(Message::Appearance(Action::Zoom(false)));
+            assert_eq!(app.appearance.preferences.ui_scale, expected);
+        }
+        assert_eq!(State::load(&root).preferences.ui_scale, 90, "the last step is saved");
+        let _ = app.update(Message::Appearance(Action::UiScale(150)));
+        let _ = app.update(Message::Appearance(Action::ZoomReset));
+        assert_eq!(app.appearance.preferences.ui_scale, 100);
+        assert_eq!(State::load(&root).preferences.ui_scale, 100, "reset returns to 100%");
+    });
+}

@@ -1,5 +1,5 @@
 use super::*;
-use crate::profile_home::{ProfileWrite, ensure_identity, write_identity};
+use crate::profile_home::{ProfileWrite, RegistryLock, ensure_identity, write_identity};
 
 /// Stand in for the storage layer, which depends on the engine. A second
 /// acquisition fails immediately if the registry is held during a fetch.
@@ -39,7 +39,7 @@ impl ProfileTarget for NamedProfile {
             .truncate(false)
             .open(&self.lock)?;
         fs2::FileExt::try_lock_exclusive(&lock)?;
-        ProfileWrite::locked(&self.root, Some(&self.id), lock)
+        ProfileWrite::locked(&self.root, Some(&self.id), RegistryLock(lock))
     }
 }
 

@@ -1,6 +1,7 @@
 use super::*;
 use mercury_gateway_core::messaging::{
-    DeliveryBody, DeliveryIntent, DeliveryResult, Message, Room, RoomKind,
+    DeliveryBody, DeliveryIntent, DeliveryPart, DeliveryResult, Message, ResolvedEffect, Room,
+    RoomKind, SendAttempt,
 };
 
 fn identity() -> Identity {
@@ -79,13 +80,12 @@ async fn enrollment_redeems_once_and_never_retains_or_echoes_unrelated_tokens() 
     let error = id.enroll("owner-access", "once-alpha").await.err().unwrap();
     assert!(error.to_string().contains("409"));
     assert!(!format!("{error:#}").contains("private"));
-    let rejected = server
-        .identity("bravo")
+    let rejected = Factory::new(server.identity("bravo"))
         .connect_enrolled(grant.clone(), CancellationToken::new())
         .await;
     assert!(matches!(rejected, Err(ConnectionFailure::Credentials)));
     assert!(server.sessions.try_recv().is_err());
-    let factory = id
+    let factory = Factory::new(id.clone())
         .connect_enrolled(grant.clone(), CancellationToken::new())
         .await
         .unwrap();
@@ -96,13 +96,17 @@ async fn enrollment_redeems_once_and_never_retains_or_echoes_unrelated_tokens() 
     drop(server.connected("alpha").await);
     let forged = EnrollmentCredential::new(grant.secret().replace("gateway-key", "other")).unwrap();
     assert!(matches!(
-        id.connect_enrolled(forged, CancellationToken::new()).await,
+        Factory::new(id.clone())
+            .connect_enrolled(forged, CancellationToken::new())
+            .await,
         Err(ConnectionFailure::Credentials)
     ));
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     assert!(matches!(
-        id.connect_enrolled(grant, cancelled).await,
+        Factory::new(id.clone())
+            .connect_enrolled(grant, cancelled)
+            .await,
         Err(ConnectionFailure::Stopped)
     ));
     assert!(server.sessions.try_recv().is_err());
@@ -131,9 +135,40 @@ async fn enrollment_refuses_redirects_wrong_tenants_and_oversized_responses() {
             .await
             .unwrap();
         assert!(matches!(
-            id.connect_enrolled(grant, CancellationToken::new()).await,
+            Factory::new(id.clone())
+                .connect_enrolled(grant, CancellationToken::new())
+                .await,
             Err(ConnectionFailure::Configuration)
         ));
+        assert_eq!(server.attempts.lock().unwrap()[label].len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_cold_credential_close_gets_one_bounded_redial() {
+    let mut server = Connector::new().await;
+    for (label, expected_attempts) in [("cold-once", 2), ("cold-always", 2)] {
+        let id = server.identity(label);
+        let grant = id
+            .enroll("owner-access", &format!("once-{label}"))
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let result = timeout(WAIT, Factory::new(id.clone()).connect_enrolled(grant, CancellationToken::new()))
+            .await
+            .unwrap();
+        if label == "cold-once" {
+            assert_eq!(result.unwrap().account, "12345");
+            drop(server.connected(label).await);
+        } else {
+            assert!(matches!(result, Err(ConnectionFailure::Credentials)));
+            assert!(server.sessions.try_recv().is_err());
+        }
+        assert!(started.elapsed() >= id.dial_delay() + Duration::from_millis(250));
+        let attempts = server.attempts.lock().unwrap();
+        let keys = &attempts[label];
+        assert_eq!(keys.len(), expected_attempts);
+        assert_ne!(keys[0], keys[1]);
     }
 }
 
@@ -146,16 +181,16 @@ async fn two_connector_origins_with_identical_ids_cannot_share_a_binding_or_gran
     let grant = first.enroll("owner-access", "once-gateway").await.unwrap();
     let other = second.enroll("owner-access", "once-gateway").await.unwrap();
     assert!(matches!(
-        second
+        Factory::new(second.clone())
             .connect_enrolled(grant.clone(), CancellationToken::new())
             .await,
         Err(ConnectionFailure::Credentials)
     ));
-    let left = first
+    let left = Factory::new(first)
         .connect_enrolled(grant, CancellationToken::new())
         .await
         .unwrap();
-    let right = second
+    let right = Factory::new(second)
         .connect_enrolled(other, CancellationToken::new())
         .await
         .unwrap();
@@ -298,6 +333,8 @@ async fn queued_replies_must_still_fit_the_reconnected_socket() {
         &identity(),
         "https://connector.example".into(),
         wire::negotiate(&descriptor).unwrap(),
+        std::sync::Arc::new(std::sync::Mutex::new(crate::redial::Dial::new())),
+        1,
     );
     let cancelled = CancellationToken::new();
     cancelled.cancel();
@@ -514,4 +551,122 @@ async fn a_silent_socket_is_probed_and_a_missing_pong_reconnects() {
         timeout(WAIT, peer.next()).await.unwrap(),
         Some(Ok(WsFrame::Ping(_)))
     ));
+}
+
+#[test]
+fn outbound_user_id_comes_only_from_a_verified_private_direct_destination() {
+    let limits = wire::negotiate(&descriptor()).unwrap();
+    let attempt = |kind, chat: &str, thread: Option<&str>| SendAttempt {
+        delivery_id: "delivery".into(),
+        part: 0,
+        attempt: 1,
+        reply_anchor: None,
+        payload: DeliveryPart {
+            room: Room {
+                kind,
+                chat: chat.into(),
+                thread: thread.map(str::to_owned),
+            },
+            body: DeliveryBody::Reply(Message::text("hello")),
+            effect: Default::default(),
+            edit_target: None,
+        },
+        effect: ResolvedEffect {
+            retransmission: false,
+            transport: None,
+            dependencies: vec![],
+            marker: None,
+            recipients: BTreeSet::new(),
+        },
+    };
+    let direct = limits.outbound(&attempt(RoomKind::Direct, "42", None), "12345", "req").unwrap();
+    assert_eq!(direct["action"]["chat_id"], "42");
+    assert_eq!(direct["action"]["metadata"]["user_id"], "42");
+    for (kind, chat, thread) in [
+        (RoomKind::Group, "42", None),
+        (RoomKind::Group, "-100", None),
+        (RoomKind::Direct, "-42", None),
+        (RoomKind::Direct, "42", Some("7")),
+        (RoomKind::Direct, "42:7", None),
+        (RoomKind::Direct, "0", None),
+    ] {
+        assert!(
+            limits
+                .outbound(&attempt(kind, chat, thread), "12345", "req")
+                .is_none(),
+            "{kind:?} {chat} {thread:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn close_frames_keep_their_code_for_reconnect_pacing() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::{
+        Message as WsFrame,
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    };
+    for (code, expected) in [
+        (1000u16, ConnectionFailure::Retryable),
+        (1012, ConnectionFailure::Retryable),
+        (1013, ConnectionFailure::Retryable),
+        (4401, ConnectionFailure::Credentials),
+    ] {
+        let (mut socket, mut peer) = socket_pair().await;
+        peer.send(WsFrame::Close(Some(CloseFrame {
+            code: CloseCode::from(code),
+            reason: "test".into(),
+        })))
+        .await
+        .unwrap();
+        let ended = wire::next_ended(&mut socket).await.unwrap_err();
+        assert_eq!(ended.failure, expected, "{code}");
+        assert_eq!(ended.close, Some(code), "{code}");
+    }
+    let (mut socket, mut peer) = socket_pair().await;
+    peer.send(WsFrame::Close(None)).await.unwrap();
+    let ended = wire::next_ended(&mut socket).await.unwrap_err();
+    assert_eq!(ended.failure, ConnectionFailure::Retryable);
+    assert_eq!(ended.close, None);
+    let (mut socket, mut peer) = socket_pair().await;
+    peer.send(WsFrame::Text("{".into())).await.unwrap();
+    let ended = wire::next_ended(&mut socket).await.unwrap_err();
+    assert_eq!(ended.failure, ConnectionFailure::Configuration);
+    assert_eq!(ended.close, None);
+    assert_eq!(
+        wire::Closed::from(ConnectionFailure::Credentials).close,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_grant_issued_for_another_identity_is_refused_before_dialing() {
+    let mut server = Connector::new().await;
+    let id = server.identity("alpha");
+    let grant = id.enroll("owner-access", "once-alpha").await.unwrap();
+    let mut changed = id.clone();
+    changed.tenant = "other".into();
+    let denied = Factory::new(changed)
+        .connect_enrolled(grant, CancellationToken::new())
+        .await;
+    assert!(matches!(denied, Err(ConnectionFailure::Credentials)));
+    assert!(server.sessions.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn cancellation_during_a_held_handshake_stops_without_a_descriptor() {
+    let mut server = Connector::new().await;
+    let id = server.identity("alpha");
+    let grant = id.enroll("owner-access", "once-alpha").await.unwrap();
+    let hold = Arc::new(Notify::new());
+    server.script("alpha", vec![Step::Hold(hold.clone())]);
+    let cancel = CancellationToken::new();
+    let factory = Factory::new(id);
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { factory.connect_enrolled(grant, stop).await });
+    assert_eq!(server.arrival_id().await, "alpha");
+    cancel.cancel();
+    let result = timeout(WAIT, task).await.unwrap().unwrap();
+    assert!(matches!(result, Err(ConnectionFailure::Stopped)));
+    hold.notify_one();
 }
