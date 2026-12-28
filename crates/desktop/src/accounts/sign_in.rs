@@ -166,7 +166,7 @@ pub(super) fn progress(app: &mut Mercury, generation: u64, progress: Progress) -
                 stop(&mut state.attempt);
             }
             Outcome::Cancelled => stop(&mut state.attempt),
-            Outcome::Failed(code) => attempt.error = Some(stopped(attempt.provider, code)),
+            Outcome::Failed { code, message } => attempt.error = Some(message.unwrap_or_else(|| stopped(attempt.provider, code))),
             Outcome::Unconfirmed => attempt.error = Some(crate::tr_format!(
                 "The {} CLI finished but no account was saved. Try again.",
                 "{} CLI 已结束，但没有保存任何账户。请重试。",
