@@ -329,6 +329,25 @@ impl Ingress {
         Ok(false)
     }
 
+    fn route_preparation(
+        &self,
+        policy: &AccessPolicy,
+        event: &InboundEvent,
+        purpose: &PreparationPurpose,
+    ) -> Result<Result<store::Route, Disposition>, GatewayError> {
+        if matches!(purpose, PreparationPurpose::Media)
+            && !event.mentioned
+            && policy.room_policy(&event.room).is_some_and(|room| {
+                room.mention_required && !room.spoken_addressing.is_empty()
+            })
+        {
+            let mut addressed = event.clone();
+            addressed.mentioned = true;
+            return self.route_candidate(policy, &addressed, true);
+        }
+        self.route_candidate(policy, event, true)
+    }
+
     fn allows_preparation(
         &self,
         state: &State,

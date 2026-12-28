@@ -678,17 +678,12 @@ impl Ingress {
             .spoken_addressed(&self.connection, source, state.revision))
     }
 
-    pub async fn spoken_addressing_required(&self, room: &Room) -> Result<bool, GatewayError> {
-        let scope = self.clone();
-        let room = room.clone();
-        blocking(move || {
-            scope.checked(true, |state| {
-                Ok(state.policy.room_policy(&room).is_some_and(|policy| {
-                    policy.mention_required && !policy.spoken_addressing.is_empty()
-                }))
-            })
+    pub fn spoken_addressing_required(&self, room: &Room) -> Result<bool, GatewayError> {
+        self.checked(true, |state| {
+            Ok(state.policy.room_policy(room).is_some_and(|policy| {
+                policy.mention_required && !policy.spoken_addressing.is_empty()
+            }))
         })
-        .await
     }
 
     fn media_allowed(

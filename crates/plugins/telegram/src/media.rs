@@ -297,7 +297,7 @@ async fn hydrate(
         CLOUD_DOWNLOAD
     };
     let mut budget = MAX_ADAPTER_INPUT_BYTES;
-    if !item.event.mentioned && ingress.spoken_addressing_required(&item.event.room).await? {
+    if !item.event.mentioned && ingress.spoken_addressing_required(&item.event.room)? {
         let mut addressed = false;
         for file in &files {
             if file.voice && file.size.is_some() {
