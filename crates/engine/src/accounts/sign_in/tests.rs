@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 const PROVIDER: &str = "test-cli";
+const TOKEN_BODY: &str = "abcdefghijklmnopqrstuvwxyz123456";
 
 fn exe() -> &'static str {
     static PATH: OnceLock<String> = OnceLock::new();
@@ -56,7 +57,7 @@ fn fake_cli() {
             std::process::exit(3)
         }
         "fail-secret" => {
-            println!("token sk-abcdefghijklmnopqrstuvwxyz123456");
+            println!("token sk-{TOKEN_BODY}");
             std::process::exit(3)
         }
         "confirm" => {
@@ -283,7 +284,7 @@ async fn a_failed_clis_last_line_is_redacted() {
     mode(root.path(), "fail-secret");
     let mut sign_in = start(root.path()).await;
     let Outcome::Failed { message: Some(message), .. } = outcome(&mut sign_in).await else { panic!("failed with a message") };
-    assert!(message.contains("[REDACTED]") && !message.contains("abcdefghijklmnopqrstuvwxyz123456"), "{message}");
+    assert!(message.contains("[REDACTED]") && !message.contains(TOKEN_BODY), "{message}");
 }
 
 #[tokio::test]
