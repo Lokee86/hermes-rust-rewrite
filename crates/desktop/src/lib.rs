@@ -1363,6 +1363,24 @@ impl Mercury {
         }
     }
 
+    /// A key the command palette owns while it is open: its own toggle, then its list handler.
+    fn palette_key(&mut self, event: &keyboard::Event, status: iced::event::Status, action: Option<shortcuts::Action>) -> Option<Task<Message>> {
+        if !self.commands.is_open() { return None; }
+        if action == Some(shortcuts::Action::Palette) { return Some(self.update(Message::OpenCommands)); }
+        if status == iced::event::Status::Ignored && let Some(message) = commands::key_message(event) {
+            return Some(self.update(Message::Commands(message)));
+        }
+        Some(Task::none())
+    }
+    /// Zoom in, zoom out or reset the UI scale from a keyboard shortcut.
+    fn zoom_shortcut(&mut self, action: shortcuts::Action) -> Task<Message> {
+        let zoom = match action {
+            shortcuts::Action::ZoomIn => appearance::Action::Zoom(true),
+            shortcuts::Action::ZoomOut => appearance::Action::Zoom(false),
+            _ => appearance::Action::ZoomReset,
+        };
+        self.update(Message::Appearance(zoom))
+    }
     fn dispatch_keyboard(&mut self, event: keyboard::Event, status: iced::event::Status, window: iced::window::Id) -> Task<Message> {
         self.modifiers = match &event { keyboard::Event::KeyPressed { modifiers, .. } | keyboard::Event::KeyReleased { modifiers, .. } | keyboard::Event::ModifiersChanged(modifiers) => *modifiers };
         if self.shortcuts.is_capturing() { return self.shortcuts.update(shortcuts::Message::Capture(event)).map(Message::Shortcuts); }
@@ -1375,13 +1393,7 @@ impl Mercury {
         if let Some(task)=reasoning::keyboard(self,&event).or_else(||self.settings_tab(&event,status,window)){return task;}
         if self.models.picker && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.close_model_picker(); }
         let action = self.shortcuts.bindings().action_for_event(&event, status == iced::event::Status::Captured);
-        if self.commands.is_open() {
-            if action == Some(shortcuts::Action::Palette) { return self.update(Message::OpenCommands); }
-            if status == iced::event::Status::Ignored && let Some(message) = commands::key_message(&event) {
-                return self.update(Message::Commands(message));
-            }
-            return Task::none();
-        }
+        if let Some(task) = self.palette_key(&event, status, action) { return task; }
         if let Some(action) = action {
             use shortcuts::Action;
             return match action {
@@ -1405,6 +1417,7 @@ impl Mercury {
                 Action::ToggleStatusbar=>self.update(Message::Statusbar(statusbar::Action::ToggleVisible)),
                 Action::Hud=>self.update(Message::Hud(hud::Action::Toggle)),
             Action::FlipPanes => self.update(Message::FlipPanes),
+                Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => self.zoom_shortcut(action),
                 Action::OpenFolder => self.palette_command(commands::Command::OpenFolder),
                 Action::PinSession => self.current.as_ref().map(|current| current.id.clone()).map(|id| self.update(Message::TogglePin(id))).unwrap_or_else(Task::none),
                 Action::ArchiveSession | Action::UndoArchive => archive_undo::shortcut(self, action),

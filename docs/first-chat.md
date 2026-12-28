@@ -168,6 +168,9 @@ When a turn reaches a tool requiring approval, Mercury shows **Approval required
 | Open a new session | Ctrl+N | Command+N |
 | Open the model picker | Ctrl+Shift+M | Command+Shift+M |
 | Open the command palette | Ctrl+K or Ctrl+P | Command+K or Command+P |
+| Zoom in | Ctrl+= | Command+= |
+| Zoom out | Ctrl+- | Command+- |
+| Reset zoom | Ctrl+0 | Command+0 |
 
 To attach a file from a chat, open the command palette, type **Attach file**, and press Enter. Choose a file in the system dialog or press Esc to cancel. Your draft stays in the composer.
 
@@ -180,6 +183,8 @@ In the palette, type **Routines** or **Star map** and press Enter to open that p
 When the terminal pane is open beside chat, click the pane you want to type in. A focused terminal also accepts text committed by an input method.
 
 To send a separate prompt while keeping an unfinished draft, open **Quick Entry**, choose **Current chat**, and send. The draft text and its attachments stay in the main composer.
+
+Zoom in, Zoom out and Reset zoom change **Settings → Appearance → UI Scale** by one offered step and stop at both ends. On a keyboard where `+` shares the `=` key, Ctrl+Shift+= and Command+Shift+= also zoom in. These shortcuts keep working while the composer has focus.
 
 Open **Settings → Keyboard Shortcuts** to view or customize the available bindings. A keyboard layout or an existing custom binding can change what the app displays.
 
