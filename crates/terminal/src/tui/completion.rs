@@ -148,6 +148,30 @@ impl PromptHistory {
     }
 }
 
+fn inline(name: &str, description: &str, width: usize) -> bool {
+    use unicode_width::UnicodeWidthStr;
+    width >= 54 && (name.width() + 1).max(18) + 2 + description.width() <= width
+}
+
+fn preview(name: &str, description: &str, width: usize, available: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    if available == 0 || inline(name, description, width) {
+        return Vec::new();
+    }
+    let text = if name.width() + 1 > width {
+        format!("{name}  {description}")
+    } else {
+        description.to_owned()
+    };
+    let mut rows = super::view::word_rows(&text, width);
+    let limit = available.min(4);
+    if rows.len() > limit {
+        rows.truncate(limit);
+        rows[limit - 1] = crate::banner::short(&format!("{}…", rows[limit - 1]), width);
+    }
+    rows
+}
+
 pub(super) fn draw(
     frame: &mut ratatui::Frame,
     area: ratatui::layout::Rect,
@@ -165,20 +189,24 @@ pub(super) fn draw(
     if app.editor.cursor != app.editor.text.len() {
         return;
     }
-    let height = (rows.len().min(7) as u16 + 2).min(area.y);
-    if height < 3 {
+    let width = area.width.saturating_sub(2) as usize;
+    let (name, description) = &rows[app.completion.selected];
+    let detail = preview(name, description, width, area.y.saturating_sub(3) as usize);
+    let count = rows
+        .len()
+        .min(7)
+        .min((area.y.saturating_sub(2) as usize).saturating_sub(detail.len()));
+    if count == 0 {
         return;
     }
+    let height = (count + detail.len() + 2) as u16;
     let popup = ratatui::layout::Rect::new(area.x, area.y - height, area.width, height);
-    let first = app
-        .completion
-        .selected
-        .saturating_sub(height.saturating_sub(3) as usize);
-    let lines: Vec<_> = rows
+    let first = app.completion.selected.saturating_sub(count - 1);
+    let mut lines: Vec<_> = rows
         .into_iter()
         .enumerate()
         .skip(first)
-        .take(height.saturating_sub(2) as usize)
+        .take(count)
         .map(|(index, (name, description))| {
             let style = if index == app.completion.selected {
                 Style::default()
@@ -188,19 +216,40 @@ pub(super) fn draw(
             } else {
                 Style::default().fg(Color::Rgb(210, 210, 210))
             };
-            Line::from(vec![
-                Span::styled(format!(" {name:<18} "), style),
-                Span::styled(description, style),
-            ])
+            let label = crate::banner::short(&format!(" {name}"), width);
+            let used = unicode_width::UnicodeWidthStr::width(label.as_str());
+            let column = used.max(18) + 2;
+            let mut spans = vec![Span::styled(label, style)];
+            if inline(&name, &description, width) {
+                spans.push(Span::styled(" ".repeat(column - used), style));
+                spans.push(Span::styled(
+                    crate::banner::short(&description, width - column),
+                    style,
+                ));
+            }
+            Line::from(spans)
         })
         .collect();
+    lines.extend(
+        detail
+            .into_iter()
+            .map(|text| Line::styled(text, super::view::INK)),
+    );
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(lines)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" Commands · ↑↓ select · Tab/Enter complete · Esc close "),
+                    .title(super::view::hint(
+                        width as u16,
+                        &[
+                            " Commands · ↑↓ select · Tab/Enter complete · Esc close ",
+                            " Commands · Tab complete · Esc close ",
+                            " Commands · Esc close ",
+                            " Commands ",
+                        ],
+                    )),
             )
             .style(Style::default().bg(Color::Rgb(20, 20, 20))),
         popup,

@@ -120,6 +120,11 @@ fn handle_event(
             _ => {}
         },
         Event::Mouse(mouse) if !app.help => match mouse.kind {
+            MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                if app.messages.is_empty() && app.editor.text.is_empty() =>
+            {
+                app.sections.toggle_at(mouse.row)
+            }
             MouseEventKind::ScrollUp => app.scroll_up(3),
             MouseEventKind::ScrollDown => app.scroll_down(3),
             _ => {}
@@ -127,6 +132,21 @@ fn handle_event(
         _ => {}
     }
     Ok(false)
+}
+
+fn navigate_help(key: KeyCode, app: &mut App) {
+    match key {
+        KeyCode::Down => app.help_scroll = app.help_scroll.saturating_add(1),
+        KeyCode::Up => app.help_scroll = app.help_scroll.saturating_sub(1),
+        KeyCode::PageDown => app.help_scroll = app.help_scroll.saturating_add(3),
+        KeyCode::PageUp => app.help_scroll = app.help_scroll.saturating_sub(3),
+        KeyCode::End => app.help_scroll = usize::MAX,
+        KeyCode::Home => app.help_scroll = 0,
+        _ => {
+            app.help = false;
+            app.help_scroll = 0;
+        }
+    }
 }
 
 fn handle_key(
@@ -139,7 +159,7 @@ fn handle_key(
         return control_key(key.code, app, commands);
     }
     if app.help {
-        app.help = false;
+        navigate_help(key.code, app);
         return false;
     }
     if key.code == KeyCode::F(2) {
@@ -154,6 +174,19 @@ fn handle_key(
     if app.requests.open {
         request_key(key, app, commands);
         return false;
+    }
+    if app.messages.is_empty() {
+        match key.code {
+            KeyCode::F(4) => {
+                app.sections.tools_closed = !app.sections.tools_closed;
+                return false;
+            }
+            KeyCode::F(5) => {
+                app.sections.skills_open = !app.sections.skills_open;
+                return false;
+            }
+            _ => {}
+        }
     }
     if control {
         return control_key(key.code, app, commands);

@@ -127,7 +127,8 @@ Run `mercury-cli chat` in an interactive terminal for line-by-line input. Type `
 | Ctrl+End | Follow new output |
 | Esc or Ctrl+C during a reply | Request cancellation |
 | Ctrl+N | Start a new conversation |
-| F1 or `/help` | Open keyboard help |
+| F1 or `/help` | Open keyboard help. Use the arrow keys to scroll on small screens. |
+| F4 / F5 | Expand or collapse tools / skills on the welcome screen. You can also click either heading. |
 | F2 | Reopen or hide pending requests |
 | F3 | Move to the next request |
 | Ctrl+S | Send a clarification answer |

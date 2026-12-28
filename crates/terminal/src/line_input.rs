@@ -249,26 +249,43 @@ impl Display {
         Ok(())
     }
 
+    fn status_label(&self, width: usize) -> String {
+        if !self.prefs.footer || self.prefs.verbose == "off" || self.status.is_empty() {
+            return crate::banner::short(&self.context, width);
+        }
+        let full = format!("{} · {}", self.context, self.status);
+        if full.width() <= width {
+            return full;
+        }
+        let status = match self.status.as_str() {
+            "Connected to Mercury" => "Connected",
+            value => value,
+        };
+        let context = self
+            .context
+            .strip_prefix("default · ")
+            .unwrap_or(&self.context);
+        let compact = format!("{context} · {status}");
+        if compact.width() <= width {
+            return compact;
+        }
+        crate::banner::short(status, width)
+    }
+
     fn draw(&mut self, out: &mut impl Write) -> io::Result<()> {
         let columns = crossterm::terminal::size().map_or(80, |(width, _)| width.max(4)) as usize;
+        self.overlay = 1;
         if !self.pending.is_empty() {
-            write!(
-                out,
-                "{}\r\n",
-                clip(&visible(&self.pending), columns.saturating_sub(1))
-            )?;
-            self.overlay = 2;
-        } else {
-            self.overlay = 1;
+            let width = columns.saturating_sub(1);
+            let tail = flush_wrapped(&mut self.pending, width, out)?;
+            if !tail.is_empty() {
+                write!(out, "{tail}\r\n")?;
+                self.overlay += 1;
+            }
         }
         let bar = self.prefs.statusbar != "off" && !self.context.is_empty();
         let bottom = bar && self.prefs.statusbar == "bottom";
-        let mut label = self.context.clone();
-        if self.prefs.footer && self.prefs.verbose != "off" && !self.status.is_empty() {
-            label.push_str(" · ");
-            label.push_str(&self.status);
-        }
-        let label = clip(&label, columns.saturating_sub(1));
+        let label = self.status_label(columns.saturating_sub(1));
         if bar && !bottom {
             write!(out, "{label}\r\n")?;
             self.overlay += 1;
@@ -565,6 +582,28 @@ fn visible(text: &str) -> String {
     text.replace('\n', "↵").replace('\t', "    ")
 }
 
+/// Commit complete rows to scrollback. Keep only the unfinished tail in
+/// the editable overlay, so a long response never freezes at its first row.
+fn flush_wrapped(pending: &mut String, width: usize, out: &mut impl Write) -> io::Result<String> {
+    let mut row = String::new();
+    let mut cells = 0;
+    let mut consumed = 0;
+    for (offset, part) in pending.grapheme_indices(true) {
+        let part = if part == "\t" { "    " } else { part };
+        let size = part.width();
+        if cells > 0 && cells + size > width {
+            write!(out, "{row}\r\n")?;
+            row.clear();
+            cells = 0;
+            consumed = offset;
+        }
+        row.push_str(part);
+        cells += size;
+    }
+    pending.drain(..consumed);
+    Ok(row)
+}
+
 fn clip(text: &str, width: usize) -> String {
     let mut used = 0;
     text.graphemes(true)
@@ -587,6 +626,35 @@ mod tests {
     use super::*;
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn status_shortens_context_before_connection_state() {
+        let state = Display {
+            context: "default · fixture-model".into(),
+            status: "Connected to Mercury".into(),
+            ..Default::default()
+        };
+        assert_eq!(state.status_label(43), "fixture-model · Connected");
+        assert_eq!(state.status_label(12), "Connected");
+        assert_eq!(
+            state.status_label(80),
+            "default · fixture-model · Connected to Mercury"
+        );
+    }
+
+    #[test]
+    fn streamed_lines_wrap_whole_clusters_without_reprinting_old_text() {
+        let mut out = Vec::new();
+        let mut pending = String::from("a界b👩‍💻e\u{301}");
+        assert_eq!(
+            flush_wrapped(&mut pending, 4, &mut out).unwrap(),
+            "👩‍💻e\u{301}"
+        );
+        assert_eq!(pending, "👩‍💻e\u{301}");
+        pending.push_str("abc");
+        assert_eq!(flush_wrapped(&mut pending, 4, &mut out).unwrap(), "bc");
+        assert_eq!(String::from_utf8(out).unwrap(), "a界b\r\n👩‍💻e\u{301}a\r\n");
     }
 
     #[test]

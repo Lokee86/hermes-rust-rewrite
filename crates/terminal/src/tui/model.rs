@@ -13,6 +13,7 @@ pub(super) struct Message {
 }
 
 pub(super) struct App {
+    pub sections: crate::banner::Sections,
     pub intro: crate::banner::Info,
     pub display: Display,
     pub profile: String,
@@ -26,6 +27,7 @@ pub(super) struct App {
     pub connected: bool,
     pub status: String,
     pub help: bool,
+    pub help_scroll: usize,
     pub update: bool,
     pub tick: usize,
     pub scroll: usize,
@@ -39,6 +41,7 @@ pub(super) struct App {
 impl App {
     pub fn new(profile: &str, session: Option<&str>) -> Self {
         Self {
+            sections: Default::default(),
             intro: Default::default(),
             display: Display::default(),
             profile: clean(profile),
@@ -52,6 +55,7 @@ impl App {
             connected: true,
             status: "Connecting…".into(),
             help: false,
+            help_scroll: 0,
             update: false,
             tick: 0,
             scroll: 0,

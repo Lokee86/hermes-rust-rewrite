@@ -608,3 +608,51 @@ fn fully_typed_model_command_is_forwarded_even_with_completion_visible() {
     handle_event(key(KeyCode::Enter, KeyModifiers::NONE), &mut app, &tx).unwrap();
     assert_eq!(rx.try_recv().unwrap(), Command::Slash("/model".into()));
 }
+
+#[test]
+fn welcome_sections_toggle_and_reflow_without_losing_draft() {
+    let mut app = App::new("default", None);
+    let (sender, mut rx) = mpsc::unbounded_channel();
+    let start = screen(&mut app, 106, 29);
+    assert!(start.contains("▾ Available Tools") && start.contains("▸ Available Skills"));
+    app.editor.insert("unfinished");
+    handle_event(key(KeyCode::F(5), KeyModifiers::NONE), &mut app, &sender).unwrap();
+    let small = screen(&mut app, 74, 23);
+    assert!(small.contains("▾ Available Skills") && small.contains("unfinished"));
+    assert!(!small.contains("⣿"));
+    let row = app.sections.tools_row.unwrap();
+    app.sections.toggle_at(row);
+    assert!(screen(&mut app, 106, 29).contains("▸ Available Tools"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn help_stays_reachable_in_a_short_terminal() {
+    let mut app = App::new("default", None);
+    let (sender, _) = mpsc::unbounded_channel();
+    app.help = true;
+    let screen_start = screen(&mut app, 36, 11);
+    assert!(screen_start.contains("Enter") && screen_start.contains("scroll"));
+    handle_event(key(KeyCode::End, KeyModifiers::NONE), &mut app, &sender).unwrap();
+    assert!(screen(&mut app, 36, 11).contains("Esc to close"));
+    handle_event(key(KeyCode::Esc, KeyModifiers::NONE), &mut app, &sender).unwrap();
+    assert!(!app.help && app.help_scroll == 0);
+}
+
+#[test]
+fn narrow_picker_wraps_the_current_description_without_losing_commands() {
+    let mut app = App::new("default", None);
+    app.receive(Event::Commands(vec![crate::bridge::SlashCommand {
+        name: "/demo".into(),
+        description: "Read the active conversation and display all available messages".into(),
+    }]));
+    app.editor.insert("/demo");
+    let text = screen(&mut app, 44, 17);
+    assert!(
+        text.contains("/demo")
+            && text.contains("Read the active conversation")
+            && text.contains("all available messages"),
+        "{text}"
+    );
+    assert!(!text.contains("conver…"));
+}

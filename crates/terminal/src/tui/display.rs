@@ -47,10 +47,13 @@ impl Display {
                 if cell.bg == super::view::PANEL || cell.bg == Color::Rgb(16, 16, 20) {
                     cell.bg = Color::Rgb(248, 248, 248);
                 }
+                if cell.fg == crate::banner::ACCENT {
+                    cell.fg = self.accent();
+                }
                 if cell.fg == super::view::INK {
                     cell.fg = Color::Rgb(25, 25, 30);
                 }
-                if cell.fg == super::view::MUTED {
+                if cell.fg == super::view::MUTED || cell.fg == crate::banner::MUTED {
                     cell.fg = Color::Rgb(80, 80, 90);
                 }
             }

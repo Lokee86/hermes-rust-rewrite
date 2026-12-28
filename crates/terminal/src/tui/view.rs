@@ -33,13 +33,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         );
         return;
     }
-    let width = area.width.min(112);
-    let area = Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y,
-        width,
-        area.height,
-    );
+    let area = area.inner(ratatui::layout::Margin::new(u16::from(area.width > 32), 0));
     let editor_width = area.width.saturating_sub(4).max(1);
     let (draft, cursor) = wrap(
         &app.editor.text,
@@ -80,7 +74,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         super::request_view::draw(frame, area, app);
     }
     if app.help {
-        help(frame, area);
+        help(frame, area, app);
     }
     app.display.apply(frame.buffer_mut());
 }
@@ -92,7 +86,10 @@ fn header(frame: &mut Frame, area: Rect, app: &App) {
             app.profile,
             app.session.as_deref().unwrap_or("New conversation")
         );
-        frame.render_widget(Paragraph::new(label).style(Style::default().fg(GOLD)), area);
+        frame.render_widget(
+            Paragraph::new(short(&label, area.width as usize)).style(Style::default().fg(GOLD)),
+            area,
+        );
     }
 }
 
@@ -162,32 +159,38 @@ fn transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(visible), area);
 }
 
-fn welcome(frame: &mut Frame, area: Rect, app: &App) {
-    let palette = [GOLD, Color::Rgb(255, 191, 0), BORDER, MUTED, INK];
-    let rows = crate::banner::rows(
+fn welcome(frame: &mut Frame, area: Rect, app: &mut App) {
+    let lines = crate::banner::screen(
         &app.intro,
         &app.profile,
         app.session.as_deref(),
         area.width as usize,
         area.height as usize,
+        &mut app.sections,
     );
-    let lines: Vec<_> = rows
+    for row in [&mut app.sections.tools_row, &mut app.sections.skills_row]
         .into_iter()
-        .map(|(tone, text)| Line::styled(text, Style::default().fg(palette[tone])))
-        .collect();
+        .flatten()
+    {
+        *row += area.y;
+    }
     frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn status(frame: &mut Frame, area: Rect, app: &App) {
     if !app.requests.items.is_empty() && !app.requests.open {
-        frame.render_widget(
-            Paragraph::new(format!(
-                " ! {} pending request(s) · F2 to review",
-                app.requests.items.len()
-            ))
-            .style(Style::default().fg(GOLD)),
-            area,
-        );
+        let count = app.requests.items.len();
+        let options = [
+            format!(" ! {count} pending request(s) · F2 to review"),
+            format!(" ! {count} pending · F2"),
+            " ! F2".to_owned(),
+        ];
+        let hint = options
+            .iter()
+            .find(|label| label.width() <= area.width as usize)
+            .map(String::as_str)
+            .unwrap_or("!");
+        frame.render_widget(Paragraph::new(hint).style(Style::default().fg(GOLD)), area);
         return;
     }
     let icon = if app.busy {
@@ -238,7 +241,16 @@ fn composer(frame: &mut Frame, area: Rect, app: &App, draft: Vec<String>, cursor
         .collect();
     if app.editor.text.is_empty() {
         frame.render_widget(
-            Paragraph::new("Type a message or / for commands").style(Style::default().fg(MUTED)),
+            Paragraph::new(hint(
+                inner.width,
+                &[
+                    "Type a message or / for commands",
+                    "Message or /",
+                    "Message",
+                    "…",
+                ],
+            ))
+            .style(Style::default().fg(MUTED)),
             inner,
         );
     } else {
@@ -252,18 +264,29 @@ fn composer(frame: &mut Frame, area: Rect, app: &App, draft: Vec<String>, cursor
     }
 }
 
+pub(super) fn hint<'a>(width: u16, choices: &[&'a str]) -> &'a str {
+    choices
+        .iter()
+        .copied()
+        .find(|text| text.width() <= width as usize)
+        .unwrap_or_default()
+}
+
 fn footer(frame: &mut Frame, area: Rect) {
-    let text = if area.width >= 78 {
-        " / commands   Alt+Enter newline   Esc cancel   F1 for help   Ctrl+Q quit"
-    } else if area.width >= 48 {
-        " Enter send · Alt+Enter newline · F1 help · Ctrl+Q quit"
-    } else {
-        " Enter send · F1 help · Ctrl+Q quit"
-    };
+    let text = hint(
+        area.width,
+        &[
+            " / commands   Alt+Enter newline   Esc cancel   F1 for help   Ctrl+Q quit",
+            " Enter send · Alt+Enter newline · F1 help · Ctrl+Q quit",
+            " Enter send · F1 help · Ctrl+Q quit",
+            " F1 help · Ctrl+Q quit",
+            " F1 help",
+        ],
+    );
     frame.render_widget(Paragraph::new(text).style(Style::default().fg(MUTED)), area);
 }
 
-fn help(frame: &mut Frame, area: Rect) {
+fn help(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = area.width.min(62);
     let height = area.height.min(22);
     let modal = Rect::new(
@@ -278,7 +301,10 @@ fn help(frame: &mut Frame, area: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(GOLD))
         .style(Style::default().bg(PANEL).fg(INK))
-        .title(" Mercury · keyboard guide ");
+        .title(hint(
+            width.saturating_sub(2),
+            &[" Mercury · keyboard guide ", " Keyboard guide ", " Help "],
+        ));
     let lines = [
         "Enter            Send message",
         "Alt+Enter        New line (also Ctrl+J)",
@@ -295,31 +321,57 @@ fn help(frame: &mut Frame, area: Rect) {
         "F1 or /help      Open this guide",
         "F2               Review pending requests",
         "F3               Next request in review",
+        "F4 / F5          Toggle welcome tools / skills",
         "Ctrl+Q           Quit Mercury",
         "Ctrl+C           Quit when idle",
         "",
-        "Press any key to close",
+        "Esc to close",
     ];
-    frame.render_widget(Paragraph::new(lines.join("\n")).block(block), modal);
+    let inner = block.inner(modal);
+    let display: Vec<_> = lines
+        .into_iter()
+        .flat_map(|line| word_rows(line, inner.width as usize))
+        .collect();
+    let max = display.len().saturating_sub(inner.height as usize);
+    app.help_scroll = app.help_scroll.min(max);
+    let block = if max > 0 {
+        block.title_bottom(hint(
+            inner.width,
+            &[" ↑↓ scroll · Esc close ", " ↑↓ · Esc ", " ↑↓ "],
+        ))
+    } else {
+        block
+    };
+    frame.render_widget(
+        Paragraph::new(display.join("\n"))
+            .scroll((app.help_scroll as u16, 0))
+            .block(block),
+        modal,
+    );
+}
+
+pub(super) fn word_rows(line: &str, width: usize) -> Vec<String> {
+    if line.width() <= width {
+        return vec![line.to_owned()];
+    }
+    let mut rows = Vec::new();
+    let mut current = String::new();
+    for word in line.split_whitespace() {
+        if !current.is_empty() && current.width() + 1 + word.width() > width {
+            rows.extend(wrap(&current, width, None).0);
+            current.clear();
+        }
+        if !current.is_empty() {
+            current.push(' ')
+        }
+        current.push_str(word);
+    }
+    rows.extend(wrap(&current, width, None).0);
+    rows
 }
 
 fn short(text: &str, width: usize) -> String {
-    let text = text.replace('\n', " ");
-    let text = text.as_str();
-    if UnicodeWidthStr::width(text) <= width {
-        return text.into();
-    }
-    let mut output = String::new();
-    for grapheme in text.graphemes(true) {
-        if UnicodeWidthStr::width(output.as_str()) + UnicodeWidthStr::width(grapheme) >= width {
-            break;
-        }
-        output.push_str(grapheme);
-    }
-    if width > 0 {
-        output.push('…');
-    }
-    output
+    crate::banner::short(&text.replace('\n', " "), width)
 }
 
 /// Shared wrapping keeps the composer cursor aligned with wide glyphs and emoji.
