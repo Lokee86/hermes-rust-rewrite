@@ -1421,6 +1421,8 @@ impl Mercury {
                 Action::Files => self.update(Message::Navigate(Screen::Files)),
                 Action::Terminal => self.update(Message::Navigate(Screen::Terminal)),
                 Action::NewTerminal => self.palette_command(commands::Command::NewTerminal),
+                Action::ApprovePending => self.answer_pending_approval(true),
+                Action::DenyPending => self.answer_pending_approval(false),
                 Action::ToggleStatusbar=>self.update(Message::Statusbar(statusbar::Action::ToggleVisible)),
                 Action::Hud=>self.update(Message::Hud(hud::Action::Toggle)),
             Action::FlipPanes => self.update(Message::FlipPanes),

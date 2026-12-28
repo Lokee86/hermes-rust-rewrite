@@ -471,6 +471,17 @@ impl crate::Mercury {
             allow,
         ))
     }
+
+    pub(super) fn answer_pending_approval(&mut self, allow: bool) -> Task<crate::Message> {
+        let Some(review) = PendingReview::capture(self) else {
+            return Task::none();
+        };
+        self.update(crate::Message::Approve(
+            review.call.id,
+            review.generation,
+            allow,
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -975,6 +986,18 @@ mod tests {
         assert!(app.commands.review.is_none());
         assert!(iced_runtime::task::into_stream(app.answer_palette_review(false)).is_none());
         assert_eq!(app.composer.text(), "Draft to keep");
+
+        // The direct shortcuts use the same single-card identity check.
+        app.approvals.clear();
+        assert!(iced_runtime::task::into_stream(app.answer_pending_approval(true)).is_none());
+        app.approvals.push(approval());
+        assert!(iced_runtime::task::into_stream(app.answer_pending_approval(true)).is_some());
+        app.approvals.push(approval());
+        assert!(iced_runtime::task::into_stream(app.answer_pending_approval(false)).is_none());
+        app.approvals.pop();
+        app.screen = Screen::Provider;
+        assert!(iced_runtime::task::into_stream(app.answer_pending_approval(true)).is_none());
+        app.screen = Screen::Chat;
         window.dispatch(AppMessage::Close);
         drop(window);
         gateway.shutdown().await.unwrap();

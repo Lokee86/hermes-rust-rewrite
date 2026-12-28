@@ -24,6 +24,8 @@ use tempfile::NamedTempFile;
 pub enum Action {
     FocusComposer,
     Models,
+    ApprovePending,
+    DenyPending,
     NewTab, NextSession, PreviousSession, CloseTab, ReopenTab,
     NewSession,
     SearchSessions,
@@ -49,6 +51,7 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Category {
     Composer,
+    Approval,
     Session,
     Navigation,
     View,
@@ -57,6 +60,7 @@ impl Category {
     fn label(self) -> &'static str {
         match self {
             Self::Composer => tr("Composer"),
+            Self::Approval => tr("Approval"),
             Self::Session => tr("Session"),
             Self::Navigation => tr("Navigation"),
             Self::View => tr("View"),
@@ -96,6 +100,20 @@ const ACTIONS: &[Spec] = &[
         "Open model picker",
         Composer,
         &["mod+shift+m"]
+    ),
+    spec!(
+        ApprovePending,
+        "approval.allow",
+        "Allow pending tool call",
+        Approval,
+        &["mod+alt+enter"]
+    ),
+    spec!(
+        DenyPending,
+        "approval.deny",
+        "Deny pending tool call",
+        Approval,
+        &["mod+alt+backspace"]
     ),
     spec!(NewTab,"session.newTab","New tab",Session,&["mod+t"]),
     spec!(NextSession,"session.next","Next session tab",Session,&["ctrl+tab","ctrl+pagedown"]),
@@ -363,6 +381,8 @@ impl State {
             (Command::Artifacts, Action::Artifacts),
             (Command::OpenFolder, Action::OpenFolder),
             (Command::Models, Action::Models),
+            (Command::Decide(true), Action::ApprovePending),
+            (Command::Decide(false), Action::DenyPending),
             (Command::ToggleSidebar, Action::Sidebar),
             (Command::ToggleStatusbar, Action::ToggleStatusbar),
             (Command::ToggleHud, Action::Hud),
@@ -800,6 +820,7 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
     }
     for category in [
         Category::Composer,
+        Category::Approval,
         Category::Session,
         Category::Navigation,
         Category::View,
@@ -1134,4 +1155,30 @@ fn zoom_shortcuts_step_the_ui_scale_and_stop_at_both_ends() {
         let _ = app.dispatch_keyboard(f8, iced::event::Status::Ignored, window);
         assert!(app.hud.on, "the same key outside a text field keeps its shortcut");
     });
+}
+
+#[cfg(test)]
+#[test]
+fn approval_shortcuts_are_listed_and_keep_composer_bindings_free() {
+    use iced::keyboard::{Key, Location, Modifiers, key::{Code, Named, Physical}};
+    let press = |named: Named, code: Code, modifiers: Modifiers| keyboard::Event::KeyPressed {
+        key: Key::Named(named),
+        modified_key: Key::Named(named),
+        physical_key: Physical::Code(code),
+        location: Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    };
+    let bindings = Bindings::default();
+    let approve = press(Named::Enter, Code::Enter, Modifiers::COMMAND | Modifiers::ALT);
+    let deny = press(Named::Backspace, Code::Backspace, Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(bindings.action_for_event(&approve, true), Some(Action::ApprovePending));
+    assert_eq!(bindings.action_for_event(&deny, true), Some(Action::DenyPending));
+    for action in [Action::ApprovePending, Action::DenyPending] {
+        assert!(ACTIONS.iter().any(|spec| spec.action == action && spec.category == Category::Approval));
+    }
+    // The composer keeps its own queue and resume chords.
+    assert_eq!(bindings.action_for_event(&press(Named::Enter, Code::Enter, Modifiers::COMMAND), true), None);
+    assert_eq!(bindings.action_for_event(&press(Named::Enter, Code::Enter, Modifiers::COMMAND | Modifiers::SHIFT), true), None);
 }
