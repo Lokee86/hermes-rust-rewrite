@@ -445,7 +445,7 @@ enum PinSlot { Before(String), End }
 #[derive(Clone)]
 enum Message {
     Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), WindowFrame(window_frame::Action), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalBackground(shell_art::Ground), PortalArtwork(shell_art::Artwork), PortalLayout { classic: bool }, ColorPicker(color_picker::Action), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), #[cfg(feature = "portal-billing")] Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action), UsageFrames(usage_frames::Action), BotScreen(bot_screen::Action),
-    Edit(text_editor::Action), Send, Stop,
+    Edit(text_editor::Action), Send, Stop, RetryConnection,
     GatewayListing(chat_view::listing::Event),
     MachineChats(chat_view::machines::Event),
     ApprovalResult(chat_view::approval_mode::Reply),
@@ -526,7 +526,7 @@ impl fmt::Debug for Message {
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
             Self::SystemTheme(_) => "SystemTheme", Self::SystemThemePoll => "SystemThemePoll", Self::ToggleSidebar => "ToggleSidebar", Self::ToggleChatSearch => "ToggleChatSearch", Self::FlipPanes => "FlipPanes",
             Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
-            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::WindowFrame(_)=>"WindowFrame", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalBackground(_)=>"PortalBackground", Self::ColorPicker(_)=>"ColorPicker", Self::PortalArtwork(_)=>"PortalArtwork", Self::PortalLayout { .. }=>"PortalLayout", Self::Connection(_)=>"Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", #[cfg(feature = "portal-billing")] Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::UsageFrames(_)=>"UsageFrames", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Motion(_) => "Motion", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
+            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::WindowFrame(_)=>"WindowFrame", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalBackground(_)=>"PortalBackground", Self::ColorPicker(_)=>"ColorPicker", Self::PortalArtwork(_)=>"PortalArtwork", Self::PortalLayout { .. }=>"PortalLayout", Self::Connection(_) | Self::RetryConnection => "Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", #[cfg(feature = "portal-billing")] Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::UsageFrames(_)=>"UsageFrames", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Motion(_) => "Motion", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
             Self::Terminal(_) => "Terminal", Self::OpenAgentTerminal(_) => "OpenAgentTerminal", Self::Artifacts(_) => "Artifacts",
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
@@ -1052,6 +1052,11 @@ impl Mercury {
         if self.picking_file() {
             return Task::none();
         }
+        // This chat's machine is unreachable: Send is held while the composer strip says so, and
+        // the draft stays exactly as typed.
+        if self.connection_lost() {
+            return Task::none();
+        }
         let prompt = self.composer.text().trim().to_owned();
         if let Some(path) = imports::command_path(&prompt) {
             return self.import_from_composer(path);
@@ -1070,6 +1075,7 @@ impl Mercury {
             && self.chat.connection.as_ref().is_some_and(|connection| !connection.is_stock())
     }
     fn deliver_from_composer(&mut self, delivery: chat_view::Delivery) -> Task<Message> {
+        if self.connection_lost() { return Task::none(); }
         let prompt = self.composer.text().trim().to_owned();
         if !self.running || imports::command_path(&prompt).is_some() { return self.send(); }
         if delivery == chat_view::Delivery::Interrupt {
@@ -1083,6 +1089,7 @@ impl Mercury {
         self.submit_gateway(prompt)
     }
     fn send_prompt(&mut self, prompt: String, from_composer: bool) -> Task<Message> {
+        if self.connection_lost() { return Task::none(); }
         if self.slash.history_busy == Some(self.run_id) {
             self.note(tr("Wait for the chat history update to finish."));
             return Task::none();
@@ -1832,6 +1839,7 @@ impl Mercury {
             }
             Message::Attachment(action) => return self.attachment_action(action),
             Message::Send => return self.send(),
+            Message::RetryConnection => return self.retry_chat_connection(),
             Message::Gateway(epoch, update) => { if epoch == self.run_id { return self.gateway_update(update); } }
             Message::GatewayListing(event) => return self.update_listing(event),
             Message::MachineChats(event) => return self.machine_event(event),
@@ -1845,19 +1853,7 @@ impl Mercury {
                 let roster=if selected && !withdrawn && self.bots.roster && self.chat.is_remote() { bots::update_remote(self,bots::Action::RemoteRefresh) } else { Task::none() };
                 return Task::batch([policy,roster]);
             }
-            Message::GatewayOffline(source) => {
-                let Some(conn) = source.upgrade() else { return Task::none() };
-                let route = &conn.route;
-                if !self.gateway_pool.get(route).is_some_and(|live| Arc::ptr_eq(live, &conn)) {
-                    return Task::none();
-                }
-                // Retire outstanding rows, but keep the pooled connection for Retry.
-                self.machines.invalidate(route);
-                if self.chat.connection().as_ref().is_some_and(|active| Arc::ptr_eq(active, &conn)) {
-                    self.bots.clear_remote(); teams::disconnected(self,route);
-                    return self.gateway_update(remote::Update::Offline(tr("Gateway disconnected").into()));
-                }
-            }
+            Message::GatewayOffline(source) => return self.gateway_offline(source),
             Message::Teams(action) => return teams::update(self, action),
             Message::GatewayScope(scope) => return self.select_gateway_scope(scope),
             Message::GatewayQueue(sid, id, resume) => return self.change_pending(sid, id, resume),

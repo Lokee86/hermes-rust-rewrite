@@ -30,6 +30,7 @@ struct Connector {
     origin: String,
     sessions: mpsc::UnboundedReceiver<(String, WebSocket)>,
     task: JoinHandle<()>,
+    attempts: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
 }
 
 impl Drop for Connector {
@@ -41,6 +42,7 @@ impl Drop for Connector {
 #[derive(Clone)]
 struct Service {
     secrets: Arc<Mutex<BTreeMap<String, String>>>,
+    attempts: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     sessions: mpsc::UnboundedSender<(String, WebSocket)>,
 }
 
@@ -113,11 +115,27 @@ async fn upgrade(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     ws.on_upgrade(move |mut socket| async move {
+        let attempt = {
+            let mut attempts = service.attempts.lock().unwrap();
+            let upgrades = attempts.entry(gateway.clone()).or_default();
+            upgrades.push(headers["sec-websocket-key"].to_str().unwrap().to_owned());
+            upgrades.len()
+        };
         let hello = read(&mut socket).await;
         assert_eq!(
             hello,
             json!({"type":"hello","platform":"telegram","botId":"12345"})
         );
+        if gateway == "cold-always" || (gateway == "cold-once" && attempt == 1) {
+            socket
+                .send(Frame::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 4401,
+                    reason: "not provisioned".into(),
+                })))
+                .await
+                .unwrap();
+            return;
+        }
         let mut offer = descriptor();
         if gateway == "unsupported" {
             offer["supported_ops"] = json!(["edit"])
@@ -139,7 +157,9 @@ impl Connector {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let (tx, sessions) = mpsc::unbounded_channel();
+        let attempts = Arc::new(Mutex::new(BTreeMap::new()));
         let service = Service {
+            attempts: attempts.clone(),
             sessions: tx,
             secrets: Default::default(),
         };
@@ -153,6 +173,7 @@ impl Connector {
         Self {
             origin,
             task,
+            attempts,
             sessions,
         }
     }

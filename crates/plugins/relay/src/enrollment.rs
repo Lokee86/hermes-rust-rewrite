@@ -159,26 +159,43 @@ impl Identity {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Failure::Configuration)?
             .as_secs();
-        let mut request = url
-            .as_str()
-            .into_client_request()
-            .map_err(|_| Failure::Configuration)?;
-        request
-            .headers_mut()
-            .insert(reqwest::header::AUTHORIZATION, authorization(&grant, now)?);
-        let limits = WebSocketConfig::default()
-            .max_frame_size(Some(MAX_FRAME))
-            .max_message_size(Some(MAX_FRAME));
-        let (mut socket, _) = connect_async_with_config(request, Some(limits), false)
-            .await
-            .map_err(connect_error)?;
-        let limits = wire::handshake(&mut socket, self).await?;
+        let authorization = authorization(&grant, now)?;
+        let mut socket = dial(&url, &authorization).await?;
+        let limits = match wire::handshake(&mut socket, self).await {
+            // A cold connector may close before provisioning is visible. Give
+            // it one paced redial inside connect_enrolled's deadline. Repeated
+            // refusals still stop the owner instead of retrying a revoked grant.
+            Err(Failure::Credentials) => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                socket = dial(&url, &authorization).await?;
+                wire::handshake(&mut socket, self).await?
+            }
+            result => result?,
+        };
         let adapter = Session::new(socket, self, origin, limits);
         Ok(VerifiedAdapter {
             account: self.bot_id.clone(),
             adapter: Arc::new(adapter),
         })
     }
+}
+
+async fn dial(url: &Url, authorization: &HeaderValue) -> Result<wire::Socket, Failure> {
+    // Build a new upgrade request so every socket gets its own WebSocket nonce.
+    let mut request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|_| Failure::Configuration)?;
+    request
+        .headers_mut()
+        .insert(reqwest::header::AUTHORIZATION, authorization.clone());
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(MAX_FRAME))
+        .max_message_size(Some(MAX_FRAME));
+    connect_async_with_config(request, Some(config), false)
+        .await
+        .map(|(socket, _)| socket)
+        .map_err(connect_error)
 }
 
 fn connect_error(error: Error) -> Failure {

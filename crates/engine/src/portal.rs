@@ -188,6 +188,29 @@ async fn credentials() -> Result<Tokens> {
     Ok(credential_tokens(&store_path()?).await?.0)
 }
 
+fn token_url() -> String {
+    #[cfg(test)]
+    if let Ok(url) = tests::TOKEN_URL.try_with(Clone::clone) { return url; }
+    format!("{PORTAL}/api/oauth/token")
+}
+
+/// A profile's own saved Portal session, renewed when near expiry. It never borrows the CLI's
+/// sign-in or the free tier.
+pub(crate) async fn profile_credential(root: &Path) -> Result<(String, String)> {
+    let path = root.join("portal-oauth.json");
+    if !path.exists() {
+        bail!("Sign in with Nous Portal in Provider settings");
+    }
+    let _guard = lock(&path).await?;
+    let saved = read_own(&path)?.context("Sign in with Nous Portal in Provider settings")?;
+    let token = if saved.usable() { saved } else {
+        let renewed = renew_token(saved).await?;
+        save(&path, &renewed)?;
+        renewed
+    };
+    Ok((token.inference_base_url, token.access_token))
+}
+
 async fn credential_tokens(path: &Path) -> Result<(Tokens, bool)> {
     let _guard = lock(path).await?;
     let Some(prev) = read_own(path)? else {
@@ -237,7 +260,7 @@ where
 
 async fn renew_token(prev: Tokens) -> Result<Tokens> {
     let refresh = prev.refresh_token.as_deref().context("The Portal session has expired. Sign in again")?;
-    let response = client()?.post(format!("{PORTAL}/api/oauth/token")).form(&[
+    let response = client()?.post(token_url()).form(&[
         ("grant_type","refresh_token"),("client_id",CLIENT_ID),("refresh_token",refresh)
     ]).send().await.map_err(|error| crate::privacy::redacted_request_error("Could not refresh the Portal session", error, &[refresh]))?;
     ensure!(response.status().is_success(),"Nous token refresh returned HTTP {}. Sign in again if the session expired",response.status());
@@ -388,6 +411,46 @@ pub(crate) async fn resolve(mut config: Config) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    tokio::task_local! { pub(super) static TOKEN_URL: String; }
+
+    #[tokio::test]
+    async fn a_profile_portal_credential_renews_only_its_own_session() {
+        use axum::{Form, Json, Router, routing::post};
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let error = profile_credential(root.path()).await.unwrap_err();
+        assert!(error.to_string().contains("Sign in with Nous Portal"), "{error}");
+        assert!(!root.path().join("portal-oauth.lock").exists(), "an unsigned profile gains no lock file");
+        let other = tempfile::tempdir().unwrap();
+        let store = root.path().join("portal-oauth.json");
+        std::fs::write(other.path().join("portal-oauth.json"), json!({
+            "access_token": "other", "refresh_token": "other-refresh", "expires_at": 0,
+            "scope": SCOPE, "inference_base_url": INFERENCE
+        }).to_string()).unwrap();
+        std::fs::write(&store, json!({
+            "access_token": "old", "refresh_token": "refresh-fixture", "expires_at": 0,
+            "scope": SCOPE, "inference_base_url": INFERENCE
+        }).to_string()).unwrap();
+        let app = Router::new().route("/token", post(|Form(fields): Form<std::collections::BTreeMap<String, String>>| async move {
+            assert_eq!(fields["grant_type"], "refresh_token");
+            assert_eq!(fields["refresh_token"], "refresh-fixture");
+            Json(json!({"access_token": "renewed", "refresh_token": "next-refresh", "expires_in": 3600,
+                "inference_base_url": INFERENCE, "scope": SCOPE}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (base, token) = TOKEN_URL.scope(url, async { profile_credential(root.path()).await }).await.unwrap();
+        assert_eq!((base.as_str(), token.as_str()), (INFERENCE, "renewed"));
+        let saved = read_own(&store).unwrap().unwrap();
+        assert_eq!(saved.access_token, "renewed");
+        assert_eq!(saved.refresh_token.as_deref(), Some("next-refresh"));
+        let sibling = read_own(&other.path().join("portal-oauth.json")).unwrap().unwrap();
+        assert_eq!(sibling.access_token, "other", "a sibling profile's sign-in is never used or renewed");
+        let (_, reused) = profile_credential(root.path()).await.unwrap();
+        assert_eq!(reused, "renewed", "a fresh renewed token is reused without the sign-in endpoint");
+    }
 
     #[tokio::test]
     async fn portal_requests_identify_mercury_and_refuse_redirects() {
