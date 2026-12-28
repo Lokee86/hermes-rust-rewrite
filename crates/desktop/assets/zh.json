@@ -2477,6 +2477,7 @@
   ["Up to date", "已是最新版本", "已是最新版本"],
   ["Update", "更新", "更新"],
   ["Update available", "有可用更新", "有可用更新"],
+  ["Update now", "立即更新", "立即更新"],
   ["Update plugins automatically", "自动更新插件", "自動更新外掛程式"],
   ["Update the schedule, prompt, or delivery target. Changes apply on next run.", "修改计划、提示词或发送目标。更改将在下次运行时生效。", "修改計畫、提示詞或傳送目標。更改將在下次執行時生效。"],
   ["Update to this revision", "更新至此版本", "更新至此版本"],

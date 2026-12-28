@@ -55,6 +55,8 @@ Webhook subscriptions live per profile in `webhooks.json` (`Library::webhooks`, 
 
 Every named profile records a random id in `mercury-profile-identity.json`. Opening an older profile creates its first id. Creating or importing a profile always assigns a fresh id.
 
+Renaming a named profile with a memory session projection records its pending move in `profile-rename.json` at the registry root. The record is published from a temporary sibling, replacing the journal entry without writing through a symbolic or hard link. If publication fails, the profile and its projection keep the old name. Reopening a moved profile finishes its recorded projection binding.
+
 Keep the opened `Library` when queuing a settings edit, plugin operation or catalog refresh. A path alone cannot identify the owner of a reused name. The engine's [profile write guard](../engine/src/profile_home.rs) checks the original id under the same registry lock used for creation, rename, deletion and import. The lock covers the local edit, including directory creation. Editing `SOUL.md` and saving plugin configuration use the same registry lock. If the profile is gone, has a different id or is being deleted, reopen the intended profile before retrying.
 
 Catalog requests and dependency downloads run outside the registry lock. The installer stages downloads outside the profile and checks the handle again before publishing. A late refresh cannot write a catalog or a success or failure status into a retired home or its replacement. Browser sign-in and background token refresh also recheck the profile before saving. Plugin startup checks the same identity before opening an installation lock or writing host files.

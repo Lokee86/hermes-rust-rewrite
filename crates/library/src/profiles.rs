@@ -596,10 +596,12 @@ pub(crate) fn named_home_identity(home: &Path) -> Result<Option<String>> {
 fn rename_record_path(registry: &Path) -> PathBuf { registry.join(RENAME_RECORD) }
 
 fn write_rename_record(registry: &Path, from: &str, to: &str) -> Result<()> {
-    // The record only has to be complete before the move. A torn write reads as no record, and at
-    // that point the folder has not moved, so there is nothing to finish.
+    // The complete record goes down before the move. Publish a sibling over the journal entry,
+    // so a link cannot redirect this write into an operator-owned file.
     let body = serde_json::to_vec(&RenameRecord { from: from.into(), to: to.into() })?;
-    fs::write(rename_record_path(registry), body).context("Could not record the profile rename")?;
+    let mut record = tempfile::NamedTempFile::new_in(registry).context("Could not record the profile rename")?;
+    record.write_all(&body).context("Could not record the profile rename")?;
+    record.persist(rename_record_path(registry)).context("Could not record the profile rename")?;
     Ok(())
 }
 
