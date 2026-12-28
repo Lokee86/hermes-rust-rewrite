@@ -704,7 +704,7 @@ async fn a_python_plugin_that_needs_an_unavailable_interface_reports_why() {
     let inventory = runtime.inventory().await;
     let issue = inventory[0].issue.clone().unwrap_or_default();
     assert!(issue.contains("agent.browser"), "names the module the package needs: {issue}");
-    assert!(issue.contains("hermes.plugin.sdk 1"), "names the contract and its version: {issue}");
+    assert!(issue.contains("hermes.plugin.sdk 2"), "names the contract and its version: {issue}");
     assert!(issue.contains("browser_provider"), "names the class it declared unsupported: {issue}");
     assert!(issue.contains("Stock modules available here"), "lists what the host does provide: {issue}");
     runtime.close().await.unwrap();

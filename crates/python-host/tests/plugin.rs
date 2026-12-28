@@ -6,6 +6,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+const HOOK_RPC: &str = "hermes/hook";
+
 const PLUGIN: &str = r#"
 import asyncio, json
 
@@ -301,7 +303,7 @@ fn a_package_needing_an_unsupported_private_module_gets_an_actionable_result() {
     let reply = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
     let message = reply["error"]["message"].as_str().unwrap_or_else(|| panic!("a client needs the reason: {reply}"));
     assert!(message.contains("agent.browser"), "names the module the package needs: {message}");
-    assert!(message.contains("hermes.plugin.sdk 1"), "names the contract and its version: {message}");
+    assert!(message.contains("hermes.plugin.sdk 2"), "names the contract and its version: {message}");
     assert!(message.contains("browser_provider"), "names the class it declared unsupported: {message}");
     assert!(message.contains("Stock modules available here"), "lists what the host does provide: {message}");
     assert!(message.contains("agent.memory_provider"), "the stock list is the installed one: {message}");
@@ -322,7 +324,7 @@ fn a_missing_name_from_a_provided_module_keeps_the_import_it_needs() {
         "the name a plugin asked for is in the reply: {message}");
     assert!(message.contains("agent.memory_provider"),
         "and the module the host does provide: {message}");
-    assert!(message.contains("hermes.plugin.sdk 1"), "the contract advice still travels: {message}");
+    assert!(message.contains("hermes.plugin.sdk 2"), "the contract advice still travels: {message}");
     host.expect_exit();
 }
 
@@ -337,7 +339,7 @@ def register(ctx):
     let reply = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
     let message = reply["error"]["message"].as_str().unwrap_or_else(|| panic!("{reply}"));
     assert!(message.contains("This plugin could not be imported."), "{message}");
-    assert!(message.contains("hermes.plugin.sdk 1"), "{message}");
+    assert!(message.contains("hermes.plugin.sdk 2"), "{message}");
     assert!(!message.contains("fixture_private_setting"), "runtime configuration stays private");
     host.expect_exit();
 }
@@ -433,6 +435,44 @@ fn run_executes_the_script_and_propagates_its_exit_code() {
         .arg("run").arg(&script).output().unwrap();
     assert_eq!(output.status.code(), Some(23), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "__main__");
+}
+
+#[test]
+fn prompt_lifecycle_hooks_register_return_results_and_fail_open() {
+    let (_fixture, mut host) = launch_plugin(r#"
+def _pre_prompt(text="", **kwargs):
+    if text == "boom":
+        raise RuntimeError("transient plugin error")
+    if text == "redirect":
+        return {"session_id": "target-1", "reason": "matched"}
+    return None
+
+def _turn_done(session_id="", **kwargs):
+    if session_id == "boom":
+        raise RuntimeError("observer error")
+    return {"seen": session_id}
+
+def register(ctx):
+    ctx.register_hook("pre_prompt_submit", _pre_prompt)
+    ctx.register_hook("on_turn_complete", _turn_done)
+"#, false);
+    let hello = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let experimental = hello["result"]["capabilities"]["experimental"].as_object().unwrap();
+    let hooks = experimental.values().next().unwrap()["hooks"].clone();
+    assert_eq!(hooks, json!(["on_turn_complete", "pre_prompt_submit"]));
+
+    let redirect = host.request(HOOK_RPC, json!({"name": "pre_prompt_submit", "kwargs": {"text": "redirect"}}));
+    assert_eq!(redirect["result"]["results"], json!([{"session_id": "target-1", "reason": "matched"}]));
+    let failed_pre = host.request(HOOK_RPC, json!({"name": "pre_prompt_submit", "kwargs": {"text": "boom"}}));
+    assert!(failed_pre.get("error").is_none());
+    assert_eq!(failed_pre["result"]["results"], json!([]));
+
+    let done = host.request(HOOK_RPC, json!({"name": "on_turn_complete", "kwargs": {"session_id": "s1"}}));
+    assert_eq!(done["result"]["results"], json!([{"seen": "s1"}]));
+    let failed_done = host.request(HOOK_RPC, json!({"name": "on_turn_complete", "kwargs": {"session_id": "boom"}}));
+    assert!(failed_done.get("error").is_none());
+    assert_eq!(failed_done["result"]["results"], json!([]));
+    host.expect_exit();
 }
 
 fn fixture_command(dir: &tempfile::TempDir, plugin: &Path) -> Command {
@@ -1101,7 +1141,7 @@ fn memory_replay_owns_real_handles_without_replacing_activation_contributions() 
         companion["result"]["content"][0]["text"],
         r#"{"generation": 0}"#
     );
-    let hooks = host.request("hermes/hook", json!({"name": "pre_tool_call"}));
+    let hooks = host.request(HOOK_RPC, json!({"name": "pre_tool_call"}));
     assert_eq!(hooks["result"]["results"], json!([{"generation": 0}]));
     assert_eq!(
         host.request("hermes/prompt.section", json!({"key": "replay"}))["result"],

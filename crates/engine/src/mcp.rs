@@ -541,6 +541,8 @@ impl Mcp {
         self
     }
 
+    pub(crate) const HOOK_METHOD: &str = "hermes/hook";
+
     /// Run a Mercury lifecycle hook on the server; its callbacks' non-null results.
     pub(crate) async fn hook(&mut self, hook: &str, mut kwargs: Value) -> Result<Vec<Value>> {
         if let Some(source) = &self.authority
@@ -562,7 +564,7 @@ impl Mcp {
                 kwargs["tool_name"] = json!(raw);
             }
         }
-        let reply = self.request("hermes/hook", json!({"name": hook, "kwargs": kwargs})).await?;
+        let reply = self.request(Self::HOOK_METHOD, json!({"name": hook, "kwargs": kwargs})).await?;
         Ok(reply["results"].as_array().cloned().unwrap_or_default())
     }
 
