@@ -216,6 +216,21 @@ fn a_late_close_from_an_old_reader_leaves_the_replacement_ladder_alone() {
 }
 
 #[test]
+fn a_superseded_stop_cannot_put_a_replacement_to_sleep() {
+    let now = Instant::now();
+    let mut dial = Dial::new();
+    let old = dial.connected(now);
+    dial.listened();
+    let current = dial.connected(now);
+    dial.finished(old, ConnectionFailure::Stopped, None, now);
+    dial.finished(current, ConnectionFailure::Retryable, None, now);
+    dial.delay(Duration::ZERO);
+    assert_eq!(dial.window_ms(), 10_000, "the current connection uses the served retry schedule");
+    dial.finished(old, ConnectionFailure::Retryable, Some(1013), now);
+    assert_eq!(dial.window_ms(), 10_000, "a late overload must not advance the next attempt");
+}
+
+#[test]
 fn a_successful_handshake_resets_the_dormant_wait() {
     let now = Instant::now();
     let spread = Duration::from_millis(200);

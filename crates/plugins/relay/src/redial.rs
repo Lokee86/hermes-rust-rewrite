@@ -145,6 +145,9 @@ impl Dial {
         close_code: Option<u16>,
         now: Instant,
     ) {
+        if generation != self.generation {
+            return;
+        }
         self.redial.connection_down(generation, close_code, now);
         if matches!(failure, ConnectionFailure::Stopped) {
             self.dormant = true;
