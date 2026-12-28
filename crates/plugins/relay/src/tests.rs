@@ -38,6 +38,7 @@ struct Connector {
     arrivals: mpsc::UnboundedReceiver<String>,
     scripts: Arc<Mutex<BTreeMap<String, VecDeque<Step>>>>,
     task: JoinHandle<()>,
+    attempts: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
 }
 
 #[derive(Clone)]
@@ -56,6 +57,7 @@ impl Drop for Connector {
 #[derive(Clone)]
 struct Service {
     secrets: Arc<Mutex<BTreeMap<String, String>>>,
+    attempts: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     sessions: mpsc::UnboundedSender<(String, WebSocket)>,
     arrivals: mpsc::UnboundedSender<String>,
     scripts: Arc<Mutex<BTreeMap<String, VecDeque<Step>>>>,
@@ -139,6 +141,12 @@ async fn upgrade(
         if step.is_some() {
             let _ = service.arrivals.send(gateway.clone());
         }
+        let attempt = {
+            let mut attempts = service.attempts.lock().unwrap();
+            let upgrades = attempts.entry(gateway.clone()).or_default();
+            upgrades.push(headers["sec-websocket-key"].to_str().unwrap().to_owned());
+            upgrades.len()
+        };
         let hello = read(&mut socket).await;
         assert_eq!(
             hello,
@@ -146,6 +154,16 @@ async fn upgrade(
         );
         if matches!(&step, Some(Step::CloseBeforeDescriptor)) {
             send_close(&mut socket).await;
+            return;
+        }
+        if gateway == "cold-always" || (gateway == "cold-once" && attempt == 1) {
+            socket
+                .send(Frame::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 4401,
+                    reason: "not provisioned".into(),
+                })))
+                .await
+                .unwrap();
             return;
         }
         let mut offer = descriptor();
@@ -178,7 +196,9 @@ impl Connector {
         let (tx, sessions) = mpsc::unbounded_channel();
         let (arrivals, arrival_rx) = mpsc::unbounded_channel();
         let scripts = Arc::new(Mutex::new(BTreeMap::new()));
+        let attempts = Arc::new(Mutex::new(BTreeMap::new()));
         let service = Service {
+            attempts: attempts.clone(),
             sessions: tx,
             secrets: Default::default(),
             arrivals,
@@ -194,6 +214,7 @@ impl Connector {
         Self {
             origin,
             task,
+            attempts,
             sessions,
             arrivals: arrival_rx,
             scripts,

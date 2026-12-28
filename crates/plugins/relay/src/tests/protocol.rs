@@ -140,6 +140,35 @@ async fn enrollment_refuses_redirects_wrong_tenants_and_oversized_responses() {
                 .await,
             Err(ConnectionFailure::Configuration)
         ));
+        assert_eq!(server.attempts.lock().unwrap()[label].len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_cold_credential_close_gets_one_bounded_redial() {
+    let mut server = Connector::new().await;
+    for (label, expected_attempts) in [("cold-once", 2), ("cold-always", 2)] {
+        let id = server.identity(label);
+        let grant = id
+            .enroll("owner-access", &format!("once-{label}"))
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let result = timeout(WAIT, Factory::new(id.clone()).connect_enrolled(grant, CancellationToken::new()))
+            .await
+            .unwrap();
+        if label == "cold-once" {
+            assert_eq!(result.unwrap().account, "12345");
+            drop(server.connected(label).await);
+        } else {
+            assert!(matches!(result, Err(ConnectionFailure::Credentials)));
+            assert!(server.sessions.try_recv().is_err());
+        }
+        assert!(started.elapsed() >= id.dial_delay() + Duration::from_millis(250));
+        let attempts = server.attempts.lock().unwrap();
+        let keys = &attempts[label];
+        assert_eq!(keys.len(), expected_attempts);
+        assert_ne!(keys[0], keys[1]);
     }
 }
 
