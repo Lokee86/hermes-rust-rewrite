@@ -186,11 +186,8 @@ fn client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder().user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(60)).build()
 }
 
-async fn check() -> Result<Option<Update>, String> {
-    check_for(RELEASE_API, &current()).await
-}
-
-async fn check_for(api: &str, current: &str) -> Result<Option<Update>, String> {
+async fn check(api: &str, current: String) -> Result<Option<Update>, String> {
+    let current = current.as_str();
     // Scheduled builds can fill the entire first page between stable releases.
     let main = version(current).is_some_and(|key| key.3 > 0);
     let path = if main { "?per_page=30" } else { "/latest" };
@@ -666,11 +663,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
         Action::Check if !state.busy => {
             (state.busy, state.note) = (true, None);
-            return Task::perform(check(), |result| Message::Updates(Action::Checked(true, result)));
+            return Task::perform(check(RELEASE_API, current()), |result| Message::Updates(Action::Checked(true, result)));
         }
         Action::Recheck if state.at_startup && !state.busy && state.saved.is_none() => {
             state.busy = true;
-            return Task::perform(check(), |result| Message::Updates(Action::Checked(false, result)));
+            return Task::perform(check(RELEASE_API, current()), |result| Message::Updates(Action::Checked(false, result)));
         }
         Action::Checked(asked, result) => apply_check(app, asked, result),
         Action::Download if !state.busy => {
@@ -1229,8 +1226,8 @@ mod tests {
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
         });
-        assert_eq!(check_for(&api, "0.2.0").await.unwrap().unwrap().version, "0.3.0");
-        assert_eq!(check_for(&api, "0.3.0-main.1").await.unwrap().unwrap().version, "0.3.0-main.30");
+        assert_eq!(check(&api, "0.2.0".into()).await.unwrap().unwrap().version, "0.3.0");
+        assert_eq!(check(&api, "0.3.0-main.1".into()).await.unwrap().unwrap().version, "0.3.0-main.30");
         server.join().unwrap();
     }
 
