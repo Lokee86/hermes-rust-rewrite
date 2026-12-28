@@ -458,6 +458,54 @@ impl Library {
                 if let Some(existing) = catalog.sessions.iter_mut().find(|session| matches!(&session.source,
                     SessionSource::Upstream { database, session_id, .. } if database == &source.database && upstream_ids.contains(session_id.as_str()))) {
                     let directory = self.checked_directory(&existing.id)?;
+                    let archive_path = upstream_archive_path(&directory);
+                    let prev: UpstreamArchive = serde_json::from_reader(File::open(&archive_path)
+                        .context("Could not open the previous upstream archive")?)
+                        .context("Could not read the previous upstream archive")?;
+                    let added_messages = count_new_visible_messages(&prev, &archive)?;
+                    if added_messages > 0 {
+                        let (store, mut native_history) = mercury_engine::ConversationWriter::open(&directory)
+                            .context("Close the imported chat before updating it with new upstream messages")?;
+                        let mut delta_history = History::default();
+                        let has_changes = merge_upstream_delta(
+                            &prev,
+                            &history,
+                            &mut native_history,
+                            &mut delta_history,
+                        )?;
+                        if has_changes {
+                            let mut copied = match attachment_plan {
+                                Some(plan) => attachments::already_captured(&directory, plan)?,
+                                None => HashSet::new(),
+                            };
+                            if let Some(plan) = attachment_plan {
+                                let root = source.database.parent().context("upstream database has no profile folder")?;
+                                copied.extend(attachments::capture(root, &directory, &mut delta_history, plan, &mut warnings)?);
+                            }
+                            native_history.turns.extend(delta_history.turns);
+                            store.save(&native_history)?;
+                            let target_archive = directory.join(ARCHIVE);
+                            atomic_json(&target_archive, &archive)?;
+                            if remap_existing {
+                                existing.project_id = project_id.map(str::to_owned);
+                            }
+                            existing.source = SessionSource::Upstream {
+                                database: source.database.clone(),
+                                session_id: id.to_owned(),
+                                imported_at: archive.imported_at.clone(),
+                            };
+                            advance_recency(existing, &archive);
+                            let report = ImportReport {
+                                session: self.summary(existing),
+                                imported_messages: added_messages,
+                                archive_path: target_archive,
+                                already_imported: false,
+                                warnings: std::mem::take(&mut warnings),
+                            };
+                            return Ok(Some((report, copied)));
+                        }
+                    }
+
                     if remap_existing && existing.project_id.as_deref() != project_id {
                         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
                             .open(directory.join("session.lock"))?;
@@ -472,7 +520,7 @@ impl Library {
                     let report = ImportReport {
                         session: self.summary(existing),
                         imported_messages: 0,
-                        archive_path: upstream_archive_path(&directory),
+                        archive_path,
                         already_imported: true,
                         warnings: vec!["This upstream conversation has already been imported. The existing native copy was retained.".to_owned()],
                     };
@@ -1095,6 +1143,80 @@ fn convert_history(archive: &UpstreamArchive) -> (History, usize, Vec<String>) {
     warnings.sort();
     (history, count, warnings)
 }
+
+fn count_new_visible_messages(previous: &UpstreamArchive, current: &UpstreamArchive) -> Result<usize> {
+    let old = visible_messages(previous);
+    let new = visible_messages(current);
+    let seen: HashSet<_> = old.iter().map(|message| message.id).collect();
+    let added = new.iter().filter(|message| !seen.contains(&message.id)).count();
+    if added > 0 {
+        let prefix = new.get(..old.len()).context("Upstream history was shortened before the new messages")?;
+        for (a, b) in old.iter().zip(prefix) {
+            ensure!(
+                (a.id, &a.role, &a.content, a.timestamp, &a.tool_call_id, &a.tool_calls, &a.tool_name, message_uid(a))
+                    == (b.id, &b.role, &b.content, b.timestamp, &b.tool_call_id, &b.tool_calls, &b.tool_name, message_uid(b)),
+                "Upstream history changed before the new messages; the native chat was left intact"
+            );
+        }
+    }
+    Ok(added)
+}
+
+// Profile imports may have captured local attachments. Those belong to the native turn.
+fn same_imported_turn(native: &Turn, imported: &Turn) -> bool {
+    (&native.prompt, &native.message_times, &native.entries, &native.status, &native.model, &native.context)
+        == (&imported.prompt, &imported.message_times, &imported.entries, &imported.status, &imported.model, &imported.context)
+}
+
+fn merge_upstream_delta(
+    previous: &UpstreamArchive,
+    current_history: &History,
+    native_history: &mut History,
+    delta_history: &mut History,
+) -> Result<bool> {
+    let (prev_history, _, _) = convert_history(previous);
+    let count = prev_history.turns.len();
+    let mut start = 0;
+    let mut updated = false;
+    if let Some(old) = prev_history.turns.last() {
+        let next = current_history.turns.get(count - 1).context("Upstream turn history changed")?;
+        // Earlier imports can leave native turns between two upstream turns.
+        let mut matches = native_history.turns.iter().enumerate().skip(count - 1)
+            .filter(|(_, turn)| same_imported_turn(turn, old) || same_imported_turn(turn, next));
+        if let Some((index, _)) = matches.next() {
+            ensure!(matches.next().is_none(), "Cannot identify the imported turn unambiguously");
+            start = index + 1;
+            if next.entries != old.entries {
+                ensure!(next.prompt == old.prompt && next.entries.starts_with(&old.entries)
+                    && next.message_times.starts_with(&old.message_times), "Upstream rewrote the last imported turn");
+                let target = &mut native_history.turns[index];
+                target.entries.clone_from(&next.entries);
+                target.message_times.clone_from(&next.message_times);
+                target.status.clone_from(&next.status);
+                updated = true;
+            }
+        } else {
+            ensure!(next.entries == old.entries, "The imported turn was edited; the native chat was left intact");
+            start = count.min(native_history.turns.len());
+        }
+    }
+    let extra = &current_history.turns[count..];
+    // The history write may have succeeded before the archive replacement failed.
+    let mut remaining = native_history.turns[start..].iter();
+    let saved = extra.iter().take_while(|imported| remaining.any(|native| same_imported_turn(native, imported))).count();
+    delta_history.turns.extend_from_slice(&extra[saved..]);
+    Ok(updated || !extra.is_empty())
+}
+
+fn advance_recency(record: &mut SessionRecord, archive: &UpstreamArchive) {
+    let mut probe = record.clone();
+    lineage::preserve_recency(&mut probe, archive);
+    if let Some(last) = probe.last_active {
+        record.updated_at = std::mem::take(&mut record.updated_at).max(last.clone());
+        record.last_active = record.last_active.take().max(Some(last));
+    }
+}
+
 #[cfg(test)]
 mod removal_projection_tests {
     use super::*;
