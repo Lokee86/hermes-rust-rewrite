@@ -382,7 +382,14 @@ pub(super) fn load_choices(root: &Path) -> Choices {
     set_ground(saved_ground(&choices.background, choices.background_custom.as_deref()));
     choices
 }
-pub(super) fn chosen_artwork(choices: &Choices) -> Option<Artwork> { choices.artwork.as_deref().and_then(|id| ARTWORKS.iter().copied().find(|a| a.id() == id)) }
+pub(super) fn chosen_artwork(choices: &Choices) -> Option<Artwork> {
+    // A pinned Lattice choice predates the flat tile. Never opt that user into rotation.
+    let id = match choices.artwork.as_deref()? {
+        "lattice" => "none",
+        id => id,
+    };
+    ARTWORKS.iter().copied().find(|a| a.id() == id)
+}
 /// The artwork the shell draws with, or `None` for the classic layout.
 pub(super) fn shell_artwork(root: &Path, choices: &Choices) -> Option<Artwork> {
     (!choices.classic).then(|| chosen_artwork(choices).unwrap_or_else(|| for_launch(root)))
@@ -566,6 +573,12 @@ mod ground_tests {
         assert_eq!(layer_fill(Artwork::None, true), (ground(true).canvas, 0.0));
         assert_eq!(layer_fill(Artwork::None, false), (ground(false).canvas, 0.0));
         assert_eq!(Artwork::None.label(), "No artwork");
+
+        let mut legacy = load_choices(old.path());
+        legacy.artwork = Some("lattice".into());
+        assert_eq!(shell_artwork(old.path(), &legacy), Some(Artwork::None));
+        legacy.classic = true;
+        assert_eq!(shell_artwork(old.path(), &legacy), None);
 
         // A live preview overrides the shell accent until a saved choice replaces it.
         let preview = Color::from_rgb8(0xae, 0x77, 0xff);
