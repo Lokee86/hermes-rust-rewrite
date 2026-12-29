@@ -72,6 +72,7 @@ pub(super) struct Readiness {
     observation: Mutex<Observation>,
     recovery: Mutex<Vec<Reason>>,
     unsaved: Mutex<BTreeMap<&'static str, FailedWrites>>,
+    admissions: Mutex<BTreeMap<&'static str, FailedWrites>>,
     local_running: Arc<AtomicBool>,
 }
 impl Readiness {
@@ -97,6 +98,29 @@ impl Readiness {
 
     pub(super) fn settled_reply(&self, chat: &str) {
         crate::lock(&self.unsaved).retain(|_, writes| {
+            writes.chats.remove(chat);
+            !writes.chats.is_empty()
+        });
+        self.admission_settled(chat);
+    }
+
+    /// A prompt whose receipt could not be saved leaves the chat blocked under that storage cause.
+    pub(super) fn blocked_admission(&self, chat: &str, cause: crate::storage_notice::Cause) {
+        let mut failed = crate::lock(&self.admissions);
+        let writes = failed.entry(cause.code()).or_insert_with(|| FailedWrites {
+            reason: Reason::new(
+                "storage",
+                cause.code(),
+                &format!("A prompt could not be saved. {}", cause.action()),
+            ),
+            chats: HashSet::new(),
+        });
+        writes.chats.insert(chat.to_owned());
+    }
+
+    /// A later durable write for the chat (or its deletion) clears a blocked admission.
+    pub(super) fn admission_settled(&self, chat: &str) {
+        crate::lock(&self.admissions).retain(|_, writes| {
             writes.chats.remove(chat);
             !writes.chats.is_empty()
         });
@@ -235,6 +259,7 @@ impl Readiness {
         let mut reasons = observation.reasons.clone();
         reasons.extend(crate::lock(&self.recovery).iter().cloned());
         reasons.extend(crate::lock(&self.unsaved).values().map(|row| row.reason.clone()));
+        reasons.extend(crate::lock(&self.admissions).values().map(|row| row.reason.clone()));
         match observation.sampled {
             None => reasons.push(Reason::new(
                 "readiness",
@@ -375,5 +400,32 @@ mod tests {
         let readiness = Readiness::new();
         assert_eq!(readiness.snapshot(false).state, State::Degraded);
         assert_eq!(readiness.snapshot(true).state, State::Draining);
+    }
+
+    #[test]
+    fn a_blocked_admission_is_reported_until_a_chat_admits_or_is_deleted() {
+        use crate::storage_notice::Cause;
+        let readiness = Readiness::new();
+        crate::lock(&readiness.observation).sampled = Some(Instant::now());
+        for chat in ["private-a", "private-b", "private-a"] {
+            readiness.blocked_admission(chat, Cause::DiskFull);
+        }
+        readiness.blocked_admission("private-c", Cause::Locked);
+        let status = readiness.snapshot(false);
+        assert_eq!(status.state, State::Degraded);
+        assert_eq!(status.reasons.len(), 2);
+        assert_eq!(status.reasons[0].code, "disk_full");
+        assert_eq!(status.reasons[0].message, format!("A prompt could not be saved. {}", Cause::DiskFull.action()));
+        assert_eq!(status.reasons[1].code, "storage_locked");
+        assert!(!serde_json::to_string(&status).unwrap().contains("private-"));
+        readiness.admission_settled("unrelated");
+        readiness.admission_settled("private-a");
+        assert_eq!(readiness.snapshot(false).reasons.len(), 2);
+        readiness.settled_reply("private-c");
+        let remaining = readiness.snapshot(false);
+        assert_eq!(remaining.reasons.len(), 1);
+        assert_eq!(remaining.reasons[0].code, "disk_full");
+        readiness.admission_settled("private-b");
+        assert_eq!(readiness.snapshot(false).state, State::Ready);
     }
 }

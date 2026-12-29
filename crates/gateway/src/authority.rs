@@ -1462,9 +1462,14 @@ impl Shared {
                 candidate = next.receipts.iter().find(|receipt| receipt.id == candidate.id)
                     .expect("candidate remains after queue settlement").clone();
             }
-            self.publish_member_turn(candidate.member_turn.as_ref(), || next.persist(&session.writer, None))
-                .map_err(|_| teams::denied())?
-                .map_err(RpcError::internal)?;
+            let persisted = self.publish_member_turn(candidate.member_turn.as_ref(), || next.persist(&session.writer, None))
+                .map_err(|_| teams::denied())?;
+            if let Err(error) = persisted {
+                let cause = crate::storage_notice::cause(&error);
+                self.readiness.blocked_admission(&sid, cause);
+                return Err(RpcError::new(-32603, cause.code(), format!("A prompt could not be saved. {}", cause.action())));
+            }
+            self.readiness.admission_settled(&sid);
             view.authority = next;
             view.revision += 1;
             self.skill_curator.note_activity();

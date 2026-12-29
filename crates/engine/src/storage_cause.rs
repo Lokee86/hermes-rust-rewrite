@@ -65,7 +65,16 @@ pub fn cause(error: &anyhow::Error) -> Cause {
         }
     }
     // An outer context may include arbitrary folder names such as "blocked".
-    let text = error.root_cause().to_string().to_ascii_lowercase();
+    // A rusqlite failure's message is on its own layer while source() points at the
+    // bare SQLite code, so read that message rather than only the root cause.
+    let sqlite: Vec<String> = error.chain()
+        .filter_map(|layer| layer.downcast_ref::<rusqlite::Error>().map(|failed| failed.to_string()))
+        .collect();
+    let text = std::iter::once(error.root_cause().to_string())
+        .chain(sqlite)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
     if text.contains("is locked") {
         return Cause::Locked;
     }
@@ -196,6 +205,22 @@ mod tests {
             cause(&anyhow::Error::new(Opaque(failed)).context("Could not save the conversation")),
             Cause::DiskFull
         );
+    }
+
+    #[test]
+    fn a_sqlite_message_is_read_even_when_its_source_is_the_bare_code() {
+        let mut failure = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER);
+        failure.extended_code = 0;
+        let failed = rusqlite::Error::SqliteFailure(failure, Some("database or disk is full".into()));
+        assert_eq!(
+            cause(&anyhow::Error::new(failed).context("Could not save the conversation")),
+            Cause::DiskFull
+        );
+        assert_eq!(
+            cause(&anyhow::anyhow!("opaque failure").context("profile under /disk/full")),
+            Cause::Unavailable
+        );
+        assert_eq!(text("request blocked"), Cause::Unavailable);
     }
 
     #[test]
