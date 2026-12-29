@@ -101,29 +101,34 @@ impl Readiness {
             writes.chats.remove(chat);
             !writes.chats.is_empty()
         });
-        self.admission_settled(chat);
     }
 
-    /// A prompt whose receipt could not be saved leaves the chat blocked under that storage cause.
-    pub(super) fn blocked_admission(&self, chat: &str, cause: crate::storage_notice::Cause) {
-        let mut failed = crate::lock(&self.admissions);
-        let writes = failed.entry(cause.code()).or_insert_with(|| FailedWrites {
-            reason: Reason::new(
-                "storage",
-                cause.code(),
-                &format!("A prompt could not be saved. {}", cause.action()),
-            ),
-            chats: HashSet::new(),
-        });
-        writes.chats.insert(chat.to_owned());
+    pub(super) fn forget_chat(&self, chat: &str) {
+        self.settled_reply(chat);
+        Self::clear_admission(&mut crate::lock(&self.admissions), chat);
     }
 
-    /// A later durable write for the chat (or its deletion) clears a blocked admission.
-    pub(super) fn admission_settled(&self, chat: &str) {
-        crate::lock(&self.admissions).retain(|_, writes| {
+    fn clear_admission(failed: &mut BTreeMap<&'static str, FailedWrites>, chat: &str) {
+        failed.retain(|_, writes| {
             writes.chats.remove(chat);
             !writes.chats.is_empty()
         });
+    }
+
+    /// Only the latest admission attempt for this chat describes what is blocked.
+    pub(super) fn admission_result(&self, chat: &str, result: anyhow::Result<()>) -> Result<(), crate::RpcError> {
+        let mut failed = crate::lock(&self.admissions);
+        Self::clear_admission(&mut failed, chat);
+        result.map_err(|error| {
+            let cause = crate::storage_notice::cause(&error);
+            let message = format!("A prompt could not be saved. {}", cause.action());
+            let writes = failed.entry(cause.code()).or_insert_with(|| FailedWrites {
+                reason: Reason::new("storage", cause.code(), &message),
+                chats: HashSet::new(),
+            });
+            writes.chats.insert(chat.to_owned());
+            crate::RpcError::new(-32603, cause.code(), message)
+        })
     }
 
     pub(super) fn record_degradation(&self, component: &str, code: &str, message: &str) {
@@ -407,10 +412,14 @@ mod tests {
         use crate::storage_notice::Cause;
         let readiness = Readiness::new();
         crate::lock(&readiness.observation).sampled = Some(Instant::now());
-        for chat in ["private-a", "private-b", "private-a"] {
-            readiness.blocked_admission(chat, Cause::DiskFull);
-        }
-        readiness.blocked_admission("private-c", Cause::Locked);
+        let refuse = |chat: &str, message: &'static str| {
+            assert!(readiness.admission_result(chat, Err(anyhow::anyhow!(message))).is_err());
+        };
+        refuse("private-a", "database is locked");
+        refuse("private-a", "database or disk is full");
+        assert_eq!(readiness.snapshot(false).reasons.len(), 1);
+        refuse("private-b", "database or disk is full");
+        refuse("private-c", "database is locked");
         let status = readiness.snapshot(false);
         assert_eq!(status.state, State::Degraded);
         assert_eq!(status.reasons.len(), 2);
@@ -418,14 +427,15 @@ mod tests {
         assert_eq!(status.reasons[0].message, format!("A prompt could not be saved. {}", Cause::DiskFull.action()));
         assert_eq!(status.reasons[1].code, "storage_locked");
         assert!(!serde_json::to_string(&status).unwrap().contains("private-"));
-        readiness.admission_settled("unrelated");
-        readiness.admission_settled("private-a");
-        assert_eq!(readiness.snapshot(false).reasons.len(), 2);
+        assert!(readiness.admission_result("unrelated", Ok(())).is_ok());
+        assert!(readiness.admission_result("private-a", Ok(())).is_ok());
         readiness.settled_reply("private-c");
+        assert_eq!(readiness.snapshot(false).reasons.len(), 2);
+        readiness.forget_chat("private-c");
         let remaining = readiness.snapshot(false);
         assert_eq!(remaining.reasons.len(), 1);
         assert_eq!(remaining.reasons[0].code, "disk_full");
-        readiness.admission_settled("private-b");
+        assert!(readiness.admission_result("private-b", Ok(())).is_ok());
         assert_eq!(readiness.snapshot(false).state, State::Ready);
     }
 }

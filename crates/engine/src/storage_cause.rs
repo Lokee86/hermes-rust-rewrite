@@ -67,14 +67,10 @@ pub fn cause(error: &anyhow::Error) -> Cause {
     // An outer context may include arbitrary folder names such as "blocked".
     // A rusqlite failure's message is on its own layer while source() points at the
     // bare SQLite code, so read that message rather than only the root cause.
-    let sqlite: Vec<String> = error.chain()
-        .filter_map(|layer| layer.downcast_ref::<rusqlite::Error>().map(|failed| failed.to_string()))
-        .collect();
-    let text = std::iter::once(error.root_cause().to_string())
-        .chain(sqlite)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
+    let text = error.chain().find_map(|layer| match layer.downcast_ref::<rusqlite::Error>() {
+        Some(rusqlite::Error::SqliteFailure(_, Some(message))) => Some(message.to_ascii_lowercase()),
+        _ => None,
+    }).unwrap_or_else(|| error.root_cause().to_string().to_ascii_lowercase());
     if text.contains("is locked") {
         return Cause::Locked;
     }
