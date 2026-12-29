@@ -130,10 +130,11 @@ gateway startup and window rendering.
 
 `Library::probe_storage(&mut validated)` is the bounded store check used by periodic
 readiness samples. It reads the catalog revision, opens the catalog lock file for
-write access and stamps the sessions directory without loading the catalog, and
+read and write access and checks the sessions directory, database and write-ahead log metadata. It
 loads and validates the catalog (including its chat directory checks) only when
-that mark changed or `validated` is empty; a failed check drops `validated` so a
-later sample validates again. Run
+that mark changes or `validated` is empty. A failed check clears the mark so the
+next sample validates again. External writers must advance the catalog revision.
+Metadata alone cannot detect every change on coarse timestamp filesystems. Run
 `cargo test --locked -p mercury-library --lib storage_probe::tests`, and
 `cargo test --locked -p mercury-library --lib measure_readiness_store_probe -- --ignored --nocapture`
 to print catalog reads, directory checks, lock time and latency at 1, 100 and 500 chats.

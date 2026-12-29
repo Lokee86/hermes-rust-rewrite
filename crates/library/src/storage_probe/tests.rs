@@ -144,6 +144,27 @@ fn an_unreadable_store_fails_and_repairs_with_a_fresh_validation() {
 }
 
 #[test]
+fn a_wal_edit_without_a_revision_bump_invalidates_readiness() {
+    let temp = tempfile::tempdir().unwrap();
+    let library = seeded(temp.path(), 1);
+    let db = rusqlite::Connection::open(temp.path().join("mercury.db")).unwrap();
+    db.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+    let mut validated = None;
+    library.probe_storage(&mut validated).unwrap();
+    let revision = library.catalog_revision().unwrap();
+    let body: String = db.query_row("SELECT body FROM records WHERE document = 'catalog' AND kind = 'session'", [], |row| row.get(0)).unwrap();
+    assert_eq!(db.execute("UPDATE records SET body = '{' WHERE document = 'catalog' AND kind = 'session'", []).unwrap(), 1);
+    assert_eq!(library.catalog_revision(), Some(revision));
+    assert!(library.probe_storage(&mut validated).is_err());
+    assert!(validated.is_none());
+    db.execute("UPDATE records SET body = ?1 WHERE document = 'catalog' AND kind = 'session'", [body]).unwrap();
+    library.probe_storage(&mut validated).unwrap();
+    reset();
+    library.probe_storage(&mut validated).unwrap();
+    assert_eq!((reads(), checks()), (0, 0));
+}
+
+#[test]
 fn a_damaged_catalog_is_refused_and_recovered_after_repair() {
     let temp = tempfile::tempdir().unwrap();
     let library = Library::open(temp.path()).unwrap();

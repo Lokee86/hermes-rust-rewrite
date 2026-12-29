@@ -5,7 +5,10 @@ use super::*;
 /// validated. It holds no catalog data; only a change invalidates it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StorageMark {
+    root: PathBuf,
     revision: i64,
+    database_modified: std::time::SystemTime,
+    wal: Option<(u64, std::time::SystemTime)>,
     sessions_modified: std::time::SystemTime,
 }
 
@@ -32,12 +35,25 @@ impl Library {
     /// The catalog revision, lock file access and chat directory listing are
     /// constant work, independent of how many chats the profile holds.
     fn storage_mark(&self) -> Result<StorageMark> {
-        OpenOptions::new().write(true).create(true).truncate(false).open(self.root.join("library.lock"))?;
+        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.root.join("library.lock"))?;
         let revision = db::document_revision(&self.root, CATALOG)?
             .context("The native conversation catalog is missing")?;
         let sessions = fs::symlink_metadata(self.root.join("sessions"))?;
         ensure!(sessions.file_type().is_dir(), "The library sessions directory is missing or damaged");
-        Ok(StorageMark { revision, sessions_modified: sessions.modified()? })
+        // External SQLite writes can change a record without advancing our revision.
+        // While a connection remains open, the only new bytes may be in the WAL.
+        let wal = match fs::symlink_metadata(self.root.join("mercury.db-wal")) {
+            Ok(file) => Some((file.len(), file.modified()?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(StorageMark {
+            root: self.root.clone(),
+            revision,
+            database_modified: fs::metadata(self.root.join(db::FILE))?.modified()?,
+            wal,
+            sessions_modified: sessions.modified()?,
+        })
     }
 }
 

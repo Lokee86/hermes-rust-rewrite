@@ -935,10 +935,10 @@ impl Library {
     }
 
     fn checked_directory(&self, id: &str) -> Result<PathBuf> {
-        #[cfg(test)]
-        storage_probe::DIRECTORY_CHECKS.with(|checks| checks.set(checks.get() + 1));
         ensure!(safe_id(id), "Invalid native conversation identifier");
         let directory = self.root.join("sessions").join(id);
+        #[cfg(test)]
+        storage_probe::DIRECTORY_CHECKS.with(|checks| checks.set(checks.get() + 1));
         ensure!(
             !fs::symlink_metadata(&directory)
                 .context("The conversation directory is missing")?
