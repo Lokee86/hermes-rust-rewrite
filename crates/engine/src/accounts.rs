@@ -9,7 +9,7 @@
 use crate::{CancellationToken, Config, Session};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::{Path, PathBuf}, time::Duration};
 use tokio::time::{Instant, sleep};
@@ -629,6 +629,55 @@ async fn xai_token_url(client: &Client, state: &Value) -> Result<String> {
     }
 }
 
+/// What a refused token refresh proves about the saved grant. A rate limit, an outage or
+/// a request the provider calls invalid leaves the grant usable, so the next attempt
+/// retries it; only a grant the provider has ended asks the operator to sign in again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshVerdict {
+    SignInAgain,
+    Retry,
+}
+
+/// The provider codes that end a grant. `invalid_request` is not one: it describes the
+/// request this client shapes, not the operator's sign-in.
+const SPENT_GRANT_CODES: [&str; 6] = [
+    "invalid_grant",
+    "invalid_token",
+    "token_invalidated",
+    "token_revoked",
+    "unauthorized_client",
+    "refresh_token_reused",
+];
+
+fn provider_error_code(body: &Value) -> Option<&str> {
+    let error = body.get("error")?;
+    error.as_str().or_else(|| error.get("code").and_then(Value::as_str))
+}
+
+fn refresh_verdict(status: StatusCode, body: &Value) -> RefreshVerdict {
+    let code = provider_error_code(body);
+    let ended = code.is_some_and(|code| SPENT_GRANT_CODES.contains(&code));
+    match status.as_u16() {
+        401 | 403 => RefreshVerdict::SignInAgain,
+        400 if ended || code.is_none() => RefreshVerdict::SignInAgain,
+        _ => RefreshVerdict::Retry,
+    }
+}
+
+/// A temporary refusal says the saved sign-in survived, so nobody re-authorizes a grant the
+/// provider never ended.
+fn refusal(id: &str, status: StatusCode, body: &Value) -> anyhow::Error {
+    match refresh_verdict(status, body) {
+        RefreshVerdict::SignInAgain => anyhow::anyhow!(
+            "Token refresh returned HTTP {status}. Sign in again in Settings › Accounts"
+        ),
+        RefreshVerdict::Retry => anyhow::anyhow!(
+            "Token refresh returned HTTP {status}. The saved {} sign-in is unchanged; try again later.",
+            name(id)
+        ),
+    }
+}
+
 async fn refresh(id: &str, state: Value) -> Result<Value> {
     let refresh = state["refresh_token"].as_str().filter(|t| !t.is_empty()).context("The session expired. Sign in again in Settings › Accounts")?.to_owned();
     let client = client(id)?;
@@ -642,8 +691,13 @@ async fn refresh(id: &str, state: Value) -> Result<Value> {
     };
     let response = client.post(url).header("Accept", "application/json").form(&form).send().await
         .map_err(|error| crate::privacy::redacted_request_error("Token refresh failed", error, &[refresh_secret.as_str()]))?;
-    ensure!(response.status().is_success(), "Token refresh returned HTTP {}. Sign in again in Settings › Accounts", response.status());
-    let body: Value = response.json().await?;
+    let status = response.status();
+    let payload = response.bytes().await.context("Token refresh returned no answer")?;
+    let body: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(refusal(id, status, &body));
+    }
+    ensure!(!body.is_null(), "Token refresh returned an unreadable answer");
     if id == "minimax-oauth" {
         Ok(json!({"access_token":body["access_token"],"refresh_token":body["refresh_token"].as_str().or(state["refresh_token"].as_str()),"expires_at":expiry_unix(body["expired_in"].as_i64().unwrap_or(3600))}))
     } else { token_state(&body, Some(&state), json!({})) }
@@ -842,6 +896,84 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(renewed["access_token"], "codex-renewed");
         assert_eq!(renewed["refresh_token"], "codex-next");
+    }
+
+    /// A refusal the provider can recover from never reads as an expired sign-in: only a
+    /// grant the provider has ended may send the operator through a new device flow.
+    #[tokio::test]
+    async fn a_rate_limited_refresh_keeps_the_saved_sign_in() {
+        use axum::{Form, Json, Router, http::StatusCode, routing::post};
+        type Fields = BTreeMap<String, String>;
+        let app = Router::new().route(
+            "/token",
+            post(|Form(fields): Form<Fields>| async move {
+                let (status, body) = match fields["refresh_token"].as_str() {
+                    "rate-limited" => (StatusCode::TOO_MANY_REQUESTS, json!({"error":"rate_limited"})),
+                    "outage" => (StatusCode::SERVICE_UNAVAILABLE, json!({"error":"server_error"})),
+                    "spent" => (StatusCode::BAD_REQUEST, json!({"error":"invalid_grant"})),
+                    "revoked" => (StatusCode::UNAUTHORIZED, json!({"error":{"code":"invalid_token"}})),
+                    _ => (StatusCode::OK, json!({"access_token":"codex-renewed","expires_in":3600})),
+                };
+                (status, Json(body))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        CODEX_FIXTURE.scope(url, async {
+            for grant in ["rate-limited", "outage"] {
+                let error = refresh("openai-codex", json!({"refresh_token":grant}))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(!error.contains("Sign in again"), "{}: {}", grant, error);
+                assert!(error.contains("try again later"), "{}: {}", grant, error);
+            }
+            for grant in ["spent", "revoked"] {
+                let error = refresh("openai-codex", json!({"refresh_token":grant}))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("Sign in again in Settings"),
+                    "{}: {}",
+                    grant,
+                    error
+                );
+            }
+            let renewed = refresh("openai-codex", json!({"refresh_token":"fresh"}))
+                .await
+                .unwrap();
+            assert_eq!(renewed["access_token"], "codex-renewed");
+        })
+        .await;
+    }
+
+    /// A temporary refusal spends nothing: the saved grant stays exactly as it was.
+    #[tokio::test]
+    async fn a_temporary_refresh_refusal_leaves_the_saved_grant_in_place() {
+        use axum::{Form, Json, Router, http::StatusCode, routing::post};
+        type Fields = BTreeMap<String, String>;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts-oauth.json");
+        let saved = json!({"xai-oauth": {"access_token": "old", "refresh_token": "refresh-fixture", "expires_at": 0}}).to_string();
+        std::fs::write(&path, &saved).unwrap();
+        let app = Router::new().route(
+            "/oauth/token",
+            post(|Form(_fields): Form<Fields>| async move {
+                (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":"rate_limited"})))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/oauth/token", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = XAI_FIXTURE.scope(url, access_token_in(dir.path(), "xai-oauth"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("HTTP 429"), "{}", error);
+        assert!(!error.contains("Sign in again"), "{}", error);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved, "a rate limit spends nothing");
     }
 
     #[tokio::test]
