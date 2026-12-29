@@ -659,7 +659,7 @@ fn refresh_verdict(status: StatusCode, body: &Value) -> RefreshVerdict {
     let ended = code.is_some_and(|code| SPENT_GRANT_CODES.contains(&code));
     match status.as_u16() {
         401 | 403 => RefreshVerdict::SignInAgain,
-        400 if ended || code.is_none() => RefreshVerdict::SignInAgain,
+        400 if ended => RefreshVerdict::SignInAgain,
         _ => RefreshVerdict::Retry,
     }
 }
@@ -910,6 +910,8 @@ pub(super) mod tests {
                 let (status, body) = match fields["refresh_token"].as_str() {
                     "rate-limited" => (StatusCode::TOO_MANY_REQUESTS, json!({"error":"rate_limited"})),
                     "outage" => (StatusCode::SERVICE_UNAVAILABLE, json!({"error":"server_error"})),
+                    "bad-request" => (StatusCode::BAD_REQUEST, json!({"error":"invalid_request"})),
+                    "no-code" => (StatusCode::BAD_REQUEST, json!({})),
                     "spent" => (StatusCode::BAD_REQUEST, json!({"error":"invalid_grant"})),
                     "revoked" => (StatusCode::UNAUTHORIZED, json!({"error":{"code":"invalid_token"}})),
                     _ => (StatusCode::OK, json!({"access_token":"codex-renewed","expires_in":3600})),
@@ -921,7 +923,7 @@ pub(super) mod tests {
         let url = format!("http://{}/token", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         CODEX_FIXTURE.scope(url, async {
-            for grant in ["rate-limited", "outage"] {
+            for grant in ["rate-limited", "outage", "bad-request", "no-code"] {
                 let error = refresh("openai-codex", json!({"refresh_token":grant}))
                     .await
                     .unwrap_err()
