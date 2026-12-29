@@ -117,9 +117,13 @@ Version-one catalogs written before these fields existed upgrade additively.
 `Library::catalog_snapshot()` reads and validates the catalog once for related
 views. A snapshot owns its metadata and releases the catalog lock before
 filtering or sorting. Use `has_sessions` for an existence check, `list_sessions`
-for ordered results and `session` for a specific ID. A new refresh takes a new
-snapshot so another window's changes become visible. Writes and recovery still
-go through the live library.
+for ordered results, `session` for a specific ID, `authority_sessions` for every
+validated chat and `pending_memory_deletions`/`memory_deletion_source` for the
+memory deletion journal. A new refresh takes a new snapshot so another window's
+changes become visible. Writes and recovery still go through the live library.
+`Library::session_current(id)` revalidates one chat's current catalog record and
+directory without scanning every other chat; use it before acting on a snapshot
+summary that may be stale.
 
 Run `cargo test --locked -p mercury-library --lib catalog_snapshot::tests`
 for selection, filter and missing-folder checks. To compare six separate

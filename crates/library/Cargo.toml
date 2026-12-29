@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 mercury-engine = { path = "../engine" }

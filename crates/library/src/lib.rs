@@ -24,6 +24,8 @@ pub use import::{
 };
 pub use branches::{BranchBusy, BranchOrigin};
 pub use catalog_snapshot::CatalogSnapshot;
+#[cfg(any(test, feature = "test-support"))]
+pub use catalog_snapshot::{catalog_read_count, reset_catalog_read_count};
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
 pub use lifecycle::{ArchiveFilter, DeletionArchive, DeletionGuard, GuardedDeletion, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, NativeRestoreRequest, NativeRestoreTarget, inspect_native_backup};
@@ -741,6 +743,46 @@ impl Library {
         )
     }
 
+    /// Resolve one chat's current catalog metadata and validate its directory
+    /// without reading or validating every other chat in the catalog.
+    pub fn session_current(&self, id: &str) -> Result<SessionSummary> {
+        ensure!(safe_id(id), "Invalid native conversation identifier");
+        self.holding_catalog(|| {
+            let record = match db::read_record(&self.root, CATALOG, "session", id)? {
+                Some(body) => serde_json::from_str(&body)
+                    .context("Could not read the native conversation catalog")?,
+                None => {
+                    if db::document_revision(&self.root, CATALOG)?.is_some() {
+                        return Err(anyhow::anyhow!("Conversation does not exist in this library"));
+                    }
+                    let legacy = self.root.join("library.json");
+                    let mut catalog: Catalog = match File::open(&legacy) {
+                        Ok(file) => serde_json::from_reader(file)
+                            .context("Could not read the native conversation catalog")?,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            Catalog::default()
+                        }
+                        Err(error) => {
+                            return Err(error)
+                                .context("Could not open the native conversation catalog");
+                        }
+                    };
+                    migrate_project_folders(&mut catalog);
+                    validate_catalog(&catalog)?;
+                    catalog
+                        .sessions
+                        .into_iter()
+                        .find(|record| record.id == id)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Conversation does not exist in this library")
+                        })?
+                }
+            };
+            self.checked_directory(id)?;
+            Ok(self.summary(&record))
+        })
+    }
+
     pub fn session_dir(&self, id: &str) -> Result<PathBuf> {
         self.with_catalog(false, |catalog| {
             find_session(catalog, id)?;
@@ -991,8 +1033,8 @@ impl Library {
 
     /// Caller holds `library.lock` through `holding_catalog`.
     fn locked_catalog<T>(&self, save: bool, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
-        #[cfg(test)]
-        catalog_snapshot::CATALOG_READS.set(catalog_snapshot::CATALOG_READS.get() + 1);
+        #[cfg(any(test, feature = "test-support"))]
+        catalog_snapshot::record_catalog_read(&self.root);
         let mut db = db::open(&self.root)?;
         let saved = db::read_document(&mut db, CATALOG)?;
         // The catalog was this file before the database.

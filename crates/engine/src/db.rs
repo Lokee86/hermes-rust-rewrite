@@ -361,6 +361,18 @@ fn document_body(db: &Connection, name: &str) -> Result<Option<String>> {
     Ok(db.query_row("SELECT body FROM documents WHERE name = ?1", [name], |row| row.get(0)).optional()?)
 }
 
+/// Read one record from a stored document without loading the rest.
+pub fn read_record(root: &Path, document: &str, kind: &str, id: &str) -> Result<Option<String>> {
+    let Some(db) = open_existing(root)? else { return Ok(None) };
+    Ok(db
+        .query_row(
+            "SELECT body FROM records WHERE document = ?1 AND kind = ?2 AND id = ?3",
+            params![document, kind, id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 pub fn read_document(db: &mut Connection, name: &str) -> Result<Option<Document>> {
     let read = db.transaction()?;
     read_document_in(&read, name)
