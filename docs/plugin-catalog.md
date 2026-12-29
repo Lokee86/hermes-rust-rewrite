@@ -46,9 +46,10 @@ flag as `catalog_default`, false for an installed plugin whose name is not a def
 Category counts follow the current view. If hiding a default removes the selected category,
 the Market shows **All categories** until that category is available again or you pick another one.
 
-The published catalog's `removed` list becomes the profile's withdrawal list. A withdrawal is
-reported for an installed plugin and is never applied to a plugin that is not installed; an installed
-copy is reported, never removed.
+The published catalog's `removed` list becomes the profile's withdrawal list. Mercury reports
+withdrawn plugins that are installed and leaves their files in place. If the list or any of its
+records is malformed, Mercury keeps the previous catalog, ETag and withdrawals and skips automatic
+updates for that refresh. Older catalogs can omit the list. An empty list means no withdrawals.
 
 ## The reconciled slate
 

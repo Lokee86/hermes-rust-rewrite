@@ -72,6 +72,7 @@ pub(super) struct Readiness {
     observation: Mutex<Observation>,
     recovery: Mutex<Vec<Reason>>,
     unsaved: Mutex<BTreeMap<&'static str, FailedWrites>>,
+    admissions: Mutex<BTreeMap<&'static str, FailedWrites>>,
     local_running: Arc<AtomicBool>,
 }
 impl Readiness {
@@ -100,6 +101,34 @@ impl Readiness {
             writes.chats.remove(chat);
             !writes.chats.is_empty()
         });
+    }
+
+    pub(super) fn forget_chat(&self, chat: &str) {
+        self.settled_reply(chat);
+        Self::clear_admission(&mut crate::lock(&self.admissions), chat);
+    }
+
+    fn clear_admission(failed: &mut BTreeMap<&'static str, FailedWrites>, chat: &str) {
+        failed.retain(|_, writes| {
+            writes.chats.remove(chat);
+            !writes.chats.is_empty()
+        });
+    }
+
+    /// Only the latest admission attempt for this chat describes what is blocked.
+    pub(super) fn admission_result(&self, chat: &str, result: anyhow::Result<()>) -> Result<(), crate::RpcError> {
+        let mut failed = crate::lock(&self.admissions);
+        Self::clear_admission(&mut failed, chat);
+        result.map_err(|error| {
+            let cause = crate::storage_notice::cause(&error);
+            let message = format!("A prompt could not be saved. {}", cause.action());
+            let writes = failed.entry(cause.code()).or_insert_with(|| FailedWrites {
+                reason: Reason::new("storage", cause.code(), &message),
+                chats: HashSet::new(),
+            });
+            writes.chats.insert(chat.to_owned());
+            crate::RpcError::new(-32603, cause.code(), message)
+        })
     }
 
     pub(super) fn record_degradation(&self, component: &str, code: &str, message: &str) {
@@ -235,6 +264,7 @@ impl Readiness {
         let mut reasons = observation.reasons.clone();
         reasons.extend(crate::lock(&self.recovery).iter().cloned());
         reasons.extend(crate::lock(&self.unsaved).values().map(|row| row.reason.clone()));
+        reasons.extend(crate::lock(&self.admissions).values().map(|row| row.reason.clone()));
         match observation.sampled {
             None => reasons.push(Reason::new(
                 "readiness",
@@ -375,5 +405,37 @@ mod tests {
         let readiness = Readiness::new();
         assert_eq!(readiness.snapshot(false).state, State::Degraded);
         assert_eq!(readiness.snapshot(true).state, State::Draining);
+    }
+
+    #[test]
+    fn a_blocked_admission_is_reported_until_a_chat_admits_or_is_deleted() {
+        use crate::storage_notice::Cause;
+        let readiness = Readiness::new();
+        crate::lock(&readiness.observation).sampled = Some(Instant::now());
+        let refuse = |chat: &str, message: &'static str| {
+            assert!(readiness.admission_result(chat, Err(anyhow::anyhow!(message))).is_err());
+        };
+        refuse("private-a", "database is locked");
+        refuse("private-a", "database or disk is full");
+        assert_eq!(readiness.snapshot(false).reasons.len(), 1);
+        refuse("private-b", "database or disk is full");
+        refuse("private-c", "database is locked");
+        let status = readiness.snapshot(false);
+        assert_eq!(status.state, State::Degraded);
+        assert_eq!(status.reasons.len(), 2);
+        assert_eq!(status.reasons[0].code, "disk_full");
+        assert_eq!(status.reasons[0].message, format!("A prompt could not be saved. {}", Cause::DiskFull.action()));
+        assert_eq!(status.reasons[1].code, "storage_locked");
+        assert!(!serde_json::to_string(&status).unwrap().contains("private-"));
+        assert!(readiness.admission_result("unrelated", Ok(())).is_ok());
+        assert!(readiness.admission_result("private-a", Ok(())).is_ok());
+        readiness.settled_reply("private-c");
+        assert_eq!(readiness.snapshot(false).reasons.len(), 2);
+        readiness.forget_chat("private-c");
+        let remaining = readiness.snapshot(false);
+        assert_eq!(remaining.reasons.len(), 1);
+        assert_eq!(remaining.reasons[0].code, "disk_full");
+        assert!(readiness.admission_result("private-b", Ok(())).is_ok());
+        assert_eq!(readiness.snapshot(false).state, State::Ready);
     }
 }

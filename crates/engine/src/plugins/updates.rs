@@ -138,14 +138,27 @@ fn catalog_default(entry: &Value) -> bool {
         && entry.get("default") == Some(&Value::Bool(true))
 }
 
+fn withdrawals(live: &Value) -> Result<Vec<Withdrawn>> {
+    let Some(removed) = live.get("removed") else { return Ok(Vec::new()); };
+    let rows = removed.as_array().context("The plugin catalog withdrawal list is invalid")?;
+    rows.iter().map(|row| {
+        ensure!(row.is_object(), "The plugin catalog has an invalid withdrawal");
+        let item: Withdrawn = serde_json::from_value(row.clone())
+            .map_err(|_| anyhow::anyhow!("The plugin catalog has an invalid withdrawal"))?;
+        ensure!(!item.name.is_empty() && !item.name.contains(char::is_whitespace)
+            && !item.name.contains(char::is_control), "The plugin catalog has an invalid withdrawal name");
+        Ok(item)
+    }).collect()
+}
+
 /// Rows from the catalog the upstream agent publishes, leaving out hidden and withdrawn plugins. Rows for
 /// every system stay in, so a cache carried to another system in a profile export still offers
-/// that system's plugins. One malformed entry drops that entry only.
+/// that system's plugins. One malformed listing drops that listing only. A malformed withdrawal
+/// rejects the refresh because ignoring it could make a withdrawn plugin eligible for updates.
 pub fn parse_live(json: &[u8]) -> Result<(Vec<Row>, Vec<Withdrawn>)> {
     ensure!(json.len() <= MAX_LIVE_BYTES, "The plugin catalog is too large");
     let live: Value = serde_json::from_slice(json).context("The plugin catalog is not JSON")?;
-    let withdrawn: Vec<Withdrawn> = live["removed"].as_array().into_iter().flatten()
-        .filter_map(|row| serde_json::from_value(row.clone()).ok()).collect();
+    let withdrawn = withdrawals(&live)?;
     let field = |entry: &Value, key: &str| entry[key].as_str().unwrap_or_default().to_owned();
     let rows: Vec<Row> = live["entries"].as_array().context("The plugin catalog has no entries")?.iter()
         .filter(|entry| entry["hidden"].as_bool() != Some(true))
@@ -657,6 +670,50 @@ mod tests {
         let outcomes = update_all(home.path(), &bundled_rows, |_, entry, _| Ok(record(&entry.name, &entry.sha, true))).unwrap();
         assert_eq!(outcomes, [Outcome::Updated { name: "hermes_otel".into(), from: sha('1'), to: sha('2') }],
             "only the ID whose pin moved is updated; its hyphenated twin is a different plugin");
+    }
+
+    #[test]
+    fn malformed_withdrawals_preserve_the_last_good_catalog_and_validator() {
+        let home = tempfile::tempdir().unwrap();
+        let entries = serde_json::json!([{"name":"kept","repo":"https://github.com/a/b","sha":sha('a')}]);
+        let initial = apply_catalog(home.path(), Ok(Fetched::Changed {
+            body: live(entries, serde_json::json!([{"name":"retired"}])),
+            etag: Some("previous".into()),
+        })).unwrap();
+        assert_eq!(initial.catalog_error, None);
+        assert_eq!(initial.withdrawn[0].name, "retired");
+        let previous = std::fs::read(cache(home.path())).unwrap();
+        for removed in [
+            serde_json::json!(null),
+            serde_json::json!({"name":"retired"}),
+            serde_json::json!([["retired","reason"]]),
+            serde_json::json!([{"name":"other"},{"name":"retired","reason":{"private-marker":true}}]),
+            serde_json::json!([{"reason":"missing name"}]),
+            serde_json::json!([{"name":""}]),
+            serde_json::json!([{"name":"retired "}]),
+            serde_json::json!([{"name":"retired\u{0}"}]),
+        ] {
+            let entries = serde_json::json!([{"name":"retired","repo":"https://github.com/a/b","sha":sha('b')}]);
+            let failed = apply_catalog(home.path(), Ok(Fetched::Changed {
+                body: live(entries, removed), etag: Some("bad".into()),
+            })).unwrap();
+            assert!(!failed.catalog_error.as_deref().unwrap().contains("private-marker"));
+            assert!(failed.outcomes.is_empty());
+            assert_eq!(failed.etag, initial.etag);
+            assert_eq!(failed.withdrawn, initial.withdrawn);
+            assert_eq!(std::fs::read(cache(home.path())).unwrap(), previous);
+        }
+    }
+
+    #[test]
+    fn absent_and_empty_withdrawal_lists_remain_valid() {
+        let entries = serde_json::json!([{"name":"kept","repo":"https://github.com/a/b","sha":sha('a')}]);
+        let legacy = serde_json::json!({"entries":entries}).to_string().into_bytes();
+        for body in [legacy, live(entries, serde_json::json!([]))] {
+            let (rows, withdrawn) = parse_live(&body).unwrap();
+            assert_eq!(rows[0].name, "kept");
+            assert!(withdrawn.is_empty());
+        }
     }
 
     #[test]
