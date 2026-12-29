@@ -117,7 +117,7 @@ the original action.
 
 When using the [whole-profile importer](../crates/library/README.md#review-messaging-connections), check the platform entries in the returned `pending` list. Confirm the source account, channel and allowlist against the original profile. If package aliases appear in both the enabled and disabled lists, resolve the conflict in the source profile and preview again. Keep that profile until you have reviewed every destination. A paused routine with an old channel target needs a new destination before you resume it.
 
-The preview checks account and routing conflicts separately for Feishu/Lark, Weixin and QQ Bot. Feishu and Lark share one package review. If it flags a conflict, compare the named fields in `config.yaml` and `gateway.json` against the intended account and conversation. Correct the source and repeat the preview. The report lists the field names and source locations without copying their values.
+The preview checks account, routing and access policy conflicts separately for Feishu/Lark, Weixin and QQ Bot. Feishu and Lark share one package review. The preview compares direct and group allowlists by membership, so two lists with the same count can still conflict. Reordering a list or repeating a member does not trigger a warning. If it flags a conflict, compare the named fields in `config.yaml` and `gateway.json` against the intended account and conversation. Correct the source and repeat the preview. The report lists the field names and source locations without copying their values.
 
 - **Feishu/Lark, Weixin and QQ Bot** use upstream catalog packages. Check the package in **Capabilities → Plugins** for the destination profile. If the report flags an unavailable, withdrawn or unverified package, leave it inactive. An enabled package alone cannot deliver messages through this gateway. Reauthorize only when a compatible transport is available and you have reviewed the account and routing.
 - **DingTalk, WeCom and Yuanbao** are unsupported upstream Labs integrations. Their settings stay in the source profile. No sign-in is required in Mercury.
@@ -223,6 +223,8 @@ The main window records that it is running in the profile folder, and removes th
 The notice is consumed only once it is shown. A launch that stops before the window is usable leaves it for the next one, and a newer crash never replaces it. A protocol handoff to an already running window, a secondary chat window opened with `--open-session`, and the headless `gateway`, `--help` and `--version` commands neither create nor consume the notice.
 
 ## Recover a chat without resending
+
+If Mercury says a reply was not saved because storage is full, copy it before leaving the chat. Check both free space and the account’s storage quota on the machine holding the profile. A quota can prevent writes even when the volume has room. Check which actions already ran before trying again.
 
 If a chat's folder has disappeared, Desktop offers **Move chat**. Select a project on the chat's machine or enter an existing absolute path there. **Browse…** opens the folder picker for a local chat. A remote chat uses its own gateway to check the destination. The move changes where new tools run and leaves the transcript, attachments and project files in place.
 

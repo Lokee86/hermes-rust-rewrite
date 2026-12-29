@@ -150,16 +150,21 @@ impl ImageShrinks {
         if usable.is_empty() { return; }
         let entries = self.routes.entry(provider.route_identity()).or_default();
         let mut touched: HashSet<[u8; 32]> = HashSet::new();
-        for (original, shrunk) in usable {
-            let mut chained = false;
-            for entry in entries.iter_mut() {
-                if entry.url == *original {
-                    entry.url.clone_from(shrunk);
-                    touched.insert(entry.digest);
-                    chained = true;
-                }
+        // Each slot was shrunk from the input of this pass. Only outputs from an
+        // earlier pass can be chain links. Visit each old entry once, before
+        // inserting direct mappings, even if several slots share the same bytes.
+        let mut chained = HashSet::new();
+        for entry in entries.iter_mut() {
+            if let Some((original, shrunk)) = usable.iter().rev().copied()
+                .find(|(source, _)| source == &entry.url)
+            {
+                chained.insert(original.as_str());
+                entry.url.clone_from(shrunk);
+                touched.insert(entry.digest);
             }
-            if chained { continue; }
+        }
+        for (original, shrunk) in usable {
+            if chained.contains(original.as_str()) { continue; }
             let digest = url_digest(original);
             if let Some(entry) = entries.iter_mut().find(|entry| entry.digest == digest) {
                 entry.url.clone_from(shrunk);
@@ -1229,6 +1234,44 @@ mod tests {
         let applied: Vec<&str> = rebuilt[0]["content"].as_array().unwrap().iter()
             .map(|part| part["image_url"]["url"].as_str().unwrap()).collect();
         assert_eq!(applied, pass2.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn overlapping_inputs_in_one_pass_replay_independently_of_slot_order() {
+        let route = provider("http://127.0.0.1:1/v1", "model-a");
+        let first = String::from("data:image/png;base64,ORIGINAL");
+        let second = String::from("data:image/jpeg;base64,SMALL");
+        let last = String::from("data:image/jpeg;base64,TINY");
+        let originals = [first, second.clone()];
+        let outputs = [second, last];
+        let mut replacements = replacement_pairs(&originals, &outputs);
+        for _ in 0..2 {
+            let mut cache = ImageShrinks::default();
+            cache.record(&route, &replacements, &originals);
+            let mut rebuilt = image_messages(&originals);
+            assert_eq!(cache.apply(&mut rebuilt, &route), 2);
+            assert_eq!(rebuilt, image_messages(&outputs));
+            replacements.reverse();
+        }
+    }
+
+    #[test]
+    fn repeated_second_pass_inputs_only_update_their_original_keys() {
+        let route = provider("http://127.0.0.1:1/v1", "model-a");
+        let originals = urls("ORIGINAL", 2, "LARGE");
+        let shared = vec![String::from("data:image/jpeg;base64,SHARED"); 2];
+        let reduced = vec![String::from("data:image/jpeg;base64,TINY"); 2];
+        let mut cache = ImageShrinks::default();
+        cache.record(&route, &replacement_pairs(&originals, &shared), &originals);
+        cache.record(&route, &replacement_pairs(&shared, &reduced), &shared);
+
+        assert_eq!(cache.routes.values().next().unwrap().len(), 2);
+        let mut rebuilt = image_messages(&originals);
+        assert_eq!(cache.apply(&mut rebuilt, &route), 2);
+        assert_eq!(rebuilt, image_messages(&reduced));
+        let mut independent = image_messages(&shared);
+        assert_eq!(cache.apply(&mut independent, &route), 0);
+        assert_eq!(independent, image_messages(&shared));
     }
 
     #[test]

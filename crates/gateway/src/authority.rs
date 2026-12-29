@@ -1462,9 +1462,9 @@ impl Shared {
                 candidate = next.receipts.iter().find(|receipt| receipt.id == candidate.id)
                     .expect("candidate remains after queue settlement").clone();
             }
-            self.publish_member_turn(candidate.member_turn.as_ref(), || next.persist(&session.writer, None))
-                .map_err(|_| teams::denied())?
-                .map_err(RpcError::internal)?;
+            let persisted = self.publish_member_turn(candidate.member_turn.as_ref(), || next.persist(&session.writer, None))
+                .map_err(|_| teams::denied())?;
+            self.readiness.admission_result(&sid, persisted)?;
             view.authority = next;
             view.revision += 1;
             self.skill_curator.note_activity();

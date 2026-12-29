@@ -74,14 +74,28 @@ fn setting<'a>(block: &'a Yaml, field: &str) -> Option<&'a Yaml> {
     block.get(field).or_else(|| block["extra"].get(field))
 }
 
+// An allowlist describes membership. Order and repeated IDs do not change who can send.
+fn same_setting(field: &str, left: &Yaml, right: &Yaml) -> bool {
+    use std::collections::HashSet;
+    match (field, left, right) {
+        ("allowed_users" | "group_allowed_users", Yaml::Sequence(a), Yaml::Sequence(b)) => {
+            a.iter().collect::<HashSet<_>>() == b.iter().collect::<HashSet<_>>()
+        }
+        _ => left == right,
+    }
+}
+
 // Compare only settings for this package. Name disagreements without copying their values.
 fn routing_warning(label: &str, blocks: &[&Yaml]) -> String {
     let mut differing = vec![];
-    for field in ["account_id", "app_id", "domain", "home_channel"] {
+    for field in [
+        "account_id", "app_id", "domain", "home_channel",
+        "dm_policy", "group_policy", "allowed_users", "group_allowed_users",
+    ] {
         let mut values = blocks.iter()
             .filter_map(|block| setting(block, field))
             .filter(|value| !value.is_null() && !value.as_str().is_some_and(|s| s.trim().is_empty()));
-        if let Some(first) = values.next() && values.any(|value| value != first) {
+        if let Some(first) = values.next() && values.any(|value| !same_setting(field, first, value)) {
             differing.push(field);
         }
     }

@@ -280,6 +280,10 @@ async fn bundled_gateway_registers_discord_for_the_profile_owner() {
             cfg!(feature = "signal")
         );
         assert_eq!(
+            methods.contains(&json!(format!("messaging.profile.feishu.{method}"))),
+            cfg!(feature = "feishu")
+        );
+        assert_eq!(
             methods.contains(&json!(format!("messaging.profile.qqbot.{method}"))),
             cfg!(feature = "qqbot")
         );

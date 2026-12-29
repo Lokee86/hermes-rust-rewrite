@@ -393,7 +393,7 @@ so callers can show the operator what stayed behind.
 
 | Source | Review in the destination profile |
 | --- | --- |
-| Feishu/Lark (`feishu`), Weixin (`weixin`), QQ Bot (`qqbot`) | Check catalog availability and the installed package's pin, provenance and enablement. Review the account and routing before reauthorizing. The default gateway build has no live transport for these packages; the optional `qqbot` plugin feature provides a native QQ Bot transport. |
+| Feishu/Lark (`feishu`), Weixin (`weixin`), QQ Bot (`qqbot`) | Check catalog availability and the installed package's pin, provenance and enablement. Review the account and routing before reauthorizing. The default gateway build has no live transport for these packages; the optional `feishu` plugin feature provides a native Feishu/Lark transport. The optional `qqbot` plugin feature provides a native QQ Bot transport. |
 | DingTalk, WeCom including callback mode, Yuanbao | Unsupported upstream Labs integrations. Leave them inactive. |
 
 The preview checks platform sections in `config.yaml` and legacy
@@ -405,7 +405,9 @@ The reviewed plan binds both `config.yaml` and legacy `gateway.json` to their
 original bytes. Changing a private binding value after review requires a new
 preview even if its redacted field summary stays the same.
 For each catalog package, the preview and pending report flag conflicting
-`account_id`, `app_id`, `domain` and `home_channel` settings by field name.
+`account_id`, `app_id`, `domain`, `home_channel`, `dm_policy`, `group_policy`,
+`allowed_users` and `group_allowed_users` settings by field name. Allowlist
+comparisons ignore ordering and duplicates. Reports omit member identifiers.
 If the destination's catalog withdrawal record is unreadable or its installation
 index lists that package twice, the report asks for repair before review.
 A new profile without an update record uses the bundled catalog. The import
