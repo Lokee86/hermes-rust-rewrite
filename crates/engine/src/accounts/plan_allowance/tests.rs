@@ -116,6 +116,7 @@ async fn backend() -> (String, Arc<Mutex<Vec<String>>>) {
             match bearer.as_str() {
                 "expired" => StatusCode::UNAUTHORIZED.into_response(),
                 "busy" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                "throttled" => StatusCode::TOO_MANY_REQUESTS.into_response(),
                 "large" => vec![b' '; 65_537].into_response(),
                 "broken" => "not json".into_response(),
                 _ => Json(reply(10.0, 20.0, true)).into_response(),
@@ -152,6 +153,21 @@ async fn a_rejected_check_renews_the_same_sign_in_once() {
     assert!(error.to_string().contains("503"), "{error}");
     assert_eq!(*seen.lock().unwrap(), ["expired", "busy"]);
     assert_eq!(renewals.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_rejected_quota_check_never_switches_credentials_silently() {
+    let (url, seen) = backend().await;
+    let renewals = Arc::new(AtomicUsize::new(0));
+    let counter = renewals.clone();
+    let credential = RequestCredential::managed("throttled".into(), "grant-a".into(), move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(Some("switched-account".to_owned())) })
+    });
+    let error = read_from(&url, credential).await.unwrap_err().to_string();
+    assert!(error.contains("429"), "{error}");
+    assert_eq!(renewals.load(Ordering::SeqCst), 0, "a rejected quota check must not rotate or switch credentials");
+    assert_eq!(*seen.lock().unwrap(), ["throttled"]);
 }
 
 #[tokio::test]

@@ -19,6 +19,8 @@ Mercury ships an independent native desktop and gateway. [Feature parity](../FEA
 - Teams members need grants in the relevant scope. The gateway restricts shell access, tool effects and external delivery. See [Teams member profiles](../crates/gateway/README.md#teams-member-profiles).
 - Stable installs receive stable releases only. Builds of main can also receive newer scheduled builds. Download and installation require user action. See [upgrading Mercury](local-runtime.md#upgrade-an-existing-installation).
 - Command Code publishes no usage or credits API, so `provider.usage` is OpenCode-Go-only and reports it as unavailable for Command Code; billing is in Command Code Studio. Zero Data Retention is on by default and fail-closed: a model with no ZDR-capable upstream returns `422 cmd_zdr_no_providers` rather than silently routing through a retaining provider. See [the Command Code guide](../README.md#command-code).
+- The Simplified and Traditional Chinese interface pack applies to Desktop and the gateway CLI and terminal. The browser workspace and third-party plugin pages are not translated by the picker and keep the language their page ships with.
+- Desktop journey thresholds cover the measured [Windows x64 reference](development.md#windows-x64-desktop-reference) only. macOS, Linux and other renderers need their own measured series; do not compare them with the Windows bounds.
 
 ## Related docs
 

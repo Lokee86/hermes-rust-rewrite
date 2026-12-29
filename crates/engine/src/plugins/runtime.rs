@@ -174,6 +174,16 @@ impl PythonPlugin {
             None => request.await,
         }
     }
+
+    pub async fn invoke_hook(&self, name: &str, kwargs: Value, context: Value) -> Result<Vec<Value>> {
+        let reply = self
+            .request(
+                crate::mcp::Mcp::HOOK_METHOD,
+                serde_json::json!({ "name": name, "kwargs": kwargs, "context": context }),
+            )
+            .await?;
+        Ok(reply["results"].as_array().cloned().unwrap_or_default())
+    }
 }
 
 #[derive(Clone)]
@@ -496,6 +506,30 @@ impl PluginRuntime {
             }
             status
         }).buffered(4).collect().await
+    }
+
+    pub async fn hook_plugins(&self, hook_name: &str) -> Vec<PythonPlugin> {
+        let candidates = self.reconcile().await;
+        let mut active = Vec::new();
+        for candidate in candidates {
+            if candidate.exclusive {
+                continue;
+            }
+            let Some(slot) = candidate.activation else {
+                continue;
+            };
+            let Ok(running) = slot.open(self).await else {
+                continue;
+            };
+            if running.connection.has_hook(hook_name) {
+                active.push(PythonPlugin(slot, None));
+            }
+        }
+        active
+    }
+
+    pub fn hook_context(&self, id: &str, workspace: &Path, scope: &str) -> Value {
+        (*self.callback_context(id, workspace, scope)).clone()
     }
 
     pub(crate) fn callback_context(&self, id: &str, workspace: &Path, scope: &str) -> Arc<Value> {

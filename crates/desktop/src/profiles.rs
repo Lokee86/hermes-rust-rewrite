@@ -437,7 +437,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             .style(move |t, s| { let mut st = ui::quiet_button(t, s); if selected { st.background = Some(Color { a: 0.08, ..p.accent }.into()); } st }));
     }
     list = match &state.creating {
-        Some(name) => list.push(column![text_input("new-profile", name).on_input(move |v| act(Action::NewName(v))).on_submit(act(Action::Create)).size(13).padding([6, 9]),
+        Some(name) => list.push(column![crate::wayland::ime_input(text_input("new-profile", name).on_input(move |v| act(Action::NewName(v))).on_submit(act(Action::Create)).size(13).padding([6, 9])),
             text(tr("Lowercase letters, digits, hyphens, and underscores.")).size(11).color(p.muted),
             row![Space::new().width(Fill), button(text(tr("Cancel")).size(11)).style(ui::quiet_button).on_press(act(Action::Cancel)), button(text(tr("Create")).size(11)).padding([4, 10]).on_press(act(Action::Create))].spacing(6)].spacing(6)),
         None => list.push(button(row![ui::icon("add", 12, p.muted), text(tr("New profile")).size(12)].spacing(6).align_y(Alignment::Center)).style(ui::quiet_button).on_press(act(Action::New))),
@@ -473,7 +473,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             if offered.export { actions = actions.push(button(text(tr("Export…")).size(12)).style(ui::quiet_button).on_press(act(Action::Export))); }
             if offered.rename {
                 actions = match &state.renaming {
-                    Some(v) => actions.push(text_input("new-name", v).on_input(move |v| act(Action::RenameValue(v))).on_submit(act(Action::RenameSave)).size(12).padding([4, 8]).width(180))
+                    Some(v) => actions.push(crate::wayland::ime_input(text_input("new-name", v).on_input(move |v| act(Action::RenameValue(v))).on_submit(act(Action::RenameSave)).size(12).padding([4, 8]).width(180)))
                         .push(button(text(tr("Rename")).size(12)).padding([4, 10]).on_press(act(Action::RenameSave))).push(button(text(tr("Cancel")).size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))),
                     None => actions.push(button(text(tr("Rename…")).size(12)).style(ui::quiet_button).on_press(act(Action::Rename))),
                 };
@@ -506,7 +506,7 @@ pub(super) fn portal_list(app: &Mercury) -> Element<'_, Message> {
     let mut list = column![].spacing(2);
     if let Some(name) = &state.creating {
         list = list.push(column![
-            text_input("new-agent", name).on_input(move |v| act(Action::NewName(v))).on_submit(act(Action::Create)).size(13).padding([8, 10]),
+            crate::wayland::ime_input(text_input("new-agent", name).on_input(move |v| act(Action::NewName(v))).on_submit(act(Action::Create)).size(13).padding([8, 10])),
             text(tr("Lowercase letters, digits, hyphens, and underscores.")).size(11).color(roles::ink(dark, 0.5)),
             row![Space::new().width(Fill), button(text(tr("Cancel")).size(12)).style(ui::quiet_button).on_press(act(Action::Cancel)),
                 button(text(tr("Create")).size(12)).padding([5, 12]).on_press(act(Action::Create))].spacing(6),
@@ -625,7 +625,7 @@ pub(super) fn portal_stage<'a>(app: &'a Mercury) -> Element<'a, Message> {
     if profile.is_bot { body = body.push(super::bot_screen::hero(app, &profile.name, &profile.path)); }
     let mut body = body.push(soul);
     if let Some(name) = &state.renaming {
-        body = body.push(row![text_input("new-name", name).on_input(move |v| act(Action::RenameValue(v))).on_submit(act(Action::RenameSave)).size(13).padding([8, 10]).width(240),
+        body = body.push(row![crate::wayland::ime_input(text_input("new-name", name).on_input(move |v| act(Action::RenameValue(v))).on_submit(act(Action::RenameSave)).size(13).padding([8, 10]).width(240)),
             button(text(tr("Rename")).size(12)).padding([6, 12]).on_press(act(Action::RenameSave)), button(text(tr("Cancel")).size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))].spacing(8).align_y(Alignment::Center));
     }
     if state.deleting {
@@ -737,7 +737,7 @@ fn settings_body<'a>(app: &'a Mercury, profile: &'a Profile, section: Section, t
             let mut body = column![super::settings::card(rows, dark)].spacing(16);
             let state = &app.profiles;
             if let Some(name) = &state.renaming {
-                body = body.push(row![text_input("new-name", name).on_input(move |v| act(Action::RenameValue(v))).on_submit(act(Action::RenameSave)).size(13).padding([8, 10]).width(240),
+                body = body.push(row![crate::wayland::ime_input(text_input("new-name", name).on_input(move |v| act(Action::RenameValue(v))).on_submit(act(Action::RenameSave)).size(13).padding([8, 10]).width(240)),
                     button(text(tr("Rename")).size(12)).padding([6, 12]).on_press(act(Action::RenameSave)), button(text(tr("Cancel")).size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))].spacing(8).align_y(Alignment::Center));
             }
             if state.deleting {

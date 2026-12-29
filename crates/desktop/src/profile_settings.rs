@@ -818,6 +818,7 @@ pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
                 let input=text_input(if key=="timezone"{tr("System default")}else{""},&value).size(13).padding([7,10]).width(if f.kind==Kind::Count{110}else{220})
                 .style(super::settings::field_style(dark))
                 .on_input(move|s|Message::ProfileSetting(Action::Edit(key,s))).on_submit(Message::ProfileSetting(Action::Apply(page)));
+                let input=crate::wayland::ime_input(input);
                 if f.kind==Kind::Directory {row![input,button(text(tr("Browse…")).size(13)).padding([7,10]).on_press(Message::ProfileSetting(Action::Browse))].spacing(6).into()}else{input.into()}
             }
         };

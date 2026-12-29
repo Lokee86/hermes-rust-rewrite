@@ -181,7 +181,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let mut header = row![text(crate::tr_format!("{} skills · {} categories · {} related links · {} memories", "{} 项技能 · {} 个类别 · {} 条关联 · {} 条记忆", "{} 項技能 · {} 個類別 · {} 個關聯 · {} 筆記憶", g.nodes.len(), g.clusters.len(), g.edges.len(), g.memory.len())).size(12).color(p.muted).width(Fill)].spacing(8).align_y(Alignment::Center);
     if state.imported { header = header.push(button(text(tr("Back to my map")).size(11)).style(ui::quiet_button).on_press(act(Action::Mine))); }
     header = header.push(button(text(tr("Copy share code")).size(11)).style(ui::quiet_button).on_press(act(Action::CopyShare)))
-        .push(text_input(tr("Paste a share code…"), &state.share).on_input(move |v| act(Action::ShareInput(v))).on_submit(act(Action::LoadShare)).size(12).padding([4, 8]).width(200));
+        .push(crate::wayland::ime_input(text_input(tr("Paste a share code…"), &state.share).on_input(move |v| act(Action::ShareInput(v))).on_submit(act(Action::LoadShare)).size(12).padding([4, 8]).width(200)));
     let map: Element<'_, Message> = if g.nodes.is_empty() {
         container(column![ui::icon("sparkle", 22, p.muted), text(tr("Nothing learned yet")).size(14), text(tr("Enable or install skills to fill in your map.")).size(12).color(p.muted)].spacing(6).align_x(Alignment::Center)).center(Fill).into()
     } else { canvas(state.map(app.dark)).width(Fill).height(Fill).into() };

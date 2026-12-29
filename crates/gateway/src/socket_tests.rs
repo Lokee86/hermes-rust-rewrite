@@ -521,7 +521,7 @@ async fn plugin_inventory_reports_revocation_and_keeps_the_saved_enablement() {
     assert_eq!(list["plugins"][0]["provenance"]["state"], "trusted");
     assert_eq!(list["portable_mcp_servers"], json!(["fixture"]));
     assert_eq!(list["contract"]["contract"], "hermes.plugin.sdk");
-    assert_eq!(list["contract"]["version"], 1);
+    assert_eq!(list["contract"]["version"], 2);
     assert_eq!(list["contract"]["unsupported"], json!(["model_provider", "terminal_provider",
         "browser_provider", "secret_store", "cron", "delegation", "desktop"]),
         "the extension contract travels with the inventory");
