@@ -39,6 +39,24 @@ impl Cause {
     }
 }
 
+fn capacity_error(text: &str) -> bool {
+    // Match standalone codes. Substrings like "edquot" occur in unrelated words
+    // and filenames, and a path containing "full" need not explain a disk I/O error.
+    let separator = |ch: char| !ch.is_alphanumeric() && ch != '_';
+    let phrases = [
+        "no space left", "no space available", "not enough space on the disk",
+        "disk quota exceeded", "disk full", "disk is full",
+    ];
+    text == "no space"
+        || text.split(separator).any(|word| matches!(word, "enospc" | "edquot" | "sqlite_full"))
+        || phrases.iter().any(|phrase| {
+            text.match_indices(*phrase).any(|(start, found)| {
+                text[..start].chars().next_back().is_none_or(separator)
+                    && text[start + found.len()..].chars().next().is_none_or(separator)
+            })
+        })
+}
+
 /// Classify a failed durable write. Storage errors arrive wrapped in context, so the whole chain is
 /// read; an error nothing recognizes stays `Unavailable` rather than claiming a cause.
 pub fn cause(error: &anyhow::Error) -> Cause {
@@ -48,7 +66,7 @@ pub fn cause(error: &anyhow::Error) -> Cause {
     for error in error.chain() {
         if let Some(io) = error.downcast_ref::<std::io::Error>() {
             match io.kind() {
-                ErrorKind::StorageFull => return Cause::DiskFull,
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => return Cause::DiskFull,
                 ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => return Cause::ReadOnly,
                 ErrorKind::WouldBlock => return Cause::Locked,
                 _ => {}
@@ -69,12 +87,7 @@ pub fn cause(error: &anyhow::Error) -> Cause {
     if text.contains("is locked") {
         return Cause::Locked;
     }
-    if text.contains("no space")
-        || (text.contains("disk") && text.contains("full"))
-        || text.contains("sqlite_full")
-        || text.contains("disk quota exceeded")
-        || text.contains("edquot")
-    {
+    if capacity_error(&text) {
         return Cause::DiskFull;
     }
     if text.contains("readonly") || text.contains("read-only") || text.contains("permission denied") {
@@ -160,6 +173,32 @@ mod tests {
         let wrapped = io(ErrorKind::StorageFull).context("could not save blocked/profile");
         assert_eq!(cause(&wrapped), Cause::DiskFull);
         assert_eq!(text("request blocked"), Cause::Unavailable);
+    }
+
+    #[test]
+    fn quota_failures_do_not_depend_on_the_system_language() {
+        let error = io(std::io::ErrorKind::QuotaExceeded).context("database is locked");
+        assert_eq!(cause(&error), Cause::DiskFull);
+        assert_eq!(cause(&error).code(), "disk_full");
+        assert_eq!(refused("Write failed", &error), "Write failed. Free disk space on the profile volume.");
+    }
+
+    #[test]
+    fn recognize_capacity_codes_without_guessing_from_paths_or_unrelated_errors() {
+        for message in ["ENOSPC", "write failed (EDQUOT)", "SQLITE_FULL", "Not enough space on the disk"] {
+            assert_eq!(text(message), Cause::DiskFull, "{message}");
+        }
+        for message in [
+            "disk I/O error opening /backup/full.db",
+            "disk operation failed in fully_cached",
+            "disk fully initialized",
+            "no space between arguments",
+            "failed to load savedQuotes",
+            "loading sqlite_fulltext extension failed",
+            "ENOSPCounter unavailable",
+        ] {
+            assert_eq!(text(message), Cause::Unavailable, "{message}");
+        }
     }
 
     #[test]
