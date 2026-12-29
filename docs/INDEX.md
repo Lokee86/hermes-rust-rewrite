@@ -20,7 +20,9 @@
 
 ## Roadmap and evidence
 
-Start with [the workflow tracker](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/326) for dependencies and acceptance tests. The [first milestone](https://github.com/itsflownium/mercury-hermes-rust-rewrite/milestone/1) covers profile migration and restart. Review [the backend plan](../BACKEND_PARITY_PLAN.md) for implementation order and [the verification map](verification.md) for tests already in the tree.
+Start with the [release roadmap](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1051) for current milestones and release criteria. The [contributor guide](../CONTRIBUTING.md#choose-work-from-the-roadmap) explains priorities and how to pick an issue. Check the [support matrix task](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1054) for release evidence and the [verification map](verification.md) for tests already in the tree.
+
+The [original workflow tracker](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/326) and [backend plan](../BACKEND_PARITY_PLAN.md) record the Hermes 1.0 baseline and migration checks.
 
 - [Client feature coverage](../FEATURE_PARITY.md), [desktop comparisons](../crates/desktop/FEATURE_PARITY.md) and [gateway method inventory](../API_PARITY_REPORT.md) record different baselines. Check the comparison version before relying on a method count.
 - [Messaging rollout](../BACKEND_PARITY_PLAN.md#messaging-implementation-order) covers bundled transports and proposed additions. [Package migration](../crates/library/README.md#review-messaging-connections) covers existing catalog and Labs connections separately.

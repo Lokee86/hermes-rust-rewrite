@@ -1,6 +1,8 @@
 # Mercury backend parity plan
 
-[Hermes 1.0 workflow roadmap and support matrix (#326)](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/326) tracks priorities, dependencies and acceptance evidence. The first milestone is [profile migration and restart](https://github.com/itsflownium/mercury-hermes-rust-rewrite/milestone/1). A user should be able to resume a populated profile, approve one turn across two clients, recover its result after a supervised restart and receive one scheduled delivery.
+Use the [Mercury release roadmap](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1051) for current milestones and the [contributor guide](CONTRIBUTING.md#choose-work-from-the-roadmap) for issue priorities. The [original workflow tracker](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/326) records the Hermes 1.0 baseline.
+
+For [whole-profile migration and restart](https://github.com/itsflownium/mercury-hermes-rust-rewrite/milestone/1), a user should be able to resume a populated profile, approve one turn across two clients, recover its result after a supervised restart and receive one scheduled delivery.
 
 This plan compares the [Mercury v0.3.1 source](https://github.com/itsflownium/mercury-hermes-rust-rewrite/tree/e2fef0cd094131d88420f9357e7dacefcb65ad79) with [Hermes 1.0 workflows](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.0). Implementation references describe what exists at that commit. Acceptance checks below identify what to demonstrate on a release candidate. An issue, open pull request or registered method alone provides no live-service evidence.
 
@@ -18,7 +20,7 @@ The [admission ledger](crates/gateway/src/authority.rs) preserves the original r
 
 ## Workstreams and dependencies
 
-| Priority | Starting point | Completion evidence |
+| Original cutover priority | Starting point | Completion evidence |
 | --- | --- | --- |
 | P0 · Profile migration | Read-only [preview](crates/library/README.md#preview-a-whole-hermes-profile) ([#262](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/262)), [reviewed import](crates/library/README.md#import-a-reviewed-profile) ([#263](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/263), [#264](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/264)), [named-profile backup](crates/library/src/profiles/backup_archive.rs) ([#219](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/219)) and service supervision ([#103](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/103)) | Complete [activation and restart](#first-cutover) on an exact packaged candidate ([#265](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/265)). |
 | P0 · Production safety | Scoped approvals ([#266](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/266)), headless secrets and managed settings ([#267](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/267)), [timestamped webhooks](crates/gateway/src/webhooks.rs) ([#268](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/268)) and platform packaging | Refuse stale or foreign controls, rotate credentials, deduplicate routed events and demonstrate packaged restart, upgrade and rollback on the target OS. |
@@ -118,4 +120,4 @@ Exercise authorized and denied senders, duplicate and conflicting events, restar
 
 Use the [verification guide](docs/verification.md) and the [locked workspace build](README.md#build-from-source). Run affected tests and exercise the authorized path, denial, conflicting retry and recovery. Inspect the saved state and the external effect as well as the response. For a retired path, identify its supported successor or the explicit scope decision.
 
-For each row in [#326](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/326), record the workflow, client, platform, provider or plugin, upstream reference, implementation issue and revision, exact candidate build, positive and recovery tests, and remaining gaps. Distinguish fixture results, named-client runs and controlled live-service results. Publish the first cutover record with its attachment, workspace, approval, restart and delivery evidence.
+For each supported workflow in the [versioned support matrix](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1054), record the client, platform, provider or plugin, upstream reference, implementation issue and revision, exact candidate build, positive and recovery tests, and remaining gaps. Distinguish fixture results, named-client runs and controlled live-service results. Publish the first cutover record with its attachment, workspace, approval, restart and delivery evidence.
