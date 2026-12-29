@@ -30,8 +30,6 @@ pub const MIGRATED: &str = "before-sqlite";
 const SCHEMA_VERSION: i64 = 3;
 /// How long a connection waits for another one to release the database.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long settling the log waits for a live reader before leaving the frames to SQLite.
-const SETTLE_WAIT: Duration = Duration::from_millis(250);
 const SCHEMA: &str = "
 CREATE TABLE conversations (
     id TEXT PRIMARY KEY NOT NULL,
@@ -293,11 +291,9 @@ pub(crate) fn ensure_extension(db: &mut Connection, marker: &str, schema: &str) 
 ///
 /// Best effort: another connection can hold the log, and a checkpoint that waits on it would stall
 /// the caller (a chat delete, whose rows are already committed) for the whole connection busy
-/// timeout. Wait briefly instead, then leave the frames to the checkpoint SQLite runs once the log
-/// grows. Frames a reader still holds are overwritten when they are used again, so nothing deleted
-/// stays readable.
+/// timeout. Try once and let SQLite checkpoint any pinned frames after the reader finishes.
 pub(crate) fn settle(db: &Connection) -> Result<()> {
-    db.busy_timeout(SETTLE_WAIT)?;
+    db.busy_timeout(Duration::ZERO)?;
     let checkpoint = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     db.busy_timeout(BUSY_TIMEOUT)?;
     checkpoint.context("Could not settle the chat database")

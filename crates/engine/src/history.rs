@@ -1169,16 +1169,16 @@ mod storage_tests {
         let elapsed = started.elapsed();
         assert!(!has_conversation(&dir).unwrap(), "the delete still lands");
         reader.execute_batch("COMMIT").unwrap();
-        drop(reader);
-        eprintln!("delete while a reader holds the log took {elapsed:?}");
         assert!(
             elapsed < std::time::Duration::from_secs(1),
             "a held log must not stall the delete: {elapsed:?}"
         );
-        // The wait is bounded, not skipped: a log nobody holds still settles to the database.
-        let settled = db::open(&profile).unwrap();
-        db::settle(&settled).unwrap();
+        // Keep the connection open so SQLite cannot truncate on last close.
         let log = profile.join("mercury.db-wal");
+        assert!(fs::metadata(&log).unwrap().len() > 0);
+        db::settle(&reader).unwrap();
+        let timeout: i64 = reader.query_row("PRAGMA busy_timeout", [], |row| row.get(0)).unwrap();
+        assert_eq!(timeout, 15_000, "ordinary writes still wait for other writers");
         assert_eq!(fs::metadata(&log).map(|meta| meta.len()).unwrap_or(0), 0, "a free log is truncated");
     }
 }
