@@ -680,7 +680,7 @@ async fn openai_stream_assembles_parallel_tool_deltas_over_real_http() {
         post(
             move |headers: HeaderMap, Json(body): Json<Value>| async move {
                 captured_tx.send((headers, body)).await.unwrap();
-                sse(concat!("\u{feff}", include_str!("fixtures/openai_parallel_tools.sse")))
+                sse(concat!("\u{feff}data:\n\ndata:  \n\n", include_str!("fixtures/openai_parallel_tools.sse")))
             },
         ),
     );

@@ -2,7 +2,6 @@
 use anyhow::{Result, anyhow};
 use futures_util::{Stream, StreamExt};
 
-#[derive(Default)]
 pub(crate) struct Event {
     pub event: String,
     pub data: String,
@@ -29,7 +28,8 @@ impl<S> Events<S> {
     where
         S: Stream<Item = Result<B>> + Unpin,
     {
-        let mut event = Event::default();
+        let mut name = String::new();
+        let mut data = String::new();
         let mut line = Vec::new();
         loop {
             for byte in self.pending.by_ref() {
@@ -48,18 +48,18 @@ impl<S> Events<S> {
                     text
                 };
                 if text.is_empty() {
-                    if event.data.pop().is_some() {
-                        return Ok(Some(event));
+                    if data.pop().is_some() {
+                        return Ok(Some(Event { event: name, data }));
                     }
-                    event.event.clear();
+                    name.clear();
                 } else {
                     let (field, value) = text.split_once(':').unwrap_or((text, ""));
                     let value = value.strip_prefix(' ').unwrap_or(value);
                     match field {
-                        "event" => event.event = value.to_owned(),
+                        "event" => name = value.to_owned(),
                         "data" => {
-                            event.data.push_str(value);
-                            event.data.push('\n');
+                            data.push_str(value);
+                            data.push('\n');
                         }
                         _ => {}
                     }
@@ -99,6 +99,17 @@ mod tests {
             assert_eq!(events.next().await.unwrap().unwrap().data, "\u{feff}end");
             assert!(events.next().await.unwrap().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn each_empty_event_consumes_a_frame_before_the_next_reply() {
+        let chunks = ["event: error\ndata:\r\n\r", "\ndata\n\ndata: reply\n\n"];
+        let mut events = Events::new(stream::iter(chunks.map(Ok)));
+        for (kind, data) in [("error", ""), ("", ""), ("", "reply")] {
+            let event = events.next().await.unwrap().unwrap();
+            assert_eq!((event.event.as_str(), event.data.as_str()), (kind, data));
+        }
+        assert!(events.next().await.unwrap().is_none());
     }
 
     #[tokio::test]
