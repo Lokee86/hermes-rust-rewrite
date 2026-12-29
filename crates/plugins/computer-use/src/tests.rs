@@ -1251,6 +1251,34 @@ mod browser {
     }
 
     #[test]
+    fn a_call_that_waited_for_the_sandbox_is_refused_after_a_takeover_claimed_meantime() {
+        let _guard = registry_guard();
+        let home = dir();
+        let profile = home.path().to_owned();
+        let driver = Driver::default().with("Page.navigate", json!({})).with("Runtime.evaluate", page_title("taken over"));
+        install(&profile, "chat-1", &driver);
+        machine_access::allow_session(&profile, &Scope::new(MACHINE, "chat-1", Permission::Read)).unwrap();
+        let queued = sessions().lock().unwrap();
+        let waiting = {
+            let profile = profile.clone();
+            std::thread::spawn(move || {
+                invoke(&json!({"action": "navigate", "url": "https://example.test"}), &profile, Some("chat-1")).map_err(|error| error.to_string())
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while machine_access::view(&profile).unwrap()["leases"].as_u64() == Some(0) {
+            assert!(std::time::Instant::now() < deadline, "the queued call never reached its admission");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(machine_access::takeover(&profile, MACHINE, "a-person").unwrap(), 1);
+        drop(queued);
+        let error = waiting.join().unwrap().unwrap_err();
+        assert!(error.contains("changed while waiting for the sandbox"), "{error}");
+        assert!(driver.methods().is_empty(), "no page action ran after the takeover: {:?}", driver.methods());
+        stop_session(&profile, "chat-1");
+    }
+
+    #[test]
     fn invoke_admits_each_call_through_the_machine_broker() {
         let home = unavailable_profile();
         let profile = home.path();
@@ -1362,6 +1390,7 @@ mod browser {
         machine_access::allow_session(&profile, &scope).unwrap();
         machine_access::allow_session(&profile, &screen).unwrap();
         let driver = Driver::default();
+        sessions().lock().unwrap().clear();
         sessions().lock().unwrap().insert((profile.clone(), "chat-1".to_owned()), Session::over(driver.exchange(), &profile));
         assert_eq!(sessions().lock().unwrap().len(), 1);
         stop_all();
