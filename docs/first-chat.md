@@ -61,6 +61,8 @@ A link to `mercury://launch` opens Mercury or brings its main window forward. It
 
 To switch local profiles, select another profile under **Agents** and choose **Open in its window**. Your unsent text, attached files and any pending tool approval stay in the original chat. Return to that window to approve the tool or send the draft.
 
+Drag across text in a prompt, reply paragraph, heading, code block or displayed tool output. Press `Ctrl+C` (`Cmd+C` on macOS) to copy just that selection. A selection stays within one block. To copy the full message, right-click the message and choose **Copy**.
+
 ## Open a Hermes Cloud chat
 
 Open **Settings → Gateways → Hermes Cloud**. Choose **Account**, sign in, select a cloud agent, and choose **Connect**. If Mercury prompts for certificate trust, check the gateway and certificate before accepting.
