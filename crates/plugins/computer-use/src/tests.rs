@@ -1514,7 +1514,6 @@ mod page_socket {
     }
 
     /// A server that answers `/json/list` over HTTP and then speaks DevTools over the page socket.
-    #[cfg(unix)]
     fn page_target_server() -> (u16, std::thread::JoinHandle<()>) {
         use tungstenite::{Message, accept};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1537,14 +1536,30 @@ mod page_socket {
             drop(http);
             let (stream, _) = listener.accept().unwrap();
             let mut socket = accept(stream).unwrap();
-            for reply in [r#"{"result":{}}"#, r#"{"result":{"value":"Sign in"}}"#] {
+            for (method, result) in [
+                ("Page.navigate", json!({"frameId":"1"})),
+                ("Runtime.evaluate", json!({"result":{"type":"string","value":"Sign in"}})),
+            ] {
                 let message: Value = serde_json::from_str(socket.read().unwrap().into_text().unwrap().as_str()).unwrap();
-                let frame = reply.replacen('{', &format!(r#"{{"id":{},"#, message["id"]), 1);
-                socket.send(Message::Text(frame.into())).unwrap();
+                assert_eq!(message["method"], method);
+                let frame = json!({"id":message["id"], "result":result});
+                socket.send(Message::Text(frame.to_string().into())).unwrap();
             }
             let _ = socket.close(None);
         });
         (port, server)
+    }
+
+    #[test]
+    fn page_target_returns_the_evaluated_document_title() {
+        use crate::page;
+        let (port, server) = page_target_server();
+        let root = tempfile::tempdir().unwrap();
+        let cdp = Cdp::connect(&page::page_websocket(port).unwrap()).unwrap();
+        let mut session = page::Session::over(Box::new(cdp), root.path());
+        let (info, _) = session.navigate("https://example.test", "https://example.test").unwrap();
+        assert_eq!(info.title, "Sign in");
+        server.join().unwrap();
     }
 
     #[cfg(unix)]
