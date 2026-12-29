@@ -8,12 +8,14 @@ mod tests;
 
 use api::Api;
 pub use api::ApiError;
+use mercury_engine::plugins;
 use mercury_gateway_core::messaging::{
     AccessPolicy, Adapter, AdapterFactory, AdapterFuture, CONTRACT_VERSION, Capabilities,
     ConnectionFailure, DeliveryIntent, DeliveryPart, DeliveryResult, Descriptor,
     EnrollmentCredential, Ingress, PreparationFailure, PromptText, Room, SendAttempt, StockAdapter,
     StockConfiguration, VerifiedAdapter, VerifiedInstallation,
 };
+use mercury_library::MessagingPackageStatus;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -137,9 +139,10 @@ impl Settings {
     }
 }
 
-fn configure(_root: &Path, settings: Value) -> anyhow::Result<StockConfiguration> {
+fn configure(root: &Path, settings: Value) -> anyhow::Result<StockConfiguration> {
     let settings: Settings = serde_json::from_value(settings)?;
     settings.validate()?;
+    let package_version = package_version(root)?;
     let policy = settings.access.clone();
     let document = serde_json::to_value(&settings)?;
     Ok(StockConfiguration {
@@ -148,8 +151,29 @@ fn configure(_root: &Path, settings: Value) -> anyhow::Result<StockConfiguration
         factory: Arc::new(Factory {
             settings,
             status: Arc::new(Mutex::new(Value::Null)),
+            package_version,
         }),
     })
+}
+
+fn package_version(root: &Path) -> anyhow::Result<String> {
+    let status = MessagingPackageStatus::inspect(root, "feishu")
+        .ok_or_else(|| anyhow::anyhow!("Unsupported Feishu/Lark catalog package"))?;
+    match status {
+        MessagingPackageStatus::Enabled => {}
+        MessagingPackageStatus::Missing => {
+            anyhow::bail!("Feishu/Lark catalog package is not installed in this profile")
+        }
+        MessagingPackageStatus::Disabled => {
+            anyhow::bail!("Feishu/Lark catalog package is installed but disabled")
+        }
+        other => anyhow::bail!("Feishu/Lark catalog package is unavailable ({other:?})"),
+    }
+    plugins::installed(root)?
+        .into_iter()
+        .find(|plugin| plugin.name == "feishu")
+        .map(|plugin| plugin.version)
+        .ok_or_else(|| anyhow::anyhow!("Feishu/Lark catalog package version is unavailable"))
 }
 
 fn replace_credential(previous: &Value, next: &Value) -> bool {
@@ -161,6 +185,7 @@ fn replace_credential(previous: &Value, next: &Value) -> bool {
 struct Factory {
     settings: Settings,
     status: Arc<Mutex<Value>>,
+    package_version: String,
 }
 
 struct Connection {
@@ -227,6 +252,7 @@ impl AdapterFactory for Factory {
                 "bot_name": bot.app_name,
                 "bot_open_id": bot.open_id,
                 "tenant_key": bot.tenant_key,
+                "package_version": self.package_version,
                 "webhook_port": self.settings.webhook_port,
                 "webhook_path": intake::WEBHOOK_PATH,
                 "ready": false,

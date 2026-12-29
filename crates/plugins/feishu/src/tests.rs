@@ -153,6 +153,52 @@ fn model() -> impl std::future::Future<Output = Model> {
     async { Model::new().await.with_stock_adapter(crate::STOCK_ADAPTER) }
 }
 
+fn install_feishu_package(root: &std::path::Path) {
+    use mercury_engine::plugins::{Installed, PluginProvenance, PluginSource, updates};
+    let row = updates::catalog_for_review(root)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == "feishu")
+        .unwrap();
+    let source = PluginSource::from_catalog(&row.entry).unwrap();
+    let checkout = root.join("plugins/feishu");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(
+        checkout.join("plugin.yaml"),
+        "name: feishu
+version: 2.0.1
+description: Fixture
+",
+    )
+    .unwrap();
+    std::fs::write(checkout.join("__init__.py"), "").unwrap();
+    let generation = "generation-0123456789abcdef";
+    let packages = root
+        .join("plugin-data/feishu/python-package-generations")
+        .join(generation);
+    std::fs::create_dir_all(&packages).unwrap();
+    let provenance = PluginProvenance::capture(source, &checkout, &[], Some(&packages)).unwrap();
+    let installed = Installed {
+        name: "feishu".into(),
+        title: "Feishu/Lark".into(),
+        version: "2.0.1".into(),
+        description: "Fixture".into(),
+        sha: row.entry.sha,
+        enabled: true,
+        servers: vec!["python".into()],
+        skills: vec![],
+        revision: 0,
+        python_package_generation: Some(generation.into()),
+        provenance: Some(provenance),
+    };
+    std::fs::create_dir_all(root.join("plugins")).unwrap();
+    std::fs::write(
+        root.join("plugins/installed.json"),
+        serde_json::to_vec_pretty(&vec![installed]).unwrap(),
+    )
+    .unwrap();
+}
+
 async fn configure_and_enroll(gateway: &RunningGateway, fixture: &Fixture, name: &str) -> Value {
     let settings = json!({
         "app_id": APP_ID,
@@ -346,17 +392,39 @@ fn encrypt_payload(payload: &Value, encrypt_key: &str) -> Vec<u8> {
 
 #[test]
 fn settings_accept_feishu_and_lark_domains_and_reject_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    install_feishu_package(root.path());
     for domain in ["feishu", "lark"] {
         let settings = json!({"app_id": APP_ID, "domain": domain});
-        assert!(crate::configure(std::path::Path::new(""), settings).is_ok());
+        assert!(crate::configure(root.path(), settings).is_ok());
     }
     let unknown = json!({"app_id": APP_ID, "domain": "other"});
-    assert!(crate::configure(std::path::Path::new(""), unknown).is_err());
+    assert!(crate::configure(root.path(), unknown).is_err());
+}
+
+#[test]
+fn settings_require_an_enabled_feishu_package() {
+    let root = tempfile::tempdir().unwrap();
+    let settings = json!({"app_id": APP_ID, "domain": "feishu"});
+    assert!(crate::configure(root.path(), settings.clone()).is_err());
+    install_feishu_package(root.path());
+    assert!(crate::configure(root.path(), settings.clone()).is_ok());
+    let mut installed: Vec<mercury_engine::plugins::Installed> =
+        serde_json::from_slice(&std::fs::read(root.path().join("plugins/installed.json")).unwrap())
+            .unwrap();
+    installed[0].enabled = false;
+    std::fs::write(
+        root.path().join("plugins/installed.json"),
+        serde_json::to_vec(&installed).unwrap(),
+    )
+    .unwrap();
+    assert!(crate::configure(root.path(), settings).is_err());
 }
 
 #[tokio::test]
 async fn feishu_chat_and_card_replay_after_reconnect_keep_one_result() {
     let root = tempfile::tempdir().unwrap();
+    install_feishu_package(root.path());
     mercury_engine::settings::ProfileSettings::update(
         root.path(),
         json!({"approval_mode":"manual"}).as_object().unwrap(),
@@ -366,6 +434,10 @@ async fn feishu_chat_and_card_replay_after_reconnect_keep_one_result() {
     let model = model().await;
     let gateway = model.gateway(root.path(), vec![]).await;
     let status = configure_and_enroll(&gateway, &fixture, "feishu-one").await;
+    assert_eq!(
+        status["verification"]["feishu-one"]["package_version"],
+        "2.0.1"
+    );
     let url = webhook_url(&status, "feishu-one");
 
     let response = post_signed(
@@ -486,6 +558,7 @@ async fn feishu_chat_and_card_replay_after_reconnect_keep_one_result() {
 #[tokio::test]
 async fn feishu_webhook_verifies_challenge_token_signature_and_encryption() {
     let root = tempfile::tempdir().unwrap();
+    install_feishu_package(root.path());
     let fixture = Fixture::start().await;
     let model = model().await;
     let gateway = model.gateway(root.path(), vec![]).await;
