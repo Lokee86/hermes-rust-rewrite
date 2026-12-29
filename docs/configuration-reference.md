@@ -41,6 +41,30 @@ When native Reliquary is active, general memory questions use Context retrieval 
 
 In an eligible native Reliquary chat, ask the assistant to remember something and it can call `create_memory`. It reports pending while Gateway commits the chat. Clients can read `memory_retention` on `prompt.receipt` with `include_result` enabled. Only `saved` confirms the Memory. Personal requests require an active writable private PHY.
 
+### Choose a Linux download
+
+For Debian or Ubuntu on x86_64 with the required libraries available, download `Mercury-linux-amd64.deb` from the [release page](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/latest). Check its SHA-256 against the digest for **that file and release**. In the download directory run `sudo apt install ./Mercury-linux-amd64.deb`. The leading `./` selects the local package. APT resolves dependencies, installs Mercury under `/opt/mercury` and adds the launcher to the application menu and `/usr/bin`.
+
+For a portable install, extract `Mercury-linux-x86_64.tar.gz` into a dedicated user-writable directory and run `Mercury/bin/mercury`. Keep `bin`, `lib` and `share` together. Existing tar installers can keep their filenames and extraction commands. The smaller Debian download saves transfer bytes only.
+
+Before an upgrade, [back up the profile and stop Mercury](local-runtime.md#upgrade-an-existing-installation). For a system install, download and verify the new Debian package and upgrade through APT. The desktop updater selects the tar archive on Linux and cannot replace a system package in place. For a dedicated writable bundle, it keeps the previous directory alongside the new one. Keep the previous installer and profile backup together for rollback.
+
+#### How the Linux formats compare
+
+On [v0.5.0-main.2811](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.5.0-main.2811), the published Debian file was 91,757,258 bytes and the gzip archive was 118,245,185 bytes. All 3,017 regular files under the archive root matched their Debian counterparts under `/opt/mercury` by SHA-256 and mode, including the 13 files under `share/licenses`. All three symlink targets matched. Debian adds a launcher symlink, desktop entry and icon outside that directory.
+
+A local comparison used the same 290,662,400-byte tar stream for all three encoders. These are single runs on Apple Silicon with macOS 27.0.1, Apple gzip 487.0.1 and Zstandard 1.5.7. Times and peak resident memory are process measurements from `/usr/bin/time -l`, not Linux install benchmarks.
+
+| Encoder | Output bytes | Compress | Peak bytes | Decompress | Peak bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `gzip -n -6` | 118,127,284 | 20.30 s | 1,507,328 | 1.02 s | 1,294,336 |
+| `zstd -T1 -3` | 112,071,899 | 2.11 s | 52,985,856 | 0.78 s | 7,536,640 |
+| `zstd -T1 -12` | 100,544,098 | 21.55 s | 134,512,640 | 0.67 s | 9,617,408 |
+
+To reproduce, use `gzip -dc Mercury-linux-x86_64.tar.gz > payload.tar`, pass `-c payload.tar` to each encoder above and redirect its output to a separate file. Decode each file with the corresponding `gzip -dc` or `zstd -dc` and compare the result with `payload.tar` using `cmp`. Each decoded stream was byte-identical. The legacy `Hermes-linux-x86_64.tar.gz` also matched the Mercury payload after accounting for its root name and extra `bin/hermes` symlink. The two Debian filenames had the same digest.
+
+Keep the existing formats. A third standalone archive would require a Zstandard decoder and another download, checksum and update path. The existing Debian package is smaller than either Zstandard trial, while gzip keeps current portable installs compatible.
+
 ## What's in it
 
 - **Chat:**
