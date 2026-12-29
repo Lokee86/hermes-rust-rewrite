@@ -178,7 +178,7 @@ fn exercise_picker(root: &Path, url: &str) -> Result<()> {
             ("(hidden)", "fixture-only-secret\r"),
             ("beta-model", "beta\r"),
             ("Save settings", "y\r"),
-            ("Ready", ""),
+            ("Update CLI", ""),
         ] {
             while !screen.contains(label) {
                 let chunk = rx
@@ -191,6 +191,9 @@ fn exercise_picker(root: &Path, url: &str) -> Result<()> {
             input.write_all(reply.as_bytes())?;
             input.flush()?;
         }
+        ensure!(screen.contains("Save this endpoint") && screen.contains("credential"));
+        ensure!(screen.contains("API usage may incur charges"));
+        ensure!(screen.contains("Short command unavailable"));
         Ok(())
     })();
     if result.is_err() {

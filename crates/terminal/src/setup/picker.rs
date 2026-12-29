@@ -134,24 +134,17 @@ impl<'a> Menu<'a> {
     }
 }
 
-struct PasteGuard;
-impl Drop for PasteGuard {
+struct PasteGuard<W: Write>(W);
+impl<W: Write> Drop for PasteGuard<W> {
     fn drop(&mut self) {
-        let _ = execute!(io::stderr(), event::DisableBracketedPaste);
+        let _ = execute!(self.0, event::DisableBracketedPaste);
     }
 }
 
-/// Read a credential without echo, clipboard writes or command history.
-pub(super) fn secret(label: &str) -> Result<String> {
-    terminal::enable_raw_mode()?;
-    let raw = Raw;
-    let paste = PasteGuard;
-    execute!(io::stderr(), event::EnableBracketedPaste)?;
-    eprint!("  {label} (hidden)  ›  ");
-    io::stderr().flush()?;
+fn read_secret(mut next: impl FnMut() -> io::Result<Event>) -> Result<String> {
     let mut value = String::new();
     loop {
-        match event::read()? {
+        match next()? {
             Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
                 KeyCode::Enter => break,
                 KeyCode::Esc => bail!("Setup cancelled"),
@@ -173,6 +166,18 @@ pub(super) fn secret(label: &str) -> Result<String> {
         }
         anyhow::ensure!(value.len() <= 16384, "Credential too long");
     }
+    Ok(value)
+}
+
+/// Read a credential without echo, clipboard writes or command history.
+pub(super) fn secret(label: &str) -> Result<String> {
+    terminal::enable_raw_mode()?;
+    let raw = Raw;
+    let paste = PasteGuard(io::stderr());
+    execute!(io::stderr(), event::EnableBracketedPaste)?;
+    eprint!("  {label} (hidden)  ›  ");
+    io::stderr().flush()?;
+    let value = read_secret(event::read)?;
     drop(paste);
     drop(raw);
     eprintln!();
@@ -187,6 +192,17 @@ fn erase(out: &mut impl Write, rows: usize) -> io::Result<()> {
     write!(out, "\r\x1b[J")
 }
 
+fn cancelled(key: event::KeyEvent) -> bool {
+    key.code == KeyCode::Esc
+        || (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'd')))
+}
+
+fn selection(answer: &str, count: usize) -> Option<usize> {
+    let n = answer.parse::<usize>().ok()?;
+    (1..=count).contains(&n).then(|| n - 1)
+}
+
 pub(super) fn choose(title: &str, items: &[Item<'_>], initial: usize) -> Result<usize> {
     if std::env::var("TERM").is_ok_and(|v| v == "dumb") {
         eprintln!("  {title}");
@@ -198,10 +214,8 @@ pub(super) fn choose(title: &str, items: &[Item<'_>], initial: usize) -> Result<
             if answer.is_empty() {
                 return Ok(initial);
             }
-            if let Ok(n) = answer.parse::<usize>()
-                && (1..=items.len()).contains(&n)
-            {
-                return Ok(n - 1);
+            if let Some(i) = selection(&answer, items.len()) {
+                return Ok(i);
             }
             eprintln!("  Choose 1–{}.", items.len());
         }
@@ -225,10 +239,7 @@ pub(super) fn choose(title: &str, items: &[Item<'_>], initial: usize) -> Result<
         if key.kind == KeyEventKind::Release {
             continue;
         }
-        if key.code == KeyCode::Esc
-            || (key.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(key.code, KeyCode::Char('c' | 'd')))
-        {
+        if cancelled(key) {
             erase(&mut out, previous)?;
             bail!("Setup cancelled. Preferences unchanged.");
         }
@@ -320,6 +331,58 @@ mod tests {
         menu.key(KeyCode::Backspace);
         assert_eq!(menu.key(KeyCode::Enter), Some(2));
     }
+    #[test]
+    fn input_filters_release_and_control_keys_and_handles_bracketed_paste() {
+        use KeyCode::*;
+        let key = |c| event::KeyEvent::new(c, KeyModifiers::NONE);
+        let ctrl = |c| event::KeyEvent::new(Char(c), KeyModifiers::CONTROL);
+        let mut released = key(Char('x'));
+        released.kind = KeyEventKind::Release;
+        let mut events = [
+            Event::Key(released),
+            Event::Key(key(Char('c'))),
+            Event::Key(key(Char('x'))),
+            Event::Key(key(Backspace)),
+            Event::Key(ctrl('a')),
+            Event::Key(key(Char('\n'))),
+            Event::Paste("  abc  ".into()),
+            Event::Key(key(Enter)),
+        ]
+        .into_iter();
+        assert_eq!(read_secret(|| Ok(events.next().unwrap())).unwrap(), "cabc");
+        for k in [key(Esc), ctrl('c'), ctrl('d')] {
+            assert!(cancelled(k));
+            let mut input = [Event::Key(k), Event::Key(key(Enter))].into_iter();
+            assert!(read_secret(|| Ok(input.next().unwrap())).is_err());
+        }
+        assert!(!cancelled(key(Char('c'))));
+        assert!(!cancelled(ctrl('a')));
+        let mut out = Vec::new();
+        drop(PasteGuard(&mut out));
+        assert_eq!(out, b"\x1b[?2004l");
+    }
+
+    #[test]
+    fn narrow_menus_center_and_mark_the_selected_item() {
+        let items = [("item", "", "id"); 12];
+        let mut menu = Menu::new("Profile", &items, 5);
+        let lines = menu.lines(48, 9);
+        assert!(lines[0].contains("6/12"));
+        assert!(lines[1].contains(" 4  item"));
+        assert!(lines[3].contains("❯  6  item"));
+        assert!(!lines[1].contains("\x1b["));
+        menu.key(KeyCode::Char('z'));
+        assert!(menu.lines(48, 9)[0].contains("0/0"));
+        for (rows, expected) in [(1, "\r\x1b[J"), (3, "\x1b[2A\r\x1b[J")] {
+            let mut out = Vec::new();
+            erase(&mut out, rows).unwrap();
+            assert_eq!(out, expected.as_bytes());
+        }
+        assert_eq!(selection("2", 2), Some(1));
+        assert_eq!(selection("0", 2), None);
+        assert_eq!(selection("3", 2), None);
+    }
+
     #[test]
     fn numbered_selection_scrolls_and_fits() {
         let items = [("Name", "", ""); 34];

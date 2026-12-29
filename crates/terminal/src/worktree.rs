@@ -121,7 +121,7 @@ fn audit(args: WorktreeArgs) -> Result<(Value, bool)> {
     Ok((value, pruning))
 }
 
-pub fn inspect(line: &str) -> Result<String> {
+pub fn inspect(root: &Path, line: &str) -> Result<String> {
     let mut parts = line.split_whitespace();
     if parts.next() == Some("/worktree") {
         let action = match parts.collect::<Vec<_>>().as_slice() {
@@ -134,7 +134,7 @@ pub fn inspect(line: &str) -> Result<String> {
             _ => bail!("Use /worktree list or /worktree prune --dry-run"),
         };
         let (value, _) = audit(WorktreeArgs {
-            repo: None,
+            repo: Some(root.to_owned()),
             json: true,
             older_than: None,
             action,
@@ -167,7 +167,7 @@ pub fn inspect(line: &str) -> Result<String> {
     }
     args.push("--");
     args.extend(parts);
-    let output = git(&std::env::current_dir()?, args)?;
+    let output = git(root, args)?;
     if output.stdout.is_empty() {
         return Ok("No changes.".into());
     }
@@ -275,8 +275,7 @@ fn parse(bytes: &[u8]) -> Result<Vec<Tree>> {
 fn managed(path: &Path, primary: &Path) -> bool {
     let directory = primary.join(".worktrees");
     path.parent() == Some(directory.as_path())
-        && fs::symlink_metadata(&directory)
-            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        && fs::symlink_metadata(&directory).is_ok_and(|meta| meta.is_dir())
 }
 
 fn dirty(path: &Path) -> Result<bool> {
@@ -308,7 +307,7 @@ fn audit_tree(tree: &Tree, primary: &Path, first: bool, older_than: Option<f64>)
     let symlink = metadata
         .as_ref()
         .is_ok_and(|meta| meta.file_type().is_symlink());
-    let status = if !missing && !symlink && !tree.bare {
+    let status = if metadata.as_ref().is_ok_and(|m| m.is_dir()) && !tree.bare {
         dirty(&tree.path).ok()
     } else {
         None
@@ -390,7 +389,7 @@ fn audit_branches(root: &Path, occupied: &BTreeSet<String>) -> Result<Vec<Value>
     )?;
     let text = std::str::from_utf8(&output.stdout).context("Branch metadata is not UTF-8")?;
     let mut rows = Vec::new();
-    for row in text.lines().filter(|row| !row.is_empty()) {
+    for row in text.lines() {
         let mut fields = row.split('\0');
         let name = fields.next().context("Missing branch name")?;
         let upstream = fields.next().unwrap_or("");
@@ -558,6 +557,133 @@ mod tests {
             assert!(days(invalid).is_err());
         }
         assert_eq!(days("0.5").unwrap(), 0.5);
+    }
+
+    #[test]
+    fn managed_tree_classification_checks_location_and_age() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let work = root.join(".worktrees");
+        let path = work.join("preview");
+        assert!(!managed(&path, root));
+        fs::create_dir_all(&path)?;
+        assert!(managed(&path, root));
+        assert!(!managed(&root.join("other"), root));
+        let tree = Tree {
+            path: path.clone(),
+            ..Default::default()
+        };
+        let threshold = |age| {
+            classify(
+                &tree,
+                false,
+                true,
+                false,
+                false,
+                Some(false),
+                Some(age),
+                Some(1.),
+            )
+            .1
+        };
+        assert!(threshold(1.).contains("Clean status"));
+        assert!(threshold(0.9).contains("younger"));
+        let raw = format!(
+            "worktree {}\0prunable\0\0worktree {}\0prunable missing\0\0",
+            root.display(),
+            path.display()
+        );
+        let parsed = parse(raw.as_bytes())?;
+        assert!(parsed[0].prunable && parsed[1].prunable);
+        assert_eq!(safe("ok\x1b\n"), "ok");
+        Ok(())
+    }
+
+    #[test]
+    fn plans_merge_candidates_and_missing_registrations_without_deleting() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        git(root, ["init", "--quiet", "-b", "main"])?;
+        fs::write(root.join("note"), "initial\n")?;
+        git(root, ["add", "note"])?;
+        git(
+            root,
+            [
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "initial",
+            ],
+        )?;
+        assert!(!dirty(root)?);
+        git(root, ["branch", "--track", "done", "main"])?;
+        git(root, ["branch", "--track", "develop", "main"])?;
+        git(root, ["branch", "--no-track", "private", "main"])?;
+        git(
+            root,
+            ["worktree", "add", "--detach", ".worktrees/temporary"],
+        )?;
+        let listing: Value = serde_json::from_str(&inspect(root, "/worktree list")?)?;
+        let row = &listing["trees"][0];
+        assert_eq!(row["managed"], true);
+        assert_eq!(row["dirty"], false);
+        assert_eq!(listing["external_trees"][0]["managed"], false);
+        assert!(row["directory_age_days"].as_f64().unwrap() < 0.01);
+        fs::rename(root.join(".worktrees/temporary"), root.join("moved"))?;
+        let plan: Value = serde_json::from_str(&inspect(root, "/worktree prune --dry-run")?)?;
+        assert_eq!(plan["actions"].as_array().unwrap().len(), 2, "{plan}");
+        assert_eq!(plan["actions"][0]["kind"], "review-missing-registration");
+        assert_eq!(plan["actions"][1]["branch"], "done");
+        assert!(inspect(root, "/worktree prune").is_err());
+        for trees_only in [false, true] {
+            let args = WorktreeArgs {
+                repo: Some(root.into()),
+                json: true,
+                older_than: None,
+                action: Some(Action::Prune {
+                    dry_run: true,
+                    trees_only,
+                    branches_only: !trees_only,
+                }),
+            };
+            let (plan, pruning) = audit(args)?;
+            assert!(pruning);
+            assert_eq!(plan["actions"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                plan["actions"][0]["kind"],
+                if trees_only {
+                    "review-missing-registration"
+                } else {
+                    "review-merged-branch"
+                }
+            );
+        }
+        fs::write(root.join("note"), "modified\n")?;
+        git(root, ["add", "note"])?;
+        assert!(inspect(root, "/diff all")?.contains("+modified"));
+        assert!(inspect(root, "/diff staged --stat")?.contains("file changed"));
+        assert!(inspect(root, "/diff session").is_err());
+        let destructive = WorktreeArgs {
+            repo: Some(root.into()),
+            json: false,
+            older_than: None,
+            action: Some(Action::Prune {
+                dry_run: false,
+                trees_only: false,
+                branches_only: false,
+            }),
+        };
+        assert!(run(destructive).is_err());
+        git(root, ["show-ref", "--verify", "refs/heads/done"])?;
+        assert_eq!(fs::read_to_string(root.join("note"))?, "modified\n");
+        assert!(root.join("moved/note").is_file());
+        Ok(())
     }
 
     #[test]

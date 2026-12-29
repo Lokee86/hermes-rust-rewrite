@@ -71,6 +71,10 @@ pub async fn history(connection: &Connection, id: &str) -> Result<String> {
         .request("session.history", json!({"session_id":id}))
         .await?;
     let rows = reply["messages"].as_array().context("Invalid history")?;
+    Ok(transcript(rows))
+}
+
+fn transcript(rows: &[Value]) -> String {
     let mut lines = Vec::new();
     for row in rows {
         if row["display_kind"] == "hidden" {
@@ -85,7 +89,7 @@ pub async fn history(connection: &Connection, id: &str) -> Result<String> {
             lines.push(format!("{label}: {text}"));
         }
     }
-    Ok(lines.join("\n"))
+    lines.join("\n")
 }
 
 pub async fn shell(root: &std::path::Path, name: &str, json_output: bool) -> Result<()> {
@@ -154,12 +158,16 @@ pub async fn copy_reply(connection: &Connection, id: &str, arg: &str) -> Result<
         .request("session.history", json!({"session_id":id}))
         .await?;
     let rows = reply["messages"].as_array().context("Invalid history")?;
+    Ok(crate::display::clipboard(reply_text(rows, arg)?))
+}
+
+fn reply_text<'a>(rows: &'a [Value], arg: &str) -> Result<&'a str> {
     let mut replies = rows
         .iter()
         .filter(|r| r["role"] == "assistant" && r["display_kind"] != "hidden")
         .filter_map(|r| r["text"].as_str())
         .filter(|s| !s.is_empty());
-    let text = if arg.is_empty() {
+    if arg.is_empty() {
         replies.next_back()
     } else {
         let index = arg
@@ -168,6 +176,36 @@ pub async fn copy_reply(connection: &Connection, id: &str, arg: &str) -> Result<
             .context("Reply numbers start at 1")?;
         replies.nth(index)
     }
-    .context("No matching reply")?;
-    Ok(crate::display::clipboard(text))
+    .context("No matching reply")
+}
+
+#[test]
+fn numbered_replies_ignore_hidden_and_empty_rows() {
+    let rows = [
+        json!({"role":"user","text":"question"}),
+        json!({"role":"assistant","text":"first"}),
+        json!({"role":"assistant","text":"last"}),
+        json!({"role":"assistant","text":"private","display_kind":"hidden"}),
+        json!({"role":"assistant","text":""}),
+    ];
+    assert_eq!(
+        transcript(&rows),
+        "You: question\nMercury: first\nMercury: last\nMercury: "
+    );
+    assert_eq!(reply_text(&rows, "").unwrap(), "last");
+    assert_eq!(reply_text(&rows, "1").unwrap(), "first");
+    for invalid in ["0", "3", "-1", "last"] {
+        assert!(reply_text(&rows, invalid).is_err());
+    }
+}
+
+#[test]
+fn inventory_rows_include_state_and_description() {
+    let rows = json!(["first", {"name":"second","enabled":false,"description":"summary"},{"slug":"third","enabled":true}]);
+    assert_eq!(
+        format_rows(&rows).unwrap(),
+        "first\nsecond (disabled)  summary\nthird"
+    );
+    assert_eq!(format_rows(&json!([])).unwrap(), "No entries.");
+    assert!(format_rows(&Value::Null).is_err());
 }

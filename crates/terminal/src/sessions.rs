@@ -85,7 +85,11 @@ pub async fn resolve(connection: &Connection, query: &str) -> Result<String> {
 }
 
 async fn select(connection: &Connection, filter: Filter) -> Result<Vec<Value>> {
-    let mut rows = connection.session_rows(filter.all).await?;
+    let rows = connection.session_rows(filter.all).await?;
+    Ok(filtered(rows, filter))
+}
+
+fn filtered(mut rows: Vec<Value>, filter: Filter) -> Vec<Value> {
     rows.retain(|row| {
         filter.source.as_ref().is_none_or(|s| row["source"] == *s)
             && filter.workspace.as_ref().is_none_or(|needle| {
@@ -95,7 +99,7 @@ async fn select(connection: &Connection, filter: Filter) -> Result<Vec<Value>> {
             })
     });
     rows.truncate(filter.limit.unwrap_or(20));
-    Ok(rows)
+    rows
 }
 pub fn titles(rows: &[Value]) -> String {
     if rows.is_empty() {
@@ -299,6 +303,55 @@ fn turn_prompt(rows: &[Value], index: u64) -> Result<&str> {
     Ok(text)
 }
 
+#[derive(Debug, PartialEq)]
+enum Plan {
+    Preview(String),
+    Rewind(u64, Option<String>),
+}
+
+fn plan_edit(rows: &[Value], total: u64, name: &str, arg: &str) -> Result<Plan> {
+    if name == "/rewind" && arg.is_empty() {
+        let mut list = vec![
+            "Use /rewind N to restore prompt N for editing and discard subsequent turns".into(),
+        ];
+        for row in rows
+            .iter()
+            .filter(|r| r["role"] == "user" && r["display_kind"] != "hidden")
+        {
+            if let Some(index) = row["turn_index"].as_u64() {
+                let prompt = row["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(80)
+                    .collect::<String>();
+                list.push(format!("{}  {prompt}", index + 1));
+            }
+        }
+        return Ok(Plan::Preview(list.join("\n")));
+    }
+    let count = if arg.is_empty() {
+        1
+    } else {
+        arg.parse::<u64>().context("Enter a positive turn number")?
+    };
+    ensure!(
+        (1..=total).contains(&count),
+        "Choose a turn between 1 and {total}"
+    );
+    let keep = if name == "/rewind" {
+        count - 1
+    } else {
+        total - count
+    };
+    let prompt = if name == "/undo" {
+        None
+    } else {
+        Some(turn_prompt(rows, keep)?.to_owned())
+    };
+    Ok(Plan::Rewind(keep, prompt))
+}
+
 pub async fn edit(c: &Connection, sid: &str, name: &str, arg: &str) -> Result<Edit> {
     ensure!(
         name != "/retry" || arg.is_empty(),
@@ -319,44 +372,9 @@ pub async fn edit(c: &Connection, sid: &str, name: &str, arg: &str) -> Result<Ed
         .request("session.history", json!({"session_id":sid}))
         .await?;
     let rows = history["messages"].as_array().context("Invalid history")?;
-    if name == "/rewind" && arg.is_empty() {
-        let mut list = vec![
-            "Use /rewind N to restore prompt N for editing and discard subsequent turns".into(),
-        ];
-        for row in rows
-            .iter()
-            .filter(|r| r["role"] == "user" && r["display_kind"] != "hidden")
-        {
-            if let Some(index) = row["turn_index"].as_u64() {
-                let prompt = row["text"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(80)
-                    .collect::<String>();
-                list.push(format!("{}  {prompt}", index + 1));
-            }
-        }
-        return Ok(Edit::Preview(list.join("\n")));
-    }
-    let count = if arg.is_empty() {
-        1
-    } else {
-        arg.parse::<u64>().context("Enter a positive turn number")?
-    };
-    ensure!(
-        (1..=total).contains(&count),
-        "Choose a turn between 1 and {total}"
-    );
-    let keep = if name == "/rewind" {
-        count - 1
-    } else {
-        total - count
-    };
-    let prompt = if name == "/undo" {
-        None
-    } else {
-        Some(turn_prompt(rows, keep)?.to_owned())
+    let (keep, prompt) = match plan_edit(rows, total, name, arg)? {
+        Plan::Preview(text) => return Ok(Edit::Preview(text)),
+        Plan::Rewind(keep, prompt) => (keep, prompt),
     };
     c.client.request("session.mutate",json!({
         "session_id":sid,"operation":"rewind","request_id":uuid::Uuid::new_v4().to_string(),
@@ -385,4 +403,52 @@ fn prompt_replay_refuses_missing_hidden_and_attached_turns() {
             .unwrap()
             .contains("example")
     );
+}
+
+#[test]
+fn filtering_applies_both_conditions_before_limiting() {
+    let rows = vec![
+        json!({"source":"other","workspace":"repo"}),
+        json!({"source":"cli","cwd":"elsewhere"}),
+        json!({"source":"cli","project_path":"my-repo"}),
+        json!({"source":"cli","workspace":"repo"}),
+    ];
+    let expected = rows[2].clone();
+    let filter = Filter {
+        source: Some("cli".into()),
+        workspace: Some("repo".into()),
+        limit: Some(1),
+        all: false,
+    };
+    assert_eq!(filtered(rows, filter), [expected]);
+}
+
+#[test]
+fn rewind_is_one_based_and_only_lists_visible_prompts() {
+    let rows = [
+        json!({"role":"assistant","turn_index":0,"text":"answer"}),
+        json!({"role":"user","turn_index":0,"display_kind":"hidden","text":"private"}),
+        json!({"role":"user","turn_index":0,"text":"first"}),
+        json!({"role":"user","turn_index":1,"text":"next"}),
+    ];
+    let Plan::Preview(text) = plan_edit(&rows, 2, "/rewind", "").unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        text.lines().skip(1).collect::<Vec<_>>(),
+        ["1  first", "2  next"]
+    );
+    assert_eq!(
+        plan_edit(&rows, 2, "/rewind", "1").unwrap(),
+        Plan::Rewind(0, Some("first".into()))
+    );
+    assert_eq!(
+        plan_edit(&rows, 2, "/retry", "").unwrap(),
+        Plan::Rewind(1, Some("next".into()))
+    );
+    assert_eq!(
+        plan_edit(&rows, 2, "/undo", "2").unwrap(),
+        Plan::Rewind(0, None)
+    );
+    assert!(plan_edit(&rows, 2, "/rewind", "3").is_err());
 }

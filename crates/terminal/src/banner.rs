@@ -615,8 +615,15 @@ fn startup_rows(info: &Info, profile: &str, session: Option<&str>, w: u16, h: u1
 pub fn print(info: &Info, profile: &str, session: Option<&str>) {
     let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
     let color = stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    eprintln!(
+        "{}",
+        render_rows(startup_rows(info, profile, session, w, h), color)
+    );
+}
+
+fn render_rows(rows: Vec<Row>, color: bool) -> String {
     let mut output = String::new();
-    for row in startup_rows(info, profile, session, w, h) {
+    for row in rows {
         for span in row.spans {
             if color && let Some((r, g, b)) = span.color {
                 let weight = if span.content.starts_with("Available ")
@@ -637,7 +644,7 @@ pub fn print(info: &Info, profile: &str, session: Option<&str>) {
         }
         output.push('\n');
     }
-    eprintln!("{output}");
+    output
 }
 
 #[cfg(test)]
@@ -660,6 +667,83 @@ mod tests {
         assert_eq!(packed(&names, 17), "one, two, +1 more");
         assert_eq!(packed(&names, 21), "one, two, a long name");
         assert_eq!(packed(&names[2..], 3), "a …");
+    }
+
+    #[test]
+    fn counts_include_only_named_enabled_groups_and_pack_at_exact_width() {
+        let data = Info::read(
+            &json!({"skills":[
+                {"enabled":true,"name":"skills/first"},
+                {"enabled":true,"name":"second","category":""},
+                {"enabled":true,"name":"web/last"}
+            ]}),
+            &json!({}),
+        );
+        assert_eq!(data.cwd, directory());
+        assert!(!data.cwd.is_empty());
+        let path = std::env::current_dir().unwrap();
+        assert!(data.cwd == "~" || path.file_name() == std::path::Path::new(&data.cwd).file_name());
+        assert!(Info::read(&json!({"toolsets":[]}), &json!({})).loaded);
+        assert_eq!(data.skills["other"], ["first", "second"]);
+        assert_eq!(total(&data.skills), 3);
+        let rows = group_rows(&data.skills, 40, 1, true, "categories");
+        assert_eq!(rows[0].to_string(), "(and 2 more categories...)");
+        assert_eq!(packed(&vec!["a".into(); 4], 9), "+4 more");
+        assert_eq!(packed(&vec!["a".into(); 10], 10), "a, +9 more");
+    }
+
+    #[test]
+    fn narrow_headers_keep_the_version_and_shorten_only_overflowing_paths() {
+        let data = Info {
+            model: "model".into(),
+            cwd: "workspace/project".into(),
+            ..Default::default()
+        };
+        assert_eq!(data.details(None, 17)[1].to_string(), "workspace/project");
+        assert_eq!(data.details(None, 16)[1].to_string(), "…/project");
+        assert_eq!(data.details(None, 10)[0].to_string(), "model");
+        let layout = Layout {
+            info: &data,
+            profile: "default",
+            session: None,
+            width: 32,
+            height: 10,
+        };
+        let rows = layout.render();
+        assert_eq!(
+            rows[0].spans[1].content,
+            format!(" Mercury v{} ", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(rows[0].width(), 32);
+        assert!(rows[0].spans[0].content.starts_with("╭──"));
+        assert!(layout.logo().is_empty());
+    }
+
+    #[test]
+    fn logo_colors_and_section_weights_are_preserved() {
+        let info = Info::default();
+        let layout = Layout {
+            info: &info,
+            profile: "default",
+            session: None,
+            width: 94,
+            height: 21,
+        };
+        let logo = layout.logo();
+        assert_eq!(logo.len(), 7);
+        assert_eq!(logo[1].spans[0].color, Some(GOLD));
+        assert_eq!(logo[4].spans[0].color, Some(BORDER));
+        let mark = layout.left(32, 17);
+        assert_eq!(mark[5].spans[1].color, Some(ACCENT));
+        let rows = vec![
+            label("MCP Servers", 20, (1, 2, 3)),
+            label("entry", 20, (1, 2, 3)),
+        ];
+        assert_eq!(render_rows(rows.clone(), false), "MCP Servers\nentry\n");
+        assert_eq!(
+            render_rows(rows, true),
+            "\x1b[1;38;2;1;2;3mMCP Servers\x1b[0m\n\x1b[38;2;1;2;3mentry\x1b[0m\n"
+        );
     }
 
     #[test]
@@ -698,6 +782,12 @@ mod tests {
         assert_eq!(ready[1].to_string(), "project");
         assert_eq!(ready[2].to_string(), "Session: chat");
 
+        let exact = " · Reliquary".width() + 6;
+        assert!(
+            info.details(None, exact)[0]
+                .to_string()
+                .ends_with("Reliquary")
+        );
         let counts = "0 tools · 0 skills";
         let with_help = format!("{counts} · /help");
         assert_eq!(summary(&info, with_help.width() - 1).to_string(), counts);
@@ -723,6 +813,16 @@ mod tests {
         );
         let centered = format!("{:^32}", MARK9[0]);
         assert!(rows[2].to_string().starts_with(&format!("│  {centered}")));
+        assert!(
+            !layout.right(40, 16, true)[0]
+                .to_string()
+                .contains("Loading profile")
+        );
+        assert!(
+            layout.right(40, 16, false)[0]
+                .to_string()
+                .contains("Loading profile")
+        );
         let compact = layout.left(32, 11);
         assert_eq!(compact[0].to_string().trim_start(), MARK9[0]);
     }
@@ -743,6 +843,7 @@ mod tests {
         assert_eq!(last(38, 24), "Welcome to Mercury! Try /help.");
         assert!(last(61, 32).starts_with("Welcome to Mercury! Type"));
         assert!(last(62, 31).starts_with("Welcome to Mercury! Type"));
+        assert_eq!(rows(62, 24).len(), 19);
         let tall = rows(62, 32);
         assert!(tall.last().unwrap().to_string().starts_with("✦ Tip:"));
         assert_eq!(tall.len(), 26);

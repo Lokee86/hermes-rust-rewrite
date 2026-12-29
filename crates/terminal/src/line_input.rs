@@ -80,7 +80,7 @@ pub fn command(text: &str) -> io::Result<bool> {
 pub fn ensure_line() -> io::Result<()> {
     let open = {
         let state = display().lock().unwrap_or_else(|error| error.into_inner());
-        !state.pending.is_empty() && !state.pending.ends_with('\n')
+        !state.pending.is_empty()
     };
     if open {
         write("\n")?;
@@ -169,16 +169,7 @@ impl Drop for Restore {
     fn drop(&mut self) {
         let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
         let mut out = io::stdout().lock();
-        if state.active {
-            let _ = state.clear(&mut out);
-            if !state.pending.is_empty() {
-                let _ = write!(out, "{}\r\n", state.pending);
-                state.pending.clear();
-            }
-            state.active = false;
-            state.rows.clear();
-            state.prompt_row = 0;
-        }
+        state.finish(&mut out);
         let _ = execute!(out, DisableBracketedPaste);
         let _ = out.flush();
         let _ = disable_raw_mode();
@@ -248,6 +239,19 @@ struct Display {
     last_status: String,
 }
 impl Display {
+    fn finish(&mut self, out: &mut impl Write) {
+        if self.active {
+            let _ = self.clear(out);
+            if !self.pending.is_empty() {
+                let _ = write!(out, "{}\r\n", self.pending);
+                self.pending.clear();
+            }
+            self.active = false;
+            self.rows.clear();
+            self.prompt_row = 0;
+        }
+    }
+
     /// Prompt columns for the live terminal, or the fixed size a test set.
     fn columns(&self) -> usize {
         let width = self
@@ -516,38 +520,34 @@ impl Editor {
     }
 
     fn left_word(&mut self) {
-        while self.cursor > 0
-            && self.text[..self.cursor]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_whitespace)
+        while self.text[..self.cursor]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
         {
             self.cursor = self.previous();
         }
-        while self.cursor > 0
-            && self.text[..self.cursor]
-                .chars()
-                .next_back()
-                .is_some_and(|c| !c.is_whitespace())
+        while self.text[..self.cursor]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace())
         {
             self.cursor = self.previous();
         }
     }
 
     fn right_word(&mut self) {
-        while self.cursor < self.text.len()
-            && self.text[self.cursor..]
-                .chars()
-                .next()
-                .is_some_and(char::is_whitespace)
+        while self.text[self.cursor..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
         {
             self.cursor = self.next();
         }
-        while self.cursor < self.text.len()
-            && self.text[self.cursor..]
-                .chars()
-                .next()
-                .is_some_and(|c| !c.is_whitespace())
+        while self.text[self.cursor..]
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_whitespace())
         {
             self.cursor = self.next();
         }
@@ -757,7 +757,7 @@ impl Editor {
         }
         let draft = visible(&self.text);
         // If the first hidden cluster crosses the cursor, hide its marks too.
-        if start > 0 && start == left.len() {
+        if start == left.len() {
             start = draft
                 .grapheme_indices(true)
                 .find(|(i, _)| *i >= start)
@@ -1082,6 +1082,220 @@ mod tests {
         // Three footer rows sit below the prompt, so the cursor moves down three.
         assert!(text.starts_with("\x1b[3B"));
         assert!(state.rows.is_empty());
+    }
+
+    #[test]
+    fn completions_require_a_bare_slash_name_and_paste_respects_the_byte_cap() {
+        let mut editor = Editor {
+            commands: vec!["abc".into(), "/a b".into()],
+            ..Default::default()
+        };
+        editor.insert("ab");
+        assert!(editor.hints(50).is_none());
+        editor.replace("/a ".into());
+        assert!(editor.hints(50).is_none());
+        editor.replace("x".repeat(LIMIT - 3));
+        editor.insert("ab界");
+        assert_eq!(editor.text.len(), LIMIT - 1);
+        editor.replace("界a".into());
+        assert_eq!(editor.viewport(4), ("界a".into(), 3));
+        editor.key(key(KeyCode::Down));
+        assert_eq!(editor.text, "界a");
+        editor.submit();
+        editor.key(key(KeyCode::Down));
+        assert!(editor.text.is_empty());
+        for (skin, rgb) in [("mint", "100;210;150"), ("blue", "100;170;255")] {
+            let mut d = Display::default();
+            d.prefs.skin = skin.into();
+            let mut out = Vec::new();
+            d.draw_prompt(&mut out, 32, false).unwrap();
+            if std::env::var_os("NO_COLOR").is_none() {
+                assert!(String::from_utf8(out).unwrap().contains(rgb));
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_and_kill_keys_follow_grapheme_boundaries() {
+        use KeyCode::*;
+        let mut e = Editor::default();
+        let ctrl = |c| KeyEvent::new(Char(c), KeyModifiers::CONTROL);
+        e.insert("界ab");
+        e.key(key(Home));
+        e.key(key(Right));
+        assert_eq!(e.cursor, 3);
+        e.key(ctrl('k'));
+        assert_eq!((&*e.text, &*e.killed), ("界", "ab"));
+        e.key(ctrl('y'));
+        e.key(key(Left));
+        assert_eq!(e.cursor, 4);
+        e.key(ctrl('u'));
+        assert_eq!((&*e.text, &*e.killed, e.cursor), ("b", "界a", 0));
+        e.key(key(End));
+        assert_eq!(e.cursor, 1);
+        e.submit();
+        e.insert("draft");
+        e.key(key(Up));
+        assert_eq!(e.text, "b");
+        e.key(key(Down));
+        assert_eq!(e.text, "draft");
+        assert_eq!(clip("ab界c", 4), "ab界");
+        let mut pending = "a界b".to_owned();
+        let mut out = Vec::new();
+        assert_eq!(flush_wrapped(&mut pending, 3, &mut out).unwrap(), "b");
+        assert_eq!(out, "a界\r\n".as_bytes());
+    }
+
+    #[test]
+    fn overlays_follow_exact_size_thresholds() {
+        let mut d = Display::default();
+        d.editor.commands = vec!["/a".into(), "/b".into()];
+        d.editor.insert("/");
+        assert_eq!(d.editor.hints(8).as_deref(), Some("/a  /b"));
+        assert_eq!(d.editor.hints(7).as_deref(), Some("/a …"));
+        for (cols, height, rows) in [(21, 9, 1), (22, 8, 1), (22, 9, 3), (22, 10, 4)] {
+            d.size = Some((cols, height));
+            d.draw(&mut Vec::new()).unwrap();
+            assert_eq!(d.rows.len(), rows);
+        }
+        d.editor = Editor::default();
+        d.context = "profile".into();
+        d.status = "ready".into();
+        d.prefs.footer = false;
+        assert_eq!(d.status_label(40), "profile");
+        d.prefs.footer = true;
+        d.prefs.verbose = "off".into();
+        assert_eq!(d.status_label(40), "profile");
+        d.prefs.verbose = "new".into();
+        assert_eq!(d.status_label(40), "profile · ready");
+        let width = "☿  profile · ready   / commands  ·  Tab complete  ·  ↑ history".width();
+        assert_eq!(d.footer(width - 1), "profile · ready");
+        assert!(d.footer(width).contains("Tab complete"));
+        assert_eq!(display_width(&d.footer(width)), width);
+        assert_eq!(display_width("\x1b[90m界\x1b[0m"), 2);
+        d.prefs.skin = "light".into();
+        for (w, hint) in [
+            (22, "/ for commands"),
+            (29, "Type / to browse commands"),
+            (55, "Ctrl+P for the palette"),
+        ] {
+            let mut out = Vec::new();
+            d.draw_prompt(&mut out, w, true).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains(hint), "{text}");
+            if std::env::var_os("NO_COLOR").is_none() {
+                assert!(text.contains("125;80;0"));
+            }
+        }
+        let mut out = Vec::new();
+        d.draw_prompt(&mut out, 10, true).unwrap();
+        assert_eq!(display_width(&String::from_utf8(out).unwrap()), 9);
+    }
+
+    #[test]
+    fn redraw_clears_only_the_live_rows_and_restores_pending_output() {
+        let mut d = Display {
+            size: Some((30, 10)),
+            active: true,
+            context: "ctx".into(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        d.draw(&mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("\x1b[2A"));
+        d.prefs.statusbar = "top".into();
+        d.prefs.compact = true;
+        out.clear();
+        d.draw(&mut out).unwrap();
+        assert_eq!(d.prompt_row, 1);
+        d.prefs.statusbar = "off".into();
+        d.draw(&mut out).unwrap();
+        assert_eq!(d.rows.len(), 1);
+        assert!(!String::from_utf8_lossy(&out).contains("\x1b[0A"));
+        d.pending = "tail".into();
+        d.prompt_row = usize::MAX;
+        d.finish(&mut out);
+        assert!(out.ends_with(b"tail\r\n"));
+        assert!(!d.active);
+        assert!(d.rows.is_empty());
+        assert!(d.pending.is_empty());
+    }
+
+    #[test]
+    fn live_input_preserves_the_draft_through_paste_resize_and_notices() {
+        // Keep real stdout and process-wide display state private to this test.
+        if std::env::var_os("MERCURY_LINE_INPUT_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("live_input_preserves_the_draft_through_paste_resize_and_notices")
+                .env("MERCURY_LINE_INPUT_CHILD", "1")
+                .arg("--nocapture")
+                .env_remove("NO_COLOR")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            let errors = String::from_utf8_lossy(&result.stderr);
+            assert!(errors.contains("Mercury v"), "{errors}");
+            assert!(!errors.contains("\x1b["), "{errors}");
+            let text = String::from_utf8_lossy(&result.stdout);
+            assert!(text.contains("test-palette"));
+            assert!(text.contains("--prompt-id fixture --generation 3"));
+            assert!(text.contains("\x1b[2J"));
+            return;
+        }
+        crate::banner::print(&crate::banner::Info::default(), "default", None);
+        crate::setup::brand("Setup");
+        let lock = || display().lock().unwrap();
+        lock().size = Some((64, 12));
+        lock().active = true;
+        let released = KeyEvent {
+            kind: KeyEventKind::Release,
+            ..key(KeyCode::Char('x'))
+        };
+        accept(Event::Key(released)).unwrap();
+        assert!(lock().editor.text.is_empty());
+        context("model", "profile");
+        assert_eq!(lock().context, "profile · model");
+        set_commands(vec![SlashCommand {
+            name: "/test-palette".into(),
+            description: "".into(),
+        }]);
+        assert_eq!(lock().editor.commands, ["/test-palette"]);
+        assert!(command("/palette").unwrap());
+        status("first").unwrap();
+        assert_eq!(lock().status, "first");
+        lock().status.clear();
+        status("first").unwrap();
+        assert!(lock().status.is_empty());
+        lock().prefs.verbose = "off".into();
+        status("second").unwrap();
+        assert!(lock().status.is_empty());
+        lock().prefs.verbose = "all".into();
+        status("first").unwrap();
+        assert_eq!(lock().status, "first");
+        accept(Event::Paste("draft".into())).unwrap();
+        assert_eq!(lock().editor.text, "draft");
+        lock().rows.clear();
+        accept(Event::Resize(64, 12)).unwrap();
+        assert!(!lock().rows.is_empty());
+        write("partial").unwrap();
+        ensure_line().unwrap();
+        assert!(lock().pending.is_empty());
+        crate::cli::display_requests(vec![crate::bridge::PendingRequest {
+            id: "fixture".into(),
+            generation: 3,
+            title: "test".into(),
+            details: "details".into(),
+            kind: crate::bridge::RequestKind::Clarification,
+        }])
+        .unwrap();
+        clear().unwrap();
+        assert_eq!(lock().editor.text, "draft");
+        drop(Restore);
+        assert!(!lock().active);
     }
 
     #[test]

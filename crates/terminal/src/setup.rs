@@ -41,6 +41,17 @@ impl Preferences {
     }
 }
 
+#[test]
+fn an_unreadable_preference_path_is_not_a_new_profile() {
+    let root = tempfile::tempdir().unwrap();
+    assert_eq!(
+        Preferences::read(root.path()).unwrap(),
+        Preferences::default()
+    );
+    fs::create_dir(root.path().join(FILE)).unwrap();
+    assert!(Preferences::read(root.path()).is_err());
+}
+
 pub fn brand(section: &str) {
     let color = io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let (gold, reset) = if color {

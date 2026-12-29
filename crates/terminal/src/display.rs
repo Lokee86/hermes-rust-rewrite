@@ -88,37 +88,19 @@ fn verbose(display: &mut Display, arg: &str) -> String {
     format!("verbose {}", display.verbose)
 }
 pub(crate) fn clipboard(text: &str) -> String {
-    if text.len() > 128 * 1024 {
+    let Some(payload) = clipboard_payload(text) else {
         return "Reply exceeds the terminal clipboard limit".into();
-    }
-    let payload = base64(text.as_bytes());
+    };
     match write!(io::stdout(), "\x1b]52;c;{payload}\x07").and_then(|_| io::stdout().flush()) {
         Ok(()) => "Assistant reply sent to terminal clipboard (OSC52)".into(),
         Err(error) => format!("Clipboard request failed: {error}"),
     }
 }
-fn base64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::new();
-    for chunk in bytes.chunks(3) {
-        let value = ((chunk[0] as u32) << 16)
-            | ((chunk.get(1).copied().unwrap_or(0) as u32) << 8)
-            | chunk.get(2).copied().unwrap_or(0) as u32;
-        output.push(DIGITS[((value >> 18) & 63) as usize] as char);
-        output.push(DIGITS[((value >> 12) & 63) as usize] as char);
-        output.push(if chunk.len() > 1 {
-            DIGITS[((value >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        output.push(if chunk.len() > 2 {
-            DIGITS[(value & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    output
+fn clipboard_payload(text: &str) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    (text.len() <= 128 * 1024).then(|| STANDARD.encode(text))
 }
+
 pub(crate) fn timestamp(seconds: u64) -> String {
     format!("[{:02}:{:02} UTC]", seconds / 3600 % 24, seconds / 60 % 60)
 }
@@ -141,9 +123,36 @@ mod tests {
         assert!(prefs.setting("/model", "").is_none());
     }
     #[test]
+    fn display_cycles_preserve_state_on_status_queries() {
+        let mut d = Display::default();
+        for (name, arg, expected) in [
+            ("/footer", "toggle", "footer off"),
+            ("/footer", "status", "footer off"),
+            ("/footer", "", "footer on"),
+            ("/sb", "", "statusbar off"),
+            ("/sb", "toggle", "statusbar top"),
+            ("/sb", "status", "statusbar top"),
+            ("/sb", "bottom", "statusbar bottom"),
+            ("/sb", "on", "statusbar top"),
+            ("/skin", "status", "skin default"),
+            ("/verbose", "cycle", "verbose all"),
+            ("/verbose", "status", "verbose all"),
+            ("/verbose", "", "verbose verbose"),
+            ("/verbose", "", "verbose off"),
+            ("/verbose", "new", "verbose new"),
+            ("/verbose", "density toggle", "verbose density on"),
+        ] {
+            assert_eq!(d.setting(name, arg).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
     fn clipboard_encoding_and_timestamp_are_exact() {
-        assert_eq!(base64(b"hello"), "aGVsbG8=");
-        assert_eq!(base64("世界".as_bytes()), "5LiW55WM");
+        assert_eq!(clipboard_payload("hello").unwrap(), "aGVsbG8=");
+        let limit = "é".repeat(65536);
+        assert!(clipboard_payload(&limit).is_some());
+        assert!(clipboard(&(limit + "a")).contains("exceeds"));
+        assert_eq!(clipboard_payload("世界").unwrap(), "5LiW55WM");
         assert_eq!(timestamp(3660), "[01:01 UTC]");
     }
 }

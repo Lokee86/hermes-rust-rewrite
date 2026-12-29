@@ -163,6 +163,20 @@ mod installation_tests {
         }
     }
 
+    #[test]
+    fn development_builds_do_not_install_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(".crates2.json"), "{}").unwrap();
+        let bin = tmp.path().join("bin");
+        assert_eq!(
+            installed_root(&bin.join(executable("mercury-cli"))),
+            Some(tmp.path())
+        );
+        assert!(installed_root(&bin.join("other")).is_none());
+        assert!(installed_root(&tmp.path().join("lib").join(executable("mercury-cli"))).is_none());
+        assert_eq!(link(), "mercury-cli");
+    }
+
     #[cfg(unix)]
     #[test]
     fn link_is_repeatable_and_follows_an_upgrade() {

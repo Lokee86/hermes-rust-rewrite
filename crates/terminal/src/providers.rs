@@ -353,6 +353,36 @@ fn resolve(
 mod tests {
     use super::*;
     #[test]
+    fn discovery_uses_only_the_key_selected_for_that_provider() {
+        let preset = |id: &str| PRESETS.iter().find(|p| p.id == id).unwrap().hint();
+        let unset = Preset {
+            id: "fixture",
+            title: "Fixture",
+            url: "",
+            key: Some("MERCURY_TEST_MISSING_KEY_HINT"),
+            kind: ProviderKind::Auto,
+        };
+        assert_eq!(unset.hint(), "API key required");
+        assert_eq!(preset("nous"), "Profile sign-in");
+        assert_eq!(preset("ollama"), "Local server");
+        let root = Path::new(".");
+        assert_eq!(
+            with_key(root, "openai", "OPENAI_API_KEY", "fixture".into())
+                .unwrap()
+                .api_key,
+            "fixture"
+        );
+        assert!(with_key(root, "openai", "ANTHROPIC_API_KEY", "fixture".into()).is_err());
+        let cfg = resolve(root, "custom", "m", |key| match key {
+            "MERCURY_BASE_URL" => Some("http://127.0.0.1:4321/v1".into()),
+            "MERCURY_API_KEY" => Some("local".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.api_key, "local");
+    }
+
+    #[test]
     fn device_routes_are_distinct_from_key_routes() {
         let mut count = 0;
         for account in device_accounts() {

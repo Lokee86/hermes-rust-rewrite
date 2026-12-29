@@ -116,7 +116,10 @@ pub async fn slash(c: &Connection, line: &str) -> Result<Option<String>> {
         "/diff" | "/worktree" => {
             let line = line.to_owned();
             return Ok(Some(
-                tokio::task::spawn_blocking(move || crate::worktree::inspect(&line)).await??,
+                tokio::task::spawn_blocking(move || {
+                    crate::worktree::inspect(&std::env::current_dir()?, &line)
+                })
+                .await??,
             ));
         }
         _ => return Ok(None),

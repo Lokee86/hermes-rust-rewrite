@@ -153,18 +153,27 @@ async fn invoke(cmd: &mut Command, input: Option<&str>) -> Result<(String, Strin
 #[tokio::test]
 async fn help_and_version_are_available_offline() -> Result<()> {
     let root = tempfile::tempdir()?;
-    for arg in ["--help", "--version"] {
+    let (licenses, _) = invoke(Command::new(EXE).arg("--licenses"), None).await?;
+    ensure!(licenses.contains("Reliquary"));
+    for arg in ["--help", "--version", "version"] {
         let (text, _) = invoke(binary(root.path(), "http://127.0.0.1:1/v1").arg(arg), None).await?;
         ensure!(text.to_lowercase().contains("mercury"), "{text}");
     }
-    for shell in ["bash", "zsh", "fish"] {
+    for (shell, marker) in [
+        ("bash", "compgen"),
+        ("zsh", "#compdef"),
+        ("fish", "complete -c mercury-cli -l profile"),
+    ] {
         let (text, _) = invoke(
             binary(root.path(), "http://127.0.0.1:1/v1").args(["completion", shell]),
             None,
         )
         .await?;
         ensure!(
-            text.contains("mercury-cli") && text.contains("sessions") && text.contains("gateway"),
+            text.contains(marker)
+                && text.contains("mercury-cli")
+                && text.contains("sessions")
+                && text.contains("gateway"),
             "{shell}"
         );
     }
@@ -433,6 +442,12 @@ async fn approval_is_explicit_and_bound_to_the_original_generation() -> Result<(
             None,
         )
         .await?;
+        let (plain, _) =
+            invoke(binary(root, &url).args(["--session", sid, "pending"]), None).await?;
+        ensure!(
+            plain.contains("Approval:") && !plain.contains("No pending"),
+            "{plain}"
+        );
         let request = &serde_json::from_str::<Value>(&pending)?["approvals"][0];
         ensure!(request["tool_name"] == "get_current_time", "{request}");
         let id = request["prompt_id"].as_str().context("Missing prompt ID")?;
@@ -559,6 +574,12 @@ async fn setup_and_update_fail_safely_outside_their_expected_environment() -> Re
             .await?;
         ensure!(!output.status.success());
         ensure!(output.stdout.is_empty());
+        if cmd == "update" {
+            ensure!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Update requires a Cargo installation")
+            );
+        }
     }
     ensure!(!root.join("terminal-preferences.json").exists());
     ensure!(owner::discover(root).await?.is_none());
@@ -607,6 +628,7 @@ fn setup_pty(root: &Path, save: bool) -> Result<()> {
                 screen.push_str(&String::from_utf8_lossy(&chunk));
             }
             ensure!(!screen.contains("fixture-private-key"));
+            ensure!(screen.contains("Mercury") && screen.contains("Setup"));
             input.write_all(reply.as_bytes())?;
             input.flush()?;
         }
@@ -644,6 +666,12 @@ async fn normal_commands_use_the_selected_profile_without_inference() -> Result<
             let (json, _) = invoke(binary(root, url).args([name, "list", "--json"]), None).await?;
             ensure!(serde_json::from_str::<Value>(&json)?.is_array(), "{name}");
         }
+        for name in ["cron", "config"] {
+            let (plain, _) = invoke(binary(root, url).arg(name), None).await?;
+            serde_json::from_str::<Value>(&plain)?;
+        }
+        let (plain, _) = invoke(binary(root, url).arg("doctor"), None).await?;
+        ensure!(plain.contains("Provider configured"), "{plain}");
         for name in [
             "doctor",
             "model",

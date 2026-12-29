@@ -6,28 +6,26 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn remote() -> bool {
-    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
-        .iter()
-        .any(|key| env::var_os(key).is_some())
+fn browser_command(os: &str, present: impl Fn(&str) -> bool) -> Option<Command> {
+    if ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .into_iter()
+        .any(&present)
+    {
+        return None;
+    }
+    match os {
+        "macos" => Some(Command::new("/usr/bin/open")),
+        "windows" => {
+            let mut cmd = Command::new("rundll32.exe");
+            cmd.arg("url.dll,FileProtocolHandler");
+            Some(cmd)
+        }
+        _ if present("DISPLAY") || present("WAYLAND_DISPLAY") => Some(Command::new("xdg-open")),
+        _ => None,
+    }
 }
 
-fn open_browser(url: &str) -> bool {
-    if remote() {
-        return false;
-    }
-    let mut cmd = if cfg!(target_os = "macos") {
-        Command::new("/usr/bin/open")
-    } else if cfg!(windows) {
-        let mut c = Command::new("rundll32.exe");
-        c.arg("url.dll,FileProtocolHandler");
-        c
-    } else {
-        if env::var_os("DISPLAY").is_none() && env::var_os("WAYLAND_DISPLAY").is_none() {
-            return false;
-        }
-        Command::new("xdg-open")
-    };
+fn open_browser(mut cmd: Command, url: &str) -> bool {
     match cmd
         .arg(url)
         .stdin(Stdio::null())
@@ -67,7 +65,9 @@ fn instructions(url: &str, code: &str, opened: bool) -> Result<String> {
 
 fn show(url: &str, code: &str) -> Result<()> {
     let manual = instructions(url, code, false)?;
-    if open_browser(url) {
+    if browser_command(env::consts::OS, |key| env::var_os(key).is_some())
+        .is_some_and(|cmd| open_browser(cmd, url))
+    {
         eprintln!("{}", instructions(url, code, true)?);
     } else {
         eprintln!("{manual}");
@@ -86,10 +86,33 @@ pub(super) fn storage(root: &Path) {
     }
 }
 
+fn reuse_sign_in(index: usize) -> bool {
+    index == 0
+}
+
+fn portal_available(root: &Path, available: impl FnOnce() -> bool) -> bool {
+    root.join("portal-oauth.json").is_file() && available()
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum SignIn {
+    Portal,
+    Device,
+}
+
+pub(super) fn sign_in_route(id: &str) -> Option<SignIn> {
+    match id {
+        "nous" => Some(SignIn::Portal),
+        _ if crate::providers::device_accounts().any(|a| a.id == id) => Some(SignIn::Device),
+        _ => None,
+    }
+}
+
 pub(super) async fn login(root: &Path, id: &str, title: &str) -> Result<()> {
-    let portal = id == "nous";
+    let route = sign_in_route(id).context("Provider does not support device sign-in")?;
+    let portal = matches!(route, SignIn::Portal);
     let available = if portal {
-        root.join("portal-oauth.json").is_file() && mercury_engine::portal::is_available()
+        portal_available(root, mercury_engine::portal::is_available)
     } else {
         mercury_engine::accounts::status(id).logged_in
     };
@@ -98,7 +121,7 @@ pub(super) async fn login(root: &Path, id: &str, title: &str) -> Result<()> {
             ("Use current sign-in", "", "reuse"),
             ("Sign in again", "", "login"),
         ];
-        if super::picker::choose(title, &steps, 0)? == 0 {
+        if reuse_sign_in(super::picker::choose(title, &steps, 0)?) {
             return Ok(());
         }
     }
@@ -123,6 +146,54 @@ pub(super) async fn login(root: &Path, id: &str, title: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn browser_launch_requires_a_local_desktop() {
+        for os in ["linux", "windows", "macos"] {
+            assert!(browser_command(os, |k| matches!(k, "SSH_TTY" | "DISPLAY")).is_none());
+        }
+        assert!(browser_command("linux", |_| false).is_none());
+        for display in ["DISPLAY", "WAYLAND_DISPLAY"] {
+            let cmd = browser_command("linux", |key| key == display).unwrap();
+            assert_eq!(cmd.get_program(), "xdg-open");
+        }
+        assert_eq!(
+            browser_command("macos", |_| false).unwrap().get_program(),
+            "/usr/bin/open"
+        );
+        assert_eq!(
+            browser_command("windows", |_| false).unwrap().get_program(),
+            "rundll32.exe"
+        );
+        assert!(!open_browser(
+            Command::new("missing-mercury-browser-fixture"),
+            "--version"
+        ));
+        assert!(open_browser(Command::new("git"), "--version"));
+        assert!(show("file:///bad", "code").is_err());
+    }
+
+    #[tokio::test]
+    async fn account_routes_are_separate_from_api_keys() {
+        assert_eq!(sign_in_route("nous"), Some(SignIn::Portal));
+        assert_eq!(
+            sign_in_route(crate::providers::device_accounts().next().unwrap().id),
+            Some(SignIn::Device)
+        );
+        assert_eq!(sign_in_route("custom"), None);
+        assert!(login(Path::new("."), "custom", "Custom").await.is_err());
+    }
+
+    #[test]
+    fn reuse_needs_both_profile_credentials_and_a_current_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!portal_available(tmp.path(), || true));
+        std::fs::write(tmp.path().join("portal-oauth.json"), "{}").unwrap();
+        assert!(!portal_available(tmp.path(), || false));
+        assert!(portal_available(tmp.path(), || true));
+        assert!(reuse_sign_in(0));
+        assert!(!reuse_sign_in(1));
+    }
+
     #[test]
     fn remote_instructions_show_code_and_link_and_reject_control_sequences() {
         let url = "https://portal.nousresearch.com/device";

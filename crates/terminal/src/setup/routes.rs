@@ -42,13 +42,17 @@ fn valid_id(id: &str) -> bool {
         && !id.contains(char::is_whitespace)
 }
 
-fn manual(prior: Option<&str>) -> Result<String> {
+fn manual(prior: Option<&str>, read: impl FnOnce(&str) -> Result<String>) -> Result<String> {
     eprintln!("  Enter a model ID only. Never paste a key here.");
-    let value = ask(if prior.is_some() {
+    let value = read(if prior.is_some() {
         "Model [Enter to keep saved model]"
     } else {
         "Model"
     })?;
+    validated_model(value, prior)
+}
+
+fn validated_model(value: String, prior: Option<&str>) -> Result<String> {
     let model = if value.is_empty() {
         prior.unwrap_or_default().to_owned()
     } else {
@@ -127,27 +131,41 @@ async fn model(config: &Route, prior: Option<&str>, id: &str) -> Result<Option<S
         if let Some(selected) = models.get(index) {
             return Ok(Some(selected.clone()));
         }
-        match items[index].2 {
-            "retry" => continue,
-            "back" => return Ok(None),
-            _ => return manual(prior).map(Some),
+        match model_action(items[index].2) {
+            ModelAction::Retry => continue,
+            ModelAction::Back => return Ok(None),
+            ModelAction::Manual => return manual(prior, ask).map(Some),
         }
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum ModelAction {
+    Retry,
+    Back,
+    Manual,
+}
+
+fn model_action(action: &str) -> ModelAction {
+    match action {
+        "retry" => ModelAction::Retry,
+        "back" => ModelAction::Back,
+        _ => ModelAction::Manual,
+    }
+}
+
+fn custom_env(read: impl Fn(&str) -> Option<String>) -> Option<Route> {
+    let base_url = read("MERCURY_BASE_URL").filter(|url| !url.trim().is_empty())?;
+    Some(Route {
+        base_url,
+        api_key: read("MERCURY_API_KEY").unwrap_or_default(),
+        ..Default::default()
+    })
+}
+
 fn custom() -> Result<(Route, bool)> {
-    let base = std::env::var("MERCURY_BASE_URL")
-        .ok()
-        .filter(|url| !url.trim().is_empty());
-    if let Some(base_url) = base {
-        return Ok((
-            Route {
-                base_url,
-                api_key: std::env::var("MERCURY_API_KEY").unwrap_or_default(),
-                ..Default::default()
-            },
-            false,
-        ));
+    if let Some(config) = custom_env(|key| std::env::var(key).ok()) {
+        return Ok((config, false));
     }
     eprintln!("  Use HTTPS or HTTP on localhost. Keep credentials out of the URL.");
     let base_url = ask("API base URL")?;
@@ -168,7 +186,7 @@ fn custom() -> Result<(Route, bool)> {
 }
 
 async fn connect(root: &Path, id: &str, title: &str) -> Result<(Route, bool)> {
-    if id == "nous" || providers::device_accounts().any(|a| a.id == id) {
+    if auth::sign_in_route(id).is_some() {
         auth::login(root, id, title).await?;
     }
     if id == "custom" {
@@ -197,13 +215,29 @@ fn saved_endpoints(root: &Path) -> Result<Vec<(String, String)>> {
     Ok(providers::store(root)?
         .list()?
         .into_iter()
-        .filter(|e| {
-            !e.name.is_empty()
-                && !e.name.contains(char::is_control)
-                && !e.id.contains(char::is_control)
-        })
+        .filter(|e| safe_endpoint(&e.name, &e.id))
         .map(|e| (e.name, format!("saved:{}", e.id)))
         .collect())
+}
+
+fn prior_model<'a>(saved: Option<&'a (String, String)>, id: &str) -> Option<&'a str> {
+    saved
+        .filter(|(name, m)| name == id && valid_id(m))
+        .map(|(_, m)| m.as_str())
+}
+
+fn billing_notice(id: &str) -> Option<&'static str> {
+    match id {
+        "ollama" | "lmstudio" | "llamacpp" | "vllm" => None,
+        "anthropic" => Some(
+            "Claude API billing is separate from Pro and Max. API usage may incur charges. Setup sends no prompts.",
+        ),
+        _ => Some("API usage may incur charges. Setup sends no prompts."),
+    }
+}
+
+fn safe_endpoint(name: &str, id: &str) -> bool {
+    !name.is_empty() && !name.contains(char::is_control) && !id.contains(char::is_control)
 }
 
 pub(super) async fn choose(
@@ -229,11 +263,8 @@ pub(super) async fn choose(
             return Ok(None);
         }
         let (title, _, id) = items[index];
-        if id == "anthropic" {
-            eprintln!("  Claude API billing is separate from Pro and Max.");
-        }
-        if !matches!(id, "ollama" | "lmstudio" | "llamacpp" | "vllm") {
-            eprintln!("  API usage may incur charges. Setup sends no prompts.");
+        if let Some(notice) = billing_notice(id) {
+            eprintln!("  {notice}");
         }
         let (mut config, persist) = connect(root, id, title).await?;
         config.model = "catalog-discovery".to_string();
@@ -241,9 +272,7 @@ pub(super) async fn choose(
         if persist {
             auth::storage(&root.join("providers"));
         }
-        let prior = saved
-            .filter(|(name, m)| name == id && valid_id(m))
-            .map(|(_, m)| m.as_str());
+        let prior = prior_model(saved, id);
         let Some(selected) = model(&config, prior, id).await? else {
             continue;
         };
@@ -261,6 +290,79 @@ pub(super) async fn choose(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_and_back_do_not_prompt_for_a_manual_id() {
+        assert_eq!(model_action("retry"), ModelAction::Retry);
+        assert_eq!(model_action("back"), ModelAction::Back);
+        assert_eq!(model_action("manual"), ModelAction::Manual);
+        assert_eq!(
+            manual(Some("model"), |_| Ok(String::new())).unwrap(),
+            "model"
+        );
+        assert!(billing_notice("ollama").is_none());
+        assert!(billing_notice("anthropic").unwrap().contains("Pro and Max"));
+        assert!(billing_notice("openai").unwrap().contains("charges"));
+    }
+
+    #[test]
+    fn prior_models_belong_to_the_exact_route_and_need_valid_ids() {
+        let saved = ("local".into(), "model".into());
+        assert_eq!(prior_model(Some(&saved), "local"), Some("model"));
+        assert_eq!(prior_model(Some(&saved), "other"), None);
+        assert_eq!(
+            prior_model(Some(&("local".into(), "sk-hidden".into())), "local"),
+            None
+        );
+        assert_eq!(validated_model(String::new(), Some("old")).unwrap(), "old");
+        assert_eq!(validated_model("new".into(), Some("old")).unwrap(), "new");
+        assert!(validated_model("sk-hidden".into(), None).is_err());
+        let auto = mercury_engine::portal::AUTO_MODEL;
+        let mut models = vec!["other".into(), auto.to_owned()];
+        add_defaults(&mut models, Some("other"), "nous");
+        assert_eq!(models, [auto, "other"]);
+        let account = providers::device_accounts().next().unwrap();
+        let mut models = Vec::new();
+        add_defaults(&mut models, Some("prior"), account.id);
+        assert_eq!(models, ["prior", account.default_model]);
+        let mut models = Vec::new();
+        add_defaults(&mut models, None, "unknown");
+        assert!(models.is_empty());
+    }
+
+    #[test]
+    fn empty_and_saved_profiles_and_custom_environment_stay_distinct() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        assert!(saved_endpoints(root)?.is_empty());
+        assert!(custom_env(|_| Some(" ".into())).is_none());
+        let config = custom_env(|name| {
+            Some(
+                if name == "MERCURY_BASE_URL" {
+                    "http://127.0.0.1:4321/v1"
+                } else {
+                    "fixture"
+                }
+                .into(),
+            )
+        })
+        .unwrap();
+        assert_eq!(config.api_key, "fixture");
+        assert_eq!(config.base_url, "http://127.0.0.1:4321/v1");
+        let mut config = config;
+        config.api_key.clear();
+        config.model = "local".into();
+        let entry = providers::store(root)?.save(None, "Local", &config)?;
+        assert_eq!(
+            saved_endpoints(root)?,
+            vec![("Local".into(), format!("saved:{}", entry.id))]
+        );
+        assert!(safe_endpoint("Local", "id"));
+        for (name, id) in [("", "id"), ("bad\n", "id"), ("name", "bad\t")] {
+            assert!(!safe_endpoint(name, id));
+        }
+        Ok(())
+    }
+
     #[test]
     fn model_results_are_sorted_unique_safe_chat_ids() {
         let mut rows = vec![];

@@ -28,8 +28,8 @@ pub fn managed(path: &Path) -> bool {
             .is_some_and(|p| p.join(RECORD).join("receipt").is_file())
 }
 
-fn platform() -> Result<&'static str> {
-    match (env::consts::OS, env::consts::ARCH) {
+fn platform(os: &str, arch: &str) -> Result<&'static str> {
+    match (os, arch) {
         ("linux", "x86_64") => Ok("Linux-x86_64"),
         ("macos", "aarch64") => Ok("Darwin-arm64"),
         ("windows", "x86_64") => Ok("Windows-x86_64"),
@@ -171,7 +171,7 @@ fn activate(exe: &Path, stage: &Path, record: &Path, hash: &str) -> Result<()> {
     if updating {
         fs::rename(record, &old)?;
     }
-    let result = fs::rename(&notices, record).and_then(|_| replace(&new, exe));
+    let result = fs::rename(&notices, record).and_then(|_| replace(&new, exe, cfg!(windows)));
     if result.is_err() {
         let _ = fs::rename(record, notices);
         if updating {
@@ -181,15 +181,9 @@ fn activate(exe: &Path, stage: &Path, record: &Path, hash: &str) -> Result<()> {
     result
 }
 
-#[cfg(not(windows))]
-fn replace(new: &Path, exe: &Path) -> Result<()> {
-    fs::rename(new, exe)
-}
-
-// Windows cannot rename over a running executable. Keep it until the swap succeeds.
-#[cfg(windows)]
-fn replace(new: &Path, exe: &Path) -> Result<()> {
-    if !exe.try_exists()? {
+// Move the running executable aside on Windows. Other platforms rename atomically.
+fn replace(new: &Path, exe: &Path, backup: bool) -> Result<()> {
+    if !backup || !exe.try_exists()? {
         return fs::rename(new, exe);
     }
     let old = new.with_extension("previous");
@@ -202,7 +196,10 @@ fn replace(new: &Path, exe: &Path) -> Result<()> {
 }
 
 pub fn install() -> Result<PathBuf> {
-    let asset = format!("Mercury-cli-{}.tar.gz", platform()?);
+    let asset = format!(
+        "Mercury-cli-{}.tar.gz",
+        platform(env::consts::OS, env::consts::ARCH)?
+    );
     let exe = destination()?;
     let bin = exe
         .parent()
@@ -237,6 +234,136 @@ pub fn install() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assets_match_published_targets() {
+        for (os, arch, asset) in [
+            ("linux", "x86_64", "Linux-x86_64"),
+            ("windows", "x86_64", "Windows-x86_64"),
+            ("macos", "aarch64", "Darwin-arm64"),
+        ] {
+            assert_eq!(platform(os, arch).unwrap(), asset);
+        }
+        assert!(platform("windows", "aarch64").is_err());
+    }
+
+    #[test]
+    fn invalid_packages_never_replace_the_installed_binary() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let exe = tmp.path().join("mercury-cli");
+        let record = tmp.path().join(RECORD);
+        fs::write(&exe, "original")?;
+        let work = tmp.path().join("work");
+        {
+            let stage = Stage(work.clone());
+            fs::create_dir(&stage.0)?;
+            fs::write(stage.0.join("package.tar.gz"), "partial")?;
+            let hash = "00".repeat(32);
+            assert!(
+                unpack(&stage.0, &hash)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("checksum mismatch")
+            );
+            let new = stage.0.join("mercury-cli");
+            let notices = stage.0.join("Notices");
+            fs::create_dir(&notices)?;
+            fs::write(&new, "new")?;
+            let rejected = || {
+                assert_eq!(
+                    activate(&exe, &stage.0, &record, &hash)
+                        .unwrap_err()
+                        .to_string(),
+                    "Incomplete release package"
+                )
+            };
+            rejected();
+            fs::remove_file(&new)?;
+            fs::write(notices.join("Reliquary-NOTICE"), "notice")?;
+            rejected();
+            assert_eq!(fs::read_to_string(&exe)?, "original");
+            fs::write(&new, "next")?;
+            replace(&new, &exe, true)?;
+            assert_eq!(
+                fs::read_to_string(new.with_extension("previous"))?,
+                "original"
+            );
+            assert!(replace(&new, &exe, true).is_err());
+            assert_eq!(fs::read_to_string(&exe)?, "next");
+            assert!(!new.exists());
+        }
+        assert!(!work.exists());
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn stable_install_uses_verified_local_archive_and_reuses_receipt() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        // Scope HOME and the curl fixture to a separate test process.
+        if let Some(root) = env::var_os("MERCURY_CLI_INSTALL_FIXTURE") {
+            let root = PathBuf::from(root);
+            let exe = root.join(".local/bin/mercury-cli");
+            assert_eq!(destination()?, exe);
+            assert_eq!(env::var_os("PATH"), Some(root.clone().into_os_string()));
+            assert!(!managed(&exe));
+            assert_eq!(install()?, exe);
+            assert!(managed(&exe));
+            assert_eq!(fs::read(&exe)?, fs::read(root.join("mercury-cli"))?);
+            fs::remove_file(root.join("Mercury-cli-Linux-x86_64.tar.gz"))?;
+            assert_eq!(install()?, exe);
+            fs::remove_file(root.join("Mercury-cli-Linux-x86_64.tar.gz.sha256"))?;
+            assert!(install().is_err());
+            assert!(managed(&exe));
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let archive = "Mercury-cli-Linux-x86_64.tar.gz";
+        for (name, contents) in [
+            ("mercury-cli", "#!/bin/sh\n[ \"$1\" = --version ]\n"),
+            (
+                "curl",
+                r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--output" ]; then
+        exec /bin/cp "$HOME/${3##*/}" "$2"
+    fi
+    shift
+done
+exit 1
+"#,
+            ),
+        ] {
+            fs::write(root.join(name), contents)?;
+            fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755))?;
+        }
+        fs::create_dir(root.join("Notices"))?;
+        fs::write(root.join("Notices/Reliquary-NOTICE"), "notice")?;
+        assert!(
+            Command::new("tar")
+                .current_dir(&root)
+                .args(["-czf", archive, "mercury-cli", "Notices"])
+                .status()?
+                .success()
+        );
+        fs::write(
+            root.join(format!("{archive}.sha256")),
+            checksum(&root.join(archive))?,
+        )?;
+        for tool in ["tar", "gzip", "sha256sum"] {
+            std::os::unix::fs::symlink(format!("/usr/bin/{tool}"), root.join(tool))?;
+        }
+        let child = Command::new(env::current_exe()?)
+            .env("HOME", &root)
+            .env("PATH", &root)
+            .env("MERCURY_CLI_INSTALL_FIXTURE", &root)
+            .arg("stable_install_uses_verified_local_archive_and_reuses_receipt")
+            .status()?;
+        assert!(child.success());
+        assert!(root.join(".local/bin/mercury-cli").is_file());
+        Ok(())
+    }
+
     #[test]
     fn digest_requires_exactly_one_full_hash_field() {
         let hash = "a7".repeat(32);

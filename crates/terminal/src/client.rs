@@ -19,12 +19,6 @@ pub struct Connection {
     messages: Receiver<ClientMessage>,
 }
 
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.client.close();
-    }
-}
-
 impl Connection {
     pub async fn open(root: &std::path::Path) -> Result<Self> {
         Self::connect(root, None).await
@@ -381,13 +375,7 @@ impl Session {
             admission,
             running: snapshot["running"] == true,
             streamed: if snapshot["running"] == true {
-                snapshot["messages"]
-                    .as_array()
-                    .and_then(|messages| messages.last())
-                    .filter(|message| message["role"] == "assistant")
-                    .and_then(|message| message["text"].as_str())
-                    .unwrap_or_default()
-                    .into()
+                reply_prefix(snapshot).into()
             } else {
                 String::new()
             },
@@ -396,6 +384,15 @@ impl Session {
             segment: None,
         })
     }
+}
+
+fn reply_prefix(snapshot: &Value) -> &str {
+    snapshot["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .filter(|message| message["role"] == "assistant" && message["display_kind"] != "hidden")
+        .and_then(|message| message["text"].as_str())
+        .unwrap_or_default()
 }
 
 fn emit(backend: &Backend, event: Event) {
@@ -434,6 +431,10 @@ async fn open_chat(
         .request("session.resume", json!({"session_id":id}))
         .await
         .context("Could not resume this session")?;
+    resume_snapshot(id, snapshot, backend, reset)
+}
+
+fn resume_snapshot(id: &str, snapshot: Value, backend: &Backend, reset: bool) -> Result<Session> {
     let session = Session::snapshot(&snapshot)?;
     ensure!(session.id == id, "Gateway returned a different session");
     if reset {
@@ -467,13 +468,7 @@ async fn open_chat(
 /// leaves a visible gap in the answer.
 fn adopt_snapshot(session: &mut Session, snapshot: &Value) -> Option<String> {
     let running = snapshot["running"] == true;
-    let text = snapshot["messages"]
-        .as_array()
-        .and_then(|messages| messages.last())
-        .filter(|message| message["role"] == "assistant")
-        .and_then(|message| message["text"].as_str())
-        .unwrap_or_default()
-        .to_owned();
+    let text = reply_prefix(snapshot).to_owned();
     session.sequence = snapshot["last_sequence"]
         .as_u64()
         .unwrap_or(session.sequence);
@@ -693,6 +688,24 @@ async fn extra_output(
     Ok(Some(output))
 }
 
+fn image_type(name: &str) -> Result<&'static str> {
+    Ok(
+        match name
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_lowercase()
+            .as_str()
+        {
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "png" => "image/png",
+            _ => bail!("Unsupported image type"),
+        },
+    )
+}
+
 async fn image_command(c: &Connection, chat: &mut Session, arg: &str) -> Result<String> {
     ensure!(
         !chat.running,
@@ -719,19 +732,7 @@ async fn image_command(c: &Connection, chat: &mut Session, arg: &str) -> Result<
         .await?;
     let name = reply["name"].as_str().context("Image name missing")?;
     let staged = reply["path"].as_str().context("Image path missing")?;
-    let mime = match name
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .to_lowercase()
-        .as_str()
-    {
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "png" => "image/png",
-        _ => bail!("Unsupported image type"),
-    };
+    let mime = image_type(name)?;
     chat.staged.push(json!({"path":staged,"mime":mime}));
     Ok(format!(
         "Attached {name} for the next prompt. Use /image clear to remove pending images."
@@ -833,6 +834,14 @@ async fn edit_history(
     Ok(())
 }
 
+fn canonical_command(text: &str) -> &str {
+    match text {
+        "/" | "/commands" | "/?" => "/help",
+        "/q" => "/queue",
+        _ => text,
+    }
+}
+
 async fn run_slash(
     connection: &Connection,
     session: &mut Option<Session>,
@@ -846,11 +855,7 @@ async fn run_slash(
     if ancillary(connection, session, backend, text).await? {
         return Ok(());
     }
-    let command = match text {
-        "/" | "/commands" | "/?" => "/help",
-        "/q" => "/queue",
-        _ => text,
-    };
+    let command = canonical_command(text);
     if let Some(output) = local_output(connection, session.as_ref(), command).await? {
         emit(backend, Event::Delta(crate::cli::terminal_text(&output)));
         emit(backend, Event::Done);
@@ -1213,11 +1218,11 @@ fn delta(payload: &Value, session: &mut Session, backend: &Backend) -> bool {
     let held = utf16_len(&session.streamed);
     let text = match payload["offset"].as_u64() {
         Some(offset) if offset > held => return true,
-        Some(offset) if offset < held => match utf16_skip(text, held - offset) {
+        Some(offset) => match utf16_skip(text, held - offset) {
             Some(index) => &text[index..],
             None => return false,
         },
-        _ => text,
+        None => text,
     };
     if text.is_empty() {
         return false;
@@ -1281,6 +1286,276 @@ fn complete(payload: &Value, session: &mut Session, backend: &Backend) {
 mod tests {
     use super::*;
     use crate::bridge;
+
+    #[tokio::test]
+    async fn disconnected_session_commands_do_not_fall_back_to_other_operations() {
+        let c = disconnected();
+        assert!(
+            crate::recovery::slash(&c, None, "/diff all")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            crate::recovery::shell(std::path::Path::new("."), None, None)
+                .await
+                .is_err()
+        );
+        let err = crate::reports::slash(&c, "/curator pause")
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<mercury_gateway::client::ClientError>()
+                .is_some()
+        );
+        for (current, command) in [
+            (None, "/resume"),
+            (Some("chat"), "/branch"),
+            (Some("chat"), "/fork"),
+        ] {
+            let err = crate::sessions::change(&c, current, command, "title")
+                .await
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<mercury_gateway::client::ClientError>()
+                    .is_some(),
+                "{err}"
+            );
+        }
+    }
+
+    fn disconnected() -> Connection {
+        let client = GatewayClient::new(ClientOptions::default());
+        Connection {
+            model: None,
+            messages: client.subscribe(),
+            client,
+        }
+    }
+
+    #[test]
+    fn resuming_does_not_replay_hidden_text_or_adopt_unstarted_turns() {
+        let mut chat = active();
+        let mut snapshot = json!({"session_id":"chat-1","running":true, "execution_generation":4,
+        "messages":[{"role":"assistant","display_kind":"hidden","text":"internal"}],
+        "pending":[
+            {"status":"queued","execution_generation":4,"admission_id":"queued"},
+            {"status":"started","execution_generation":3,"admission_id":"old"},
+            {"status":"started","execution_generation":4,"admission_id":"new"}
+        ]});
+        assert!(Session::snapshot(&snapshot).unwrap().streamed.is_empty());
+        assert_eq!(adopt_snapshot(&mut chat, &snapshot), None);
+        assert_eq!(chat.admission.as_deref(), Some("new"));
+        snapshot["messages"] = json!([{"role":"user","text":"prompt"}]);
+        assert_eq!(adopt_snapshot(&mut chat, &snapshot), None);
+        assert!(chat.streamed.is_empty());
+        assert_eq!(utf16_skip("ab", 2), Some(2));
+        assert_eq!(utf16_skip("ab", 3), None);
+    }
+
+    #[test]
+    fn shortcuts_and_image_formats_are_unambiguous() {
+        assert_eq!(canonical_command("/q"), "/queue");
+        assert_eq!(canonical_command("/?"), "/help");
+        assert_eq!(canonical_command("/quit"), "/quit");
+        for (name, mime) in [
+            ("a.GIF", "image/gif"),
+            ("b.png", "image/png"),
+            ("c.jpg", "image/jpeg"),
+            ("d.webp", "image/webp"),
+        ] {
+            assert_eq!(image_type(name).unwrap(), mime);
+        }
+        assert!(image_type("a.gif.txt").is_err());
+    }
+
+    #[tokio::test]
+    async fn local_actions_do_not_succeed_on_a_disconnected_gateway() {
+        let c = disconnected();
+        let (_, b) = bridge::pair("default".into(), None);
+        let mut chat = active();
+        for cmd in [
+            "/history",
+            "/copy",
+            "/copy 1",
+            "/reload skills",
+            "/agents",
+            "/resume",
+            "/sessions",
+            "/debug",
+            "/rollback",
+            "/diff session",
+            "/curator",
+        ] {
+            assert!(local_output(&c, Some(&chat), cmd).await.is_err(), "{cmd}");
+        }
+        assert_ne!(
+            crate::banner::Info::load(&c).await,
+            crate::banner::Info::default()
+        );
+        assert!(resync(&c, &mut chat, &b).await.is_err());
+        assert!(edit_history(&c, &mut None, &b, "/undo", "").await.is_err());
+        assert!(image_command(&c, &mut chat, "clear").await.is_err());
+        chat.running = false;
+        assert_eq!(
+            image_command(&c, &mut chat, "clear").await.unwrap(),
+            "Cleared pending images"
+        );
+        let mut session = Some(chat);
+        for cmd in ["/btw", "/image"] {
+            assert!(
+                ancillary(&c, &mut session, &b, cmd)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Usage")
+            );
+        }
+        assert!(!ancillary(&c, &mut session, &b, "/help").await.unwrap());
+        assert!(
+            received(Err(RecvError::Closed), &c, None, &b)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn output_only_affects_the_matching_turn_and_question() {
+        let c = disconnected();
+        let (mut ui, b) = bridge::pair("default".into(), None);
+        let mut chat = active();
+        chat.questions = vec!["q1".into(), "q2".into()];
+        for kind in [
+            "message.delta",
+            "message.correction",
+            "message.complete",
+            "message.interim",
+        ] {
+            session_event(
+                &json!({"type":kind,"admission_id":"other","payload":{"text":"unrelated"}}),
+                &c,
+                &mut chat,
+                &b,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(ui.events.try_recv().is_err());
+        for (kind, payload) in [
+            (
+                "btw.complete",
+                json!({"task_id":"q2","question":"where","text":"here"}),
+            ),
+            ("tool.start", json!({"name":"read"})),
+            ("message.error", json!({"message":"offline"})),
+            ("message.delta", json!({"segment":0,"text":"prefix"})),
+            ("message.delta", json!({"segment":1,"text":"suffix"})),
+            ("message.correction", json!({"segment":1,"text":"steer"})),
+        ] {
+            session_event(
+                &json!({"type":kind,"admission_id":"current","payload":payload}),
+                &c,
+                &mut chat,
+                &b,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(chat.questions, ["q1"]);
+        assert_eq!(chat.segment, Some(2));
+        assert!(chat.streamed.is_empty());
+        for expected in [
+            Event::Notice("↳ where\nhere".into()),
+            Event::Status("Running read".into()),
+            Event::Error("offline".into()),
+            Event::Delta("prefix".into()),
+            Event::Delta("\n\n".into()),
+            Event::Delta("suffix".into()),
+            Event::user_history("steer"),
+            Event::Busy(true),
+            Event::Status("The active turn received a steer".into()),
+        ] {
+            assert_eq!(ui.events.try_recv().unwrap(), expected);
+        }
+        assert!(session_event(&json!({"type":"message.complete","admission_id":"current","payload":{"status":"complete"}}),&c,&mut chat,&b).await.is_err());
+        assert!(!chat.running);
+    }
+
+    #[test]
+    fn snapshot_notices_work_for_either_kind_of_pending_request() {
+        for pending in [json!({"pending_approval":{}}), json!({"prompts":[{}]})] {
+            let (mut ui, b) = bridge::pair("default".into(), None);
+            let mut snapshot = pending;
+            snapshot["session_id"] = json!("a");
+            snapshot["running"] = json!(true);
+            assert!(resume_snapshot("b", snapshot.clone(), &b, false).is_err());
+            resume_snapshot("a", snapshot, &b, false).unwrap();
+            let mut found = false;
+            while let Ok(event) = ui.events.try_recv() {
+                if let Event::Status(text) = event {
+                    found |= text.contains("pending");
+                }
+            }
+            assert!(found);
+        }
+        let chat = Session::snapshot(
+            &json!({"session_id":"a","running":true,"messages":[{"role":"user","text":"no"}]}),
+        )
+        .unwrap();
+        assert!(chat.streamed.is_empty());
+        assert_eq!(unstreamed_text("short", "shorter"), None);
+    }
+
+    #[tokio::test]
+    async fn stale_session_events_resync_and_slash_errors_preserve_the_active_turn() {
+        let c = disconnected();
+        let (mut ui, b) = bridge::pair("default".into(), None);
+        let mut chat = active();
+        let gap =
+            ClientMessage::Event(json!({"session_id":"chat-1","replay_epoch":"epoch-1","seq":12}));
+        assert!(received(Ok(gap), &c, Some(&mut chat), &b).await.is_err());
+        assert_eq!(chat.sequence, 10);
+        assert!(
+            session_status("approval.settled", &Value::Null, &c, &mut chat, &b)
+                .await
+                .is_err()
+        );
+        session_event(
+            &json!({"type":"message.interim","admission_id":"current","payload":{"text":"note"}}),
+            &c,
+            &mut chat,
+            &b,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Delta("note".into()));
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Delta("\n\n".into()));
+        let mut session = Some(chat);
+        command_received(Command::Slash("/btw".into()), &c, &mut session, &b)
+            .await
+            .unwrap();
+        assert!(matches!(ui.events.try_recv().unwrap(), Event::Notice(_)));
+        assert!(
+            command_received(Command::Slash("/btw".into()), &c, &mut None, &b)
+                .await
+                .is_err()
+        );
+        assert!(
+            local_output(&c, None, "/save")
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("Usage")
+        );
+        assert!(crate::reports::slash(&c, "/worktree prune").await.is_err());
+        assert!(
+            run_slash(&c, &mut None, &b, "/help")
+                .await
+                .unwrap_err()
+                .downcast_ref::<mercury_gateway::client::ClientError>()
+                .is_some()
+        );
+    }
 
     fn active() -> Session {
         Session::snapshot(&json!({

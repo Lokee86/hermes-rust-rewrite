@@ -18,6 +18,43 @@ fn stage(line: &str) -> Option<&'static str> {
     }
 }
 
+fn supports_progress(terminal: bool, term: Option<&std::ffi::OsStr>) -> bool {
+    terminal && term != Some(std::ffi::OsStr::new("dumb"))
+}
+
+fn redraw(label: &str, shown: &str, interactive: bool, seconds: u64, previous: u64) -> bool {
+    label != shown || (interactive && seconds != previous)
+}
+
+#[derive(Default)]
+struct Diagnostics {
+    lines: Vec<String>,
+    verbose: bool,
+}
+
+impl Diagnostics {
+    fn consume(&mut self, line: String) -> Option<&'static str> {
+        if !self.verbose
+            && let Some(next) = stage(&line)
+        {
+            return (next != "Preparing Mercury").then_some(next);
+        }
+        if line.trim_start().starts_with("error") {
+            self.verbose = true;
+        }
+        if self.verbose {
+            eprintln!("\r{line}");
+        } else if self.lines.len() < 128 {
+            self.lines.push(line);
+        }
+        None
+    }
+
+    fn replay(&self, success: bool) -> bool {
+        !success && !self.verbose
+    }
+}
+
 pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
     let mut child = cmd
         .env("CARGO_TERM_PROGRESS_WHEN", "never")
@@ -35,16 +72,17 @@ pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
         }
     });
     let start = Instant::now();
-    let interactive = io::stderr().is_terminal()
-        && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"));
+    let interactive = supports_progress(
+        io::stderr().is_terminal(),
+        std::env::var_os("TERM").as_deref(),
+    );
     let mut label = "Preparing Mercury";
     let mut shown = "";
     let mut previous = u64::MAX;
-    let mut errors = Vec::new();
-    let mut verbose = false;
+    let mut diagnostics = Diagnostics::default();
     loop {
         let seconds = start.elapsed().as_secs();
-        if label != shown || (interactive && seconds != previous) {
+        if redraw(label, shown, interactive, seconds, previous) {
             let prefix = if interactive { "\r\x1b[2K" } else { "" };
             let suffix = if interactive { "" } else { "\n" };
             eprint!(
@@ -58,19 +96,8 @@ pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
         }
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(Ok(line)) => {
-                if !verbose && let Some(next) = stage(&line) {
-                    if next != "Preparing Mercury" {
-                        label = next;
-                    }
-                    continue;
-                }
-                if line.trim_start().starts_with("error") {
-                    verbose = true;
-                }
-                if verbose {
-                    eprintln!("\r{line}");
-                } else if errors.len() < 128 {
-                    errors.push(line);
+                if let Some(next) = diagnostics.consume(line) {
+                    label = next;
                 }
             }
             Ok(Err(err)) => eprintln!("Cargo output: {err}"),
@@ -83,8 +110,8 @@ pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
         eprintln!();
     }
     let status = child.wait()?;
-    if !status.success() && !verbose {
-        for line in errors {
+    if diagnostics.replay(status.success()) {
+        for line in diagnostics.lines {
             eprintln!("{line}");
         }
     }
@@ -93,6 +120,46 @@ pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn animation_requires_an_interactive_terminal_and_a_new_tick() {
+        let dumb = Some(std::ffi::OsStr::new("dumb"));
+        assert!(!supports_progress(true, dumb));
+        assert!(!supports_progress(false, None));
+        assert!(supports_progress(true, None));
+        assert!(redraw("a", "b", false, 0, 0));
+        assert!(!redraw("a", "a", false, 1, 0));
+        assert!(!redraw("a", "a", true, 1, 1));
+        assert!(redraw("a", "a", true, 2, 1));
+    }
+
+    #[test]
+    fn silent_failures_replay_bounded_diagnostics() {
+        let mut log = Diagnostics::default();
+        assert_eq!(stage("Finished release"), Some("Installing Mercury"));
+        assert_eq!(
+            log.consume("Blocking waiting for file lock".into()),
+            Some("Waiting for Cargo")
+        );
+        assert_eq!(
+            stage("Installing mercury-cli v0.5.0"),
+            Some("Preparing Mercury")
+        );
+        assert_eq!(log.consume("Installing mercury-cli v0.5.0".into()), None);
+        assert!(log.lines.is_empty());
+        for i in 0..130 {
+            log.consume(i.to_string());
+        }
+        assert_eq!(log.lines.len(), 128);
+        assert!(log.replay(false));
+        assert!(!log.replay(true));
+        log.consume("error: failed".into());
+        assert_eq!(log.consume("Compiling something".into()), None);
+        assert!(!log.replay(false));
+        assert!(run(&mut Command::new("nonexistent-mercury-cargo-fixture")).is_err());
+    }
+
     #[test]
     fn cargo_progress_does_not_swallow_errors() {
         assert_eq!(

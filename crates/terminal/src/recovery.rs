@@ -118,6 +118,7 @@ fn parse(line: &str) -> Result<Action> {
 
 #[test]
 fn rollback_requires_separate_review_and_explicit_confirmation() {
+    assert!(matches!(parse("/rollback").unwrap(), Action::List));
     assert!(matches!(parse("/rollback 1").unwrap(), Action::Diff { .. }));
     assert!(parse("/rollback restore 1").is_err());
     assert!(parse("/rollback 1 --all").is_err());

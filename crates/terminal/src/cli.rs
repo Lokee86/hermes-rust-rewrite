@@ -274,6 +274,10 @@ fn resolve_launch(
     Ok((command, provider))
 }
 
+fn seed_chat(explicit: bool, once: bool, quiet: bool, input_tty: bool, output_tty: bool) -> bool {
+    explicit && !once && !quiet && input_tty && output_tty
+}
+
 async fn launch_chat(
     options: Options,
     root: PathBuf,
@@ -287,11 +291,13 @@ async fn launch_chat(
         !once || prompt.is_some(),
         "chat --oneshot requires a prompt"
     );
-    let seeded = explicit
-        && !once
-        && !options.quiet
-        && io::stdin().is_terminal()
-        && io::stdout().is_terminal();
+    let seeded = seed_chat(
+        explicit,
+        once,
+        options.quiet,
+        io::stdin().is_terminal(),
+        io::stdout().is_terminal(),
+    );
     let (ui, mut backend) = bridge::pair(options.profile, options.session.clone());
     backend.interactive = seeded || prompt.is_none();
     let worker = tokio::spawn(client::run(root, options.session, backend, provider));
@@ -481,15 +487,7 @@ async fn finish(worker: tokio::task::JoinHandle<Result<()>>, result: Result<()>)
 fn read_prompt(parts: Vec<String>, explicit: bool) -> Result<Option<String>> {
     let mut text = parts.join(" ");
     if !explicit && !io::stdin().is_terminal() {
-        let mut piped = String::new();
-        io::stdin()
-            .take(client::PROMPT_LIMIT as u64 + 1)
-            .read_to_string(&mut piped)
-            .context("Read UTF-8 prompt from stdin")?;
-        ensure!(
-            piped.len() <= client::PROMPT_LIMIT,
-            "Piped prompt exceeds the gateway prompt limit"
-        );
+        let piped = read_bounded(io::stdin()).context("Read UTF-8 prompt from stdin")?;
         if !piped.is_empty() {
             if !text.is_empty() {
                 text.push('\n');
@@ -537,7 +535,7 @@ fn show_pending(pending: serde_json::Value, json: bool) -> Result<()> {
         output_line!("{}", serde_json::to_string_pretty(&pending)?);
         return Ok(());
     }
-    let mut count = 0;
+    let mut found = false;
     for (key, label) in [("approvals", "Approval"), ("questions", "Question")] {
         for request in pending[key].as_array().into_iter().flatten() {
             let id = request["prompt_id"]
@@ -550,10 +548,10 @@ fn show_pending(pending: serde_json::Value, json: bool) -> Result<()> {
                 request["execution_generation"]
             );
             output_line!("{}", serde_json::to_string_pretty(request)?);
-            count += 1;
+            found = true;
         }
     }
-    if count == 0 {
+    if !found {
         output_line!("No pending Mercury requests.");
     }
     Ok(())
@@ -908,7 +906,7 @@ fn display_event(ui: &mut Ui, busy: &mut bool, event: Event) -> Result<()> {
     Ok(())
 }
 
-fn display_requests(requests: Vec<bridge::PendingRequest>) -> Result<()> {
+pub(crate) fn display_requests(requests: Vec<bridge::PendingRequest>) -> Result<()> {
     use crate::bridge::RequestKind;
     use crate::line_input::write;
     if !requests.is_empty() {
@@ -989,6 +987,10 @@ fn read_query(path: &std::path::Path) -> Result<String> {
     } else {
         Box::new(std::fs::File::open(path).context("Open query file")?)
     };
+    read_bounded(reader)
+}
+
+fn read_bounded(reader: impl Read) -> Result<String> {
     let mut query = String::new();
     reader
         .take(client::PROMPT_LIMIT as u64 + 1)
@@ -1004,6 +1006,78 @@ fn read_query(path: &std::path::Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_interactive_prompts_seed_a_chat() {
+        assert!(seed_chat(true, false, false, true, true));
+        assert!(!seed_chat(false, false, false, true, true));
+        assert!(!seed_chat(true, true, false, true, true));
+        assert!(!seed_chat(true, false, true, true, true));
+        assert!(!seed_chat(true, false, false, false, true));
+        assert!(!seed_chat(true, false, false, true, false));
+        let limit = "a".repeat(client::PROMPT_LIMIT);
+        assert_eq!(read_bounded(limit.as_bytes()).unwrap(), limit);
+        assert!(read_bounded((limit + "a").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn busy_chat_accepts_only_live_controls_and_defers_reset() {
+        let (mut ui, mut back) = bridge::pair("default".into(), Some("chat".into()));
+        let mut busy = true;
+        handle_line(&mut ui, &mut busy, "/status".into()).unwrap();
+        assert!(back.commands.try_recv().is_err());
+        for text in ["/stop", "/cancel", "\u{3}"] {
+            assert!(!handle_line(&mut ui, &mut busy, text.into()).unwrap());
+            assert_eq!(back.commands.try_recv().unwrap(), Command::Cancel);
+        }
+        for text in ["/new", "wait"] {
+            assert!(!handle_line(&mut ui, &mut busy, text.into()).unwrap());
+            assert!(back.commands.try_recv().is_err());
+        }
+        assert_eq!(ui.session.as_deref(), Some("chat"));
+        handle_line(&mut ui, &mut busy, "/btw ask".into()).unwrap();
+        assert_eq!(
+            back.commands.try_recv().unwrap(),
+            Command::Slash("/btw ask".into())
+        );
+        busy = false;
+        for text in ["\u{3}", "/exit"] {
+            assert!(handle_line(&mut ui, &mut busy, text.into()).unwrap());
+        }
+        handle_line(&mut ui, &mut busy, " ".into()).unwrap();
+        assert!(!busy);
+        handle_line(&mut ui, &mut busy, "/new".into()).unwrap();
+        assert!(ui.session.is_none());
+        assert_eq!(back.commands.try_recv().unwrap(), Command::New);
+        assert_eq!(back.commands.try_recv().unwrap(), Command::Discover);
+        handle_line(&mut ui, &mut busy, "/queue".into()).unwrap();
+        assert!(busy);
+    }
+
+    #[test]
+    fn non_chat_commands_ignore_invalid_preferences_and_reject_latest() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("terminal-preferences.json"), "broken").unwrap();
+        let mut status = Options::try_parse_from(["mercury-cli", "status"]).unwrap();
+        assert!(resolve_launch(&mut status, root.path()).is_ok());
+        status.command = Some(Action::Version);
+        status.session = Some("latest".into());
+        assert!(normalize(&mut status).is_err());
+        status.session = None;
+        status.latest = true;
+        assert!(normalize(&mut status).is_err());
+    }
+
+    #[test]
+    fn each_draw_drains_a_bounded_batch() {
+        let (mut ui, back) = bridge::pair("default".into(), None);
+        for _ in 0..64 {
+            back.events.send(Event::Done).unwrap();
+        }
+        assert_eq!(batch(&mut ui, Event::Done).len(), 64);
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Done);
+        assert!(ui.events.try_recv().is_err());
+    }
 
     #[test]
     fn flags_can_follow_the_command_and_prompt_words_join() {
