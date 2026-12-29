@@ -465,6 +465,7 @@ mod tests {
             (left, right)
         };
         let mut send = |event: Event, point: Point| {
+            let before = messages.len();
             let _ = ui.update(
                 &[event],
                 mouse::Cursor::Available(point),
@@ -472,6 +473,7 @@ mod tests {
                 &mut clipboard::Null,
                 &mut messages,
             );
+            messages.len() - before
         };
         send(
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
@@ -482,16 +484,20 @@ mod tests {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             b,
         );
-        send(key_event("x", Modifiers::COMMAND), b);
-        send(key_event("c", Modifiers::empty()), b);
-        send(key_event("c", Modifiers::COMMAND | Modifiers::SHIFT), b);
-        send(key_event("c", Modifiers::COMMAND | Modifiers::ALT), b);
-        send(key_event("c", Modifiers::COMMAND), b);
+        assert_eq!(send(key_event("x", Modifiers::COMMAND), b), 0);
+        for modifiers in [
+            Modifiers::empty(),
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            Modifiers::COMMAND | Modifiers::ALT,
+        ] {
+            assert_eq!(send(key_event("c", modifiers), b), 0, "{modifiers:?}");
+        }
+        assert_eq!(send(key_event("c", Modifiers::COMMAND), b), 1);
         send(
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             Point::new(550.0, 90.0),
         );
-        send(key_event("c", Modifiers::COMMAND), b);
+        assert_eq!(send(key_event("c", Modifiers::COMMAND), b), 0);
         messages
     }
 
