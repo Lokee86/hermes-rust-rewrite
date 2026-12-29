@@ -1,6 +1,5 @@
 use crate::{Entry, History, Status, ToolCall, cliproxyapi};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
 use reqwest::{Client, RequestBuilder, Response, Url, header::HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -2997,7 +2996,7 @@ impl Provider {
             );
             Ok(chunk)
         });
-        let mut events = bytes.eventsource();
+        let mut events = crate::sse::Events::new(bytes);
         // Paid maintenance must meter truncated responses. Ordinary turns
         // must still reject incomplete answers, including ones with usage.
         let mut openai = OpenAiStream {
@@ -3015,12 +3014,7 @@ impl Provider {
         let mut committed = false;
         let mut usage = None;
         let result = async {
-            while let Some(event) = events.next().await {
-                // Keep reflected parser and transport diagnostics out of the conversation.
-                let event = event.map_err(|error| match error {
-                    EventStreamError::Transport(error) => error,
-                    _ => anyhow!("Provider stream interrupted or contained invalid event framing"),
-                })?;
+            while let Some(event) = events.next().await? {
                 if event.data.trim().is_empty() {
                     continue;
                 }

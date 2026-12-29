@@ -993,7 +993,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
             "tools/list" => ok(json!({"tools":[{"name":"echo","description":"Echo a value","inputSchema":{"type":"object"}}]})).into_response(),
             "tools/call" => {
                 let reply = json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":msg["params"]["arguments"]["value"]}]}});
-                ([("content-type","text/event-stream")], format!("event: message\ndata: {reply}\n\n")).into_response()
+                ([("content-type","text/event-stream")], format!("\u{feff}data: {reply}\n\n")).into_response()
             }
             _ => StatusCode::BAD_REQUEST.into_response(),
         }
