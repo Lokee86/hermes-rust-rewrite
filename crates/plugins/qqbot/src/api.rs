@@ -283,6 +283,11 @@ async fn refreshed_token_uses_seconds_and_expires_before_the_skew_window() {
     );
     assert_eq!(api.cached_token(expires - 60_000), None);
     assert_eq!(api.cached_token(expires), None);
+    let bot = api
+        .bot_info(&token, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(bot.id.as_deref(), Some("bot-1"));
 }
 
 #[tokio::test]
@@ -301,9 +306,18 @@ async fn rejected_sends_cannot_confirm_delivery_even_with_a_message_id() {
             )
         }),
     );
+    let app = app
+        .route(
+            "/v2/users/accepted/messages",
+            post(|| async { Json(json!({"code":0,"id":"message-1"})) }),
+        )
+        .route(
+            "/v2/users/rejected/messages",
+            post(|| async { Json(json!({"code":11241,"id":"ignored"})) }),
+        );
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let api = Api::new(origin.clone(), origin, String::new(), String::new());
-    let room = Room {
+    let mut room = Room {
         kind: RoomKind::Direct,
         chat: "user".into(),
         thread: None,
@@ -311,6 +325,19 @@ async fn rejected_sends_cannot_confirm_delivery_even_with_a_message_id() {
     let result = api
         .send_message("token", &room, &json!({}), &CancellationToken::new())
         .await;
+    let cancel = CancellationToken::new();
+    room.chat = "accepted".into();
+    assert_eq!(
+        api.send_message("token", &room, &json!({}), &cancel)
+            .await
+            .unwrap(),
+        "message-1"
+    );
+    room.chat = "rejected".into();
+    assert!(matches!(
+        api.send_message("token", &room, &json!({}), &cancel).await,
+        Err(ApiError::Credentials)
+    ));
     task.abort();
     assert!(
         matches!(result,Err(ApiError::RateLimited{retry_after}) if retry_after==Duration::from_secs(7))
