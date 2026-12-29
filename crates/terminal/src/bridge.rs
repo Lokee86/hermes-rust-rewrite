@@ -41,7 +41,15 @@ pub enum Event {
     Status(String),
     Notice(String),
     Draft(String),
-    History { user: bool, text: String },
+    // Rendered transcript text stays separate from live deltas so a one-shot
+    // command can omit history, including an unfinished reply on attachment.
+    History(String),
+}
+
+impl Event {
+    pub fn user_history(text: &str) -> Self {
+        Self::History(format!("You: {text}\n"))
+    }
 }
 
 pub struct Ui {

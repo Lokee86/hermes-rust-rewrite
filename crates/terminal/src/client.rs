@@ -332,6 +332,32 @@ impl Session {
         emit(backend, Event::Status("Following the active turn".into()));
     }
 
+    fn replay_history(&self, snapshot: &Value, backend: &Backend) {
+        let mut messages = snapshot["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .peekable();
+        while let Some(message) = messages.next() {
+            let text = message["text"].as_str().unwrap_or_default();
+            if text.is_empty() || message["display_kind"] == "hidden" {
+                continue;
+            }
+            let event = match message["role"].as_str() {
+                Some("user") => Event::user_history(text),
+                Some("assistant") => {
+                    // The final assistant row of a live snapshot is the prefix
+                    // already counted by delta() and complete(). Keep it open.
+                    let live = messages.peek().is_none() && !self.streamed.is_empty();
+                    let end = if live { "" } else { "\n" };
+                    Event::History(format!("Mercury: {text}{end}"))
+                }
+                _ => continue,
+            };
+            emit(backend, event);
+        }
+    }
+
     fn snapshot(snapshot: &Value) -> Result<Self> {
         let generation = snapshot["execution_generation"].as_u64().unwrap_or(0);
         let admission = snapshot["pending"]
@@ -414,22 +440,7 @@ async fn open_chat(
         emit(backend, Event::Reset);
     }
     emit(backend, Event::Session(session.id.clone()));
-    for message in snapshot["messages"].as_array().into_iter().flatten() {
-        let role = message["role"].as_str().unwrap_or_default();
-        if !matches!(role, "user" | "assistant") || message["display_kind"] == "hidden" {
-            continue;
-        }
-        let text = message["text"].as_str().unwrap_or_default();
-        if !text.is_empty() {
-            emit(
-                backend,
-                Event::History {
-                    user: role == "user",
-                    text: text.into(),
-                },
-            );
-        }
-    }
+    session.replay_history(&snapshot, backend);
     emit(backend, Event::Busy(session.running));
     emit(backend, Event::Requests(requests(&snapshot)));
     if session.running {
@@ -811,13 +822,7 @@ async fn edit_history(
             *session = Some(open_chat(connection, Some(&sid), backend, true).await?);
             if let Some(text) = prompt {
                 if name == "/retry" {
-                    emit(
-                        backend,
-                        Event::History {
-                            user: true,
-                            text: text.clone(),
-                        },
-                    );
+                    emit(backend, Event::user_history(&text));
                     submit_text(connection, session, backend, text).await?;
                 } else {
                     emit(backend, Event::Draft(text));
@@ -1095,10 +1100,7 @@ async fn session_event(
         "message.correction" if own_turn => {
             emit(
                 backend,
-                Event::History {
-                    user: true,
-                    text: payload["text"].as_str().unwrap_or_default().into(),
-                },
+                Event::user_history(payload["text"].as_str().unwrap_or_default()),
             );
             emit(backend, Event::Busy(true));
             emit(
@@ -1342,6 +1344,58 @@ mod tests {
         assert_eq!(session.admission.as_deref(), Some("current"));
         assert_eq!(session.sequence, 10);
         assert_eq!(session.epoch, "epoch-1");
+    }
+
+    #[test]
+    fn following_a_live_snapshot_joins_the_reply_across_the_replay_boundary() {
+        let snapshot = json!({"session_id":"chat-1","running":true,"messages":[
+            {"role":"assistant","text":"Hello "},
+            {"role":"user","text":"ask color"},
+            {"role":"tool","text":"result"},
+            {"role":"assistant","text":"private","display_kind":"hidden"},
+            {"role":"assistant","text":""},
+            {"role":"assistant","text":"Hello "}
+        ]});
+        let (mut ui, backend) = bridge::pair("default".into(), None);
+        let mut chat = Session::snapshot(&snapshot).unwrap();
+        chat.replay_history(&snapshot, &backend);
+        assert!(!delta(
+            &json!({"segment":0,"offset":0,"text":"Hello clarified "}),
+            &mut chat,
+            &backend
+        ));
+        complete(
+            &json!({"status":"complete","text":"Hello clarified blue"}),
+            &mut chat,
+            &backend,
+        );
+
+        for expected in [
+            Event::History("Mercury: Hello \n".into()),
+            Event::History("You: ask color\n".into()),
+            Event::History("Mercury: Hello ".into()),
+            Event::Delta("clarified ".into()),
+            Event::Delta("blue".into()),
+            Event::Done,
+            Event::Busy(false),
+        ] {
+            assert_eq!(ui.events.try_recv().unwrap(), expected);
+        }
+        assert!(ui.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn following_a_finished_snapshot_closes_the_last_reply() {
+        let snapshot = json!({"session_id":"chat-1","running":false,"messages":[
+            {"role":"assistant","text":"Hello clarified blue"}
+        ]});
+        let (mut ui, backend) = bridge::pair("default".into(), None);
+        let chat = Session::snapshot(&snapshot).unwrap();
+        chat.replay_history(&snapshot, &backend);
+        assert_eq!(
+            ui.events.try_recv().unwrap(),
+            Event::History("Mercury: Hello clarified blue\n".into())
+        );
     }
 
     #[test]

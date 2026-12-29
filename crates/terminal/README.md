@@ -161,7 +161,7 @@ mercury-cli --session "$SESSION" chat
 
 Explicit queries ignore unrelated piped input. Use `--query-file -` to read stdin explicitly.
 
-Set `SESSION` to the identifier from the session list or the `Session` line on standard error. A one-shot chat writes the reply to standard output and sends diagnostics to standard error. Check the exit code before using streamed output. Use `follow` to inspect a turn after disconnecting without submitting the prompt again.
+Set `SESSION` to the identifier from the session list or the `Session` line on standard error. A one-shot chat writes the reply to standard output and sends diagnostics to standard error. Check the exit code before using streamed output. Use `follow` to inspect a turn after disconnecting without submitting the prompt again. If you reconnect midway through a reply, the live text continues on the same line as the saved text.
 
 Run `mercury-cli chat` in an interactive terminal for line-by-line input. Type `/help` for commands or `/status` for the session. Use `/new` to switch to a new conversation, `/cancel` to interrupt the current turn and `/quit` to leave.
 

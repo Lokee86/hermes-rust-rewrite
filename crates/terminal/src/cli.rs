@@ -625,7 +625,7 @@ async fn chat_once(mut ui: Ui, prompt: String, quiet: bool) -> Result<()> {
                             break;
                         }
                         Event::Status(_) | Event::Busy(_) => {}
-                        Event::History { .. } => {}
+                        Event::History(_) => {}
                         Event::Requests(requests) => {
                             if !requests.is_empty() {
                                 if open {
@@ -679,12 +679,7 @@ async fn follow_session(mut ui: Ui) -> Result<()> {
                     match event {
                         Event::Draft(_) | Event::Intro(_) | Event::Notice(_) | Event::Reset | Event::Commands(_) => {}
                         Event::Session(id) => eprintln!("Session: {}", terminal_text(&id)),
-                        Event::History { user, text } => write_output(&format!(
-                            "{}: {}\n",
-                            if user { "You" } else { "Mercury" },
-                            text
-                        ))?,
-                        Event::Delta(text) => {
+                        Event::History(text) | Event::Delta(text) => {
                             open = !text.ends_with('\n');
                             write_output(&text)?;
                         }
@@ -695,6 +690,9 @@ async fn follow_session(mut ui: Ui) -> Result<()> {
                         }
                         Event::Requests(requests) => {
                             if !requests.is_empty() {
+                                if open {
+                                    write_output("\n")?;
+                                }
                                 finished = Some(Err(anyhow::anyhow!("This session has a pending Mercury request. Use 'pending --session ID' to review it and 'respond' to answer it.")));
                                 break;
                             }
@@ -889,12 +887,7 @@ fn display_event(ui: &mut Ui, busy: &mut bool, event: Event) -> Result<()> {
             ui.session = Some(id);
             let _ = ui.commands.send(Command::Discover);
         }
-        Event::Delta(text) => write(&terminal_text(&text))?,
-        Event::History { user, text } => write(&format!(
-            "{}: {}\n",
-            if user { "You" } else { "Mercury" },
-            terminal_text(&text)
-        ))?,
+        Event::History(text) | Event::Delta(text) => write(&terminal_text(&text))?,
         Event::Done => {
             *busy = false;
             write("\n")?;
@@ -918,6 +911,9 @@ fn display_event(ui: &mut Ui, busy: &mut bool, event: Event) -> Result<()> {
 fn display_requests(requests: Vec<bridge::PendingRequest>) -> Result<()> {
     use crate::bridge::RequestKind;
     use crate::line_input::write;
+    if !requests.is_empty() {
+        crate::line_input::ensure_line()?;
+    }
     for request in requests {
         write(&format!(
             "{}\n{}\n",
