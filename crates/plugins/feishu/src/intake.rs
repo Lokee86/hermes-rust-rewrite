@@ -82,6 +82,21 @@ pub(super) async fn serve(
     }
 }
 
+fn webhook_object(body: &[u8]) -> Result<Value, ()> {
+    let Json(fields) = Json::<serde_json::Map<String, Value>>::from_bytes(body).map_err(|_| ())?;
+    for key in ["header", "event"] {
+        if fields.get(key).is_some_and(|v| !v.is_object()) {
+            return Err(());
+        }
+    }
+    for key in ["type", "token", "challenge", "encrypt"] {
+        if fields.get(key).is_some_and(|v| !v.is_string()) {
+            return Err(());
+        }
+    }
+    Ok(Value::Object(fields))
+}
+
 async fn webhook(
     State(state): State<Arc<WebhookState>>,
     headers: HeaderMap,
@@ -90,7 +105,7 @@ async fn webhook(
     if body.len() > MAX_BODY {
         return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
     }
-    let outer: Value = match serde_json::from_slice(&body) {
+    let outer = match webhook_object(&body) {
         Ok(value) => value,
         Err(_) => return bad_request("invalid json"),
     };
@@ -105,11 +120,11 @@ async fn webhook(
     {
         return unauthorized("invalid signature");
     }
-    let payload = if outer.get("encrypt").is_some() {
+    let payload = if let Some(encoded) = outer["encrypt"].as_str() {
         let Some(encrypt_key) = &state.settings.encrypt_key else {
             return bad_request("encrypted webhook payloads require an encrypt key");
         };
-        match decrypt_body(&body, encrypt_key) {
+        match decrypt_body(encoded, encrypt_key) {
             Ok(payload) => payload,
             Err(()) => return bad_request("invalid encrypted webhook payload"),
         }
@@ -240,9 +255,7 @@ fn timestamp_fresh(timestamp: &str) -> bool {
     now.abs_diff(seconds) <= MAX_CLOCK_SKEW_SECONDS as u64
 }
 
-fn decrypt_body(body: &[u8], encrypt_key: &str) -> Result<Value, ()> {
-    let outer: Value = serde_json::from_slice(body).map_err(|_| ())?;
-    let encoded = outer["encrypt"].as_str().ok_or(())?;
+fn decrypt_body(encoded: &str, encrypt_key: &str) -> Result<Value, ()> {
     let ciphertext = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| ())?;
@@ -257,7 +270,7 @@ fn decrypt_body(body: &[u8], encrypt_key: &str) -> Result<Value, ()> {
     let plaintext = decryptor
         .decrypt_padded_mut::<Pkcs7>(&mut buffer)
         .map_err(|_| ())?;
-    serde_json::from_slice(plaintext).map_err(|_| ())
+    webhook_object(plaintext)
 }
 
 fn parse_event(payload: &Value, bot_open_id: Option<&str>) -> Option<InboundEvent> {
@@ -460,6 +473,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_block_webhook_payload_round_trips() {
+        let value = json!({"ok": true});
+        let body = crate::tests::encrypt_payload(&value, "fixture-key");
+        let outer = webhook_object(&body).unwrap();
+        let encoded = outer["encrypt"].as_str().unwrap();
+        assert_eq!(decrypt_body(encoded, "fixture-key").unwrap(), value);
+    }
+
+    #[test]
+    fn malformed_webhook_fields_are_rejected_before_routing() {
+        assert!(webhook_object(b"[]").is_err());
+        for key in ["header", "event", "token", "challenge", "type", "encrypt"] {
+            let mut value = json!({});
+            value[key] = json!(123);
+            assert!(webhook_object(&serde_json::to_vec(&value).unwrap()).is_err());
+        }
+        assert!(webhook_object(br#"{"header":{},"event":{},"token":"ok"}"#).is_ok());
+    }
+
+    #[test]
     fn signature_needs_a_nonce_even_when_the_digest_matches() {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -468,17 +501,23 @@ mod tests {
             .to_string();
         let mut headers = HeaderMap::new();
         headers.insert("x-lark-request-timestamp", timestamp.parse().unwrap());
-        for nonce in ["", "nonce"] {
-            let signature = crate::tests::sign(b"{}", &timestamp, nonce, "key");
-            headers.insert("x-lark-request-nonce", nonce.parse().unwrap());
-            headers.insert("x-lark-signature", signature.parse().unwrap());
-            assert_eq!(verify_signature(&headers, b"{}", "key"), !nonce.is_empty());
-        }
+        let nonce = crate::tests::fresh_nonce();
+        let signature = crate::tests::sign(b"{}", &timestamp, &nonce, "key");
+        headers.insert("x-lark-request-nonce", nonce.parse().unwrap());
+        headers.insert("x-lark-signature", signature.parse().unwrap());
+        assert!(verify_signature(&headers, b"{}", "key"));
+        headers.remove("x-lark-request-nonce");
+        // Even a digest computed over the received headers cannot make a missing nonce valid.
+        let received = headers
+            .get("x-lark-request-nonce")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        let signature = crate::tests::sign(b"{}", &timestamp, received, "key");
+        headers.insert("x-lark-signature", signature.parse().unwrap());
+        assert!(!verify_signature(&headers, b"{}", "key"));
         for len in [0, 1, 16, 31] {
             let encoded = base64::engine::general_purpose::STANDARD.encode(vec![1; len]);
-            assert!(
-                decrypt_body(json!({"encrypt":encoded}).to_string().as_bytes(), "key").is_err()
-            );
+            assert!(decrypt_body(&encoded, "key").is_err());
         }
     }
 
@@ -555,7 +594,9 @@ mod tests {
                 ..
             })
         ));
+        data["event"]["action"]["value"]["text"] = json!("blue");
         for (name, expected) in [
+            ("clarify", PromptResponse::Clarify("blue".into())),
             ("approve_session", PromptResponse::ApproveForSession),
             ("deny", PromptResponse::Deny),
         ] {

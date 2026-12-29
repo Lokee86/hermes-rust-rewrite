@@ -54,14 +54,17 @@ impl Api {
         self.origin.join(path).map_err(|_| ApiError::Configuration)
     }
 
-    pub async fn tenant_token(&self, cancel: &CancellationToken) -> Result<String, ApiError> {
-        if let Some((token, expires)) = self
-            .token
+    fn cached_token(&self, at: i64) -> Option<String> {
+        self.token
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            && expires > now() + TOKEN_SKEW_MS
-        {
+            .as_ref()
+            .filter(|(_, expires)| *expires > at.saturating_add(TOKEN_SKEW_MS))
+            .map(|(token, _)| token.clone())
+    }
+
+    pub async fn tenant_token(&self, cancel: &CancellationToken) -> Result<String, ApiError> {
+        if let Some(token) = self.cached_token(now()) {
             return Ok(token);
         }
         let url = self.url("/open-apis/auth/v3/tenant_access_token/internal")?;
@@ -246,6 +249,10 @@ mod tests {
             "app".into(),
             "test".into(),
         );
+        *api.token.lock().unwrap() = Some(("cached".into(), 90_000));
+        assert_eq!(api.cached_token(29_999).as_deref(), Some("cached"));
+        assert_eq!(api.cached_token(30_000), None);
+        assert_eq!(api.cached_token(30_001), None);
         let stop = CancellationToken::new();
         stop.cancel();
         *api.token.lock().unwrap() = Some(("cached".into(), now() + 120_000));

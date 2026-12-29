@@ -266,6 +266,13 @@ fn webhook_url(status: &Value, name: &str) -> String {
     format!("http://127.0.0.1:{port}{}", crate::intake::WEBHOOK_PATH)
 }
 
+pub(super) fn fresh_nonce() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0; 16];
+    SystemRandom::new().fill(&mut bytes).unwrap();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
 pub(super) fn sign(body: &[u8], timestamp: &str, nonce: &str, encrypt_key: &str) -> String {
     let input = format!(
         "{timestamp}{nonce}{encrypt_key}{}",
@@ -285,8 +292,8 @@ async fn post_signed(url: &str, body: Vec<u8>, encrypt_key: &str) -> reqwest::Re
         .unwrap()
         .as_secs()
         .to_string();
-    let nonce = "fixture-nonce";
-    let signature = sign(&body, &timestamp, nonce, encrypt_key);
+    let nonce = fresh_nonce();
+    let signature = sign(&body, &timestamp, &nonce, encrypt_key);
     reqwest::Client::new()
         .post(url)
         .header("content-type", "application/json")
@@ -372,7 +379,7 @@ fn input_row<'a>(status: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("input row {id} missing from {status}"))
 }
 
-fn encrypt_payload(payload: &Value, encrypt_key: &str) -> Vec<u8> {
+pub(super) fn encrypt_payload(payload: &Value, encrypt_key: &str) -> Vec<u8> {
     let plaintext = serde_json::to_vec(payload).unwrap();
     let key = ring::digest::digest(&ring::digest::SHA256, encrypt_key.as_bytes());
     let iv = [7_u8; 16];
@@ -609,7 +616,7 @@ async fn feishu_webhook_verifies_challenge_token_signature_and_encryption() {
         .post(&url)
         .header("content-type", "application/json")
         .header("x-lark-request-timestamp", "1")
-        .header("x-lark-request-nonce", "n")
+        .header("x-lark-request-nonce", fresh_nonce())
         .header("x-lark-signature", "00")
         .body(body)
         .send()
@@ -624,12 +631,13 @@ async fn feishu_webhook_verifies_challenge_token_signature_and_encryption() {
         .as_secs()
         .saturating_sub(3_600)
         .to_string();
-    let signature = sign(&body, &stale, "n", ENCRYPT_KEY);
+    let nonce = fresh_nonce();
+    let signature = sign(&body, &stale, &nonce, ENCRYPT_KEY);
     let stale_response = client
         .post(&url)
         .header("content-type", "application/json")
         .header("x-lark-request-timestamp", stale)
-        .header("x-lark-request-nonce", "n")
+        .header("x-lark-request-nonce", nonce)
         .header("x-lark-signature", signature)
         .body(body)
         .send()
