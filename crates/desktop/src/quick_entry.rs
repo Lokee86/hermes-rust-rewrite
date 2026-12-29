@@ -275,6 +275,10 @@ mod tests {
                 assert!(!app.commands.is_open() && app.screen == crate::Screen::Chat && !app.models.picker,
                     "{character} shortcut escaped Quick Entry");
             }
+            assert_eq!(app.quick_entry.window, Some(quick));
+            let _ = app.update(shortcut(quick, "w", keyboard::Modifiers::COMMAND));
+            assert_eq!(app.quick_entry.window, None);
+            assert_eq!(app.webview.window, Some(main));
             let _ = app.update(shortcut(main, "k", keyboard::Modifiers::COMMAND));
             assert!(app.commands.is_open(), "the main window still opens its palette");
         });

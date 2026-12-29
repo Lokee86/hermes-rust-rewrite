@@ -315,8 +315,7 @@ impl State {
     }
     fn wake_is_blocked(&self, running: bool, now: std::time::Instant) -> bool {
         !self.preferences.wake_word
-            || self.has_active_input()
-            || self.finishing
+            || self.capture_in_progress()
             || self.conversation
             || self.wake_listening
             || self.speaking.is_some()
@@ -341,6 +340,10 @@ impl State {
     pub(crate) fn clear_feedback(&mut self) {
         self.level = None;
         self.preview.clear();
+    }
+
+    pub(super) fn capture_in_progress(&self) -> bool {
+        self.has_active_input() || self.finishing
     }
 
     fn has_active_input(&self) -> bool {
