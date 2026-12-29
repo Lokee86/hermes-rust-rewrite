@@ -2,15 +2,19 @@
 //! the optional browser integration without ever becoming model-visible.
 //!
 //! Logins live in `<profile>/vault-fill.json` under a lock file; the password and an optional
-//! authenticator seed are sealed with [`crate::secret`] like every other credential this profile
+//! authenticator seed are sealed with the profile credential store like every other credential this profile
 //! saves. A login is bound to one origin (`https://host[:port]`): a fill for another origin is
 //! refused, and so is a fill while the machine's vault-use permission is not granted (the caller
-//! admits that through [`crate::machine_access`] first).
+//! admits that through the machine permission broker first).
 //!
 //! What leaves this module is either the in-memory [`Fill`], which the browser driver types into
 //! the page, or its [`Fill::summary`], which carries counts and the origin alone. The password and
 //! any one-time code are also masked by [`Fill::redact`] for every string the integration returns.
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(test)]
+use tests::credential_fixture::{seal_value, unseal_value};
+#[cfg(not(test))]
+use mercury_engine::secret::{seal as seal_value, unseal as unseal_value};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Write, path::Path};
 
@@ -164,9 +168,16 @@ pub fn save_login(profile: &Path, origin: &str, identifier: &str, secret: &str, 
         // Refuse a seed that could never produce a code, before it is saved.
         totp(seed, 0)?;
     }
-    let sealed_secret = crate::secret::seal(profile, secret)?;
+    // The general credential policy can fall back to owner-only plaintext files.
+    // Browser logins require sealed storage even in external profiles.
+    let seal = |value: &str| -> Result<String> {
+        let sealed = seal_value(profile, value)?;
+        ensure!(sealed != value, "A browser login needs the system credential store");
+        Ok(sealed)
+    };
+    let sealed_secret = seal(secret)?;
     let sealed_otp = match otp_seed {
-        Some(seed) => Some(crate::secret::seal(profile, seed)?),
+        Some(seed) => Some(seal(seed)?),
         None => None,
     };
     let _lock = lock(profile)?;
@@ -206,9 +217,9 @@ pub fn fill(profile: &Path, origin: &str, now: i64) -> Result<Fill> {
     let origin = normalize_origin(origin)?;
     let login = read(&store(profile))?.logins.remove(&origin)
         .with_context(|| format!("No saved login for {origin}"))?;
-    let secret = crate::secret::unseal(&login.sealed_secret)?;
+    let secret = unseal_value(&login.sealed_secret)?;
     let otp = match &login.sealed_otp {
-        Some(sealed) => Some(totp(&crate::secret::unseal(sealed)?, now)?),
+        Some(sealed) => Some(totp(&unseal_value(sealed)?, now)?),
         None => None,
     };
     Ok(Fill { origin: login.origin, identifier: login.identifier, secret, otp })

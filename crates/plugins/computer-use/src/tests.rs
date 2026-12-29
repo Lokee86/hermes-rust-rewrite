@@ -714,13 +714,14 @@ fn stop_all_retires_every_cached_screen_and_leaves_a_held_one() {
     let _ = viewer_closed(profile, "s2");
 }
 
+#[cfg(feature = "browser")]
 mod browser {
     use crate::browser::*;
     use crate::page::{self, Exchange, Session};
     use anyhow::{Context, Result, bail};
     use mercury_engine::machine_access::{self, Action as Permission, Scope};
     use mercury_engine::plugin_tools::Tool;
-    use mercury_engine::vault_fill;
+    use crate::vault_fill;
     use serde_json::{Value, json};
     use std::{
         path::{Path, PathBuf},
@@ -1237,6 +1238,19 @@ mod browser {
     }
 
     #[test]
+    fn revoked_admissions_cannot_start_a_waiting_browser_action() {
+        let home = unavailable_profile();
+        let profile = home.path();
+        let scope = Scope::new(MACHINE, "chat-1", Permission::Read);
+        machine_access::allow_once(profile, &scope).unwrap();
+        let lease = machine_access::admit(profile, &scope).unwrap();
+        machine_access::revoke(profile, MACHINE).unwrap();
+        let error = with_session(profile, "chat-1", &lease, |_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("permission changed"), "{error}");
+        assert!(!profile.join("browser-sandbox").exists());
+    }
+
+    #[test]
     fn invoke_admits_each_call_through_the_machine_broker() {
         let home = unavailable_profile();
         let profile = home.path();
@@ -1429,6 +1443,7 @@ mod browser {
     }
 }
 
+#[cfg(feature = "browser")]
 mod page_socket {
     use crate::page::{Cdp, Exchange};
     use serde_json::{Value, json};

@@ -544,8 +544,12 @@ fn key(desktop: &Desktop, epoch: u64, args: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "browser")]
 pub(crate) mod page;
+#[cfg(feature = "browser")]
+pub mod vault_fill;
 
+#[cfg(feature = "browser")]
 pub use browser::Browser;
 
 
@@ -563,11 +567,12 @@ pub use browser::Browser;
 /// named. The sandbox is a separate headless process with its own user-data directory under the
 /// profile's `browser-sandbox/` folder; when no browser can be started the target is unavailable
 /// and the operation is refused without touching the host desktop.
+#[cfg(feature = "browser")]
 pub mod browser {
     use anyhow::{Context, Result, ensure};
     use mercury_engine::machine_access::{Action as Permission, Lease, Scope, admit, observe, reconnect, release, revoke};
     use mercury_engine::plugin_tools::{Access, Tool};
-    use mercury_engine::vault_fill::{fill, mask, normalize_origin};
+    use crate::vault_fill::{fill, mask, normalize_origin};
     use serde_json::{Value, json};
     use std::{
         collections::BTreeMap,
@@ -717,12 +722,14 @@ pub mod browser {
 
     /// Run `run` against `session`'s sandbox browser, starting one under the profile's
     /// `browser-sandbox/` folder on first use.
-    fn with_session<T>(profile: &Path, session: &str, run: impl FnOnce(&mut crate::page::Session) -> Result<T>) -> Result<T> {
+    pub(crate) fn with_session<T>(profile: &Path, session: &str, lease: &Lease, run: impl FnOnce(&mut crate::page::Session) -> Result<T>) -> Result<T> {
         let key = (profile.to_owned(), session.to_owned());
         let mut map = sessions().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        ensure!(still_current(profile, lease)?, "The browser permission changed while waiting for the sandbox");
         if !map.contains_key(&key) {
             let root = profile.join("browser-sandbox").join(sandbox_name(session));
             let launched = crate::page::launch(profile, &root, READY_TIMEOUT)?;
+            ensure!(still_current(profile, lease)?, "The browser permission changed during sandbox launch");
             map.insert(key.clone(), launched);
         }
         let browser = map.get_mut(&key).context("the sandbox session vanished")?;
@@ -781,21 +788,19 @@ pub mod browser {
             Op::Navigate => {
                 let url = url_arg(args)?;
                 let origin = normalize_origin(url)?;
-                ensure!(still_current(profile, lease)?, "The permission to drive {} changed during the call", MACHINE);
-                let (info, masks) = with_session(profile, session, |browser| browser.navigate(url, &origin))?;
+                let (info, masks) = with_session(profile, session, lease, |browser| browser.navigate(url, &origin))?;
                 let title = mask(&masks, &info.title);
                 Ok(json!({"ok": true, "action": Op::Navigate.name(), "origin": info.origin, "title": title}))
             }
             Op::Screenshot => {
-                ensure!(still_current(profile, lease)?, "The permission to watch {} changed during the call", MACHINE);
-                let data = with_session(profile, session, |browser| browser.screenshot())?;
+                let data = with_session(profile, session, lease, |browser| browser.screenshot())?;
                 Ok(json!({
                     "content": [{"type": "image", "mimeType": "image/png", "data": data}],
                     "structuredContent": {"ok": true, "action": Op::Screenshot.name()},
                 }))
             }
             Op::FillLogin => {
-                let summary = with_session(profile, session, |browser| {
+                let summary = with_session(profile, session, lease, |browser| {
                     let origin = match args.get("origin").and_then(Value::as_str) {
                         Some(origin) => normalize_origin(origin)?,
                         None => browser.origin().to_owned(),
@@ -826,8 +831,7 @@ pub mod browser {
             Op::Download => {
                 let url = url_arg(args)?;
                 normalize_origin(url)?;
-                ensure!(still_current(profile, lease)?, "The permission to drive {} changed during the call", MACHINE);
-                let (name, bytes, masks) = with_session(profile, session, |browser| browser.download(url, DOWNLOAD_TIMEOUT))?;
+                let (name, bytes, masks) = with_session(profile, session, lease, |browser| browser.download(url, DOWNLOAD_TIMEOUT))?;
                 Ok(json!({"ok": true, "action": Op::Download.name(), "file": mask(&masks, &name), "bytes": bytes}))
             }
         }

@@ -1,5 +1,22 @@
 use super::*;
 
+// Keep test credentials in memory. A temporary profile normally uses the
+// engine's plaintext fallback, and unit tests must not touch a real keychain.
+pub(super) mod credential_fixture {
+    use super::*;
+    static VALUES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    pub fn seal_value(_: &Path, text: &str) -> Result<String> {
+        let mut values = VALUES.lock().unwrap();
+        values.push(text.to_owned());
+        Ok(values.len().to_string())
+    }
+
+    pub fn unseal_value(id: &str) -> Result<String> {
+        Ok(VALUES.lock().unwrap()[id.parse::<usize>()? - 1].clone())
+    }
+}
+
 fn dir() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
@@ -75,7 +92,6 @@ fn percent_encoding_leaves_the_unreserved_set_alone() {
 fn save_login_seals_the_password_and_seed_at_rest() {
     let home = dir();
     let profile = home.path();
-    std::fs::write(profile.join(".sealed-in-tests"), "").unwrap();
     let origin = save_login(profile, "https://Example.test/login", "agent@example.test", PASSWORD, Some(OTP_SEED)).unwrap();
     assert_eq!(origin, "https://example.test");
     let stored = std::fs::read_to_string(profile.join(STORE)).unwrap();
@@ -108,7 +124,6 @@ fn fill_returns_values_only_for_the_saved_origin() {
 fn a_saved_login_never_summarizes_or_redacts_into_its_secret() {
     let home = dir();
     let profile = home.path();
-    std::fs::write(profile.join(".sealed-in-tests"), "").unwrap();
     save_login(profile, "https://login.example.test", "agent@example.test", PASSWORD, Some(OTP_SEED)).unwrap();
     let login = fill(profile, "https://login.example.test", 1700000000).unwrap();
     assert_eq!(login.fields(), 3);

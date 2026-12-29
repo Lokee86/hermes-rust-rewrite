@@ -84,7 +84,6 @@ pub mod models;
 pub mod credentials;
 pub mod secret;
 pub mod machine_access;
-pub mod vault_fill;
 pub mod transcribe;
 pub mod portal;
 pub mod bot_desktop;
