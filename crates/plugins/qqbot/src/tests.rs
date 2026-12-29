@@ -22,8 +22,8 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 
-const APP_ID: &str = "qq-app-fixture";
-const APP_SECRET: &str = "qq-app-secret";
+pub(super) const APP_ID: &str = "qq-app-fixture";
+pub(super) const APP_SECRET: &str = "qq-app-secret";
 const ALICE: &str = "ou_alice";
 
 #[derive(Clone, Debug)]
@@ -42,8 +42,8 @@ struct Service {
     sequence: i64,
 }
 
-struct Fixture {
-    origin: String,
+pub(super) struct Fixture {
+    pub(super) origin: String,
     service: Arc<Mutex<Service>>,
     task: JoinHandle<()>,
 }
@@ -55,7 +55,7 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let origin = format!("http://127.0.0.1:{port}");
@@ -108,7 +108,7 @@ impl Fixture {
 async fn token(Json(body): Json<Value>) -> Json<Value> {
     assert_eq!(body["appId"], APP_ID);
     assert_eq!(body["clientSecret"], APP_SECRET);
-    Json(json!({"access_token":"fixture-token","expires_in":"7200"}))
+    Json(json!({"code":0,"access_token":"fixture-token","expires_in":"7200"}))
 }
 
 async fn bot(headers: HeaderMap) -> Json<Value> {
@@ -118,7 +118,7 @@ async fn bot(headers: HeaderMap) -> Json<Value> {
             .and_then(|value| value.to_str().ok()),
         Some("QQBot fixture-token")
     );
-    Json(json!({"id":"bot-1","username":"Fixture Bot"}))
+    Json(json!({"code":0,"id":"bot-1","username":"Fixture Bot"}))
 }
 
 async fn send_user(
@@ -165,7 +165,7 @@ fn send(
     service.serial += 1;
     let id = format!("qq-sent-{}", service.serial);
     service.sends.push(Sent { path, body });
-    Json(json!({"id": id, "timestamp": "2026-12-29T00:00:00Z"}))
+    Json(json!({"code":0,"id": id, "timestamp": "2026-12-29T00:00:00Z"}))
 }
 
 async fn upgrade(
@@ -473,4 +473,71 @@ async fn qq_bot_conversation_replay_after_reconnect_keeps_one_turn_receipt_and_t
     assert_eq!(fixture.sends().len(), 0);
     assert_eq!(model.requests().len(), turns + 1);
     resumed.shutdown().await.unwrap();
+}
+
+#[test]
+fn settings_and_credentials_are_bound_to_the_application_and_api_origin() {
+    use super::{Settings, replace_credential};
+    let base = json!({"app_id": APP_ID});
+    let mut settings: Settings = serde_json::from_value(base.clone()).unwrap();
+    settings.validate().unwrap();
+    assert!(!replace_credential(
+        &base,
+        &json!({"app_id":APP_ID,"intents":12})
+    ));
+    assert!(replace_credential(&base, &json!({"app_id":"another"})));
+    for origin in ["http://localhost:8888", "http://127.0.0.1:1234"] {
+        settings.api_origin = Some(origin.into());
+        settings.validate().unwrap();
+        assert!(replace_credential(
+            &base,
+            &serde_json::to_value(&settings).unwrap()
+        ));
+    }
+    for origin in [
+        "http://example.com:8888",
+        "http://localhost",
+        "http://user@localhost:1234",
+        "http://localhost:1234/path",
+    ] {
+        settings.api_origin = Some(origin.into());
+        assert!(settings.validate().is_err());
+    }
+    settings.api_origin = None;
+    for id in [" ".to_string(), "x".repeat(129), "id\n".to_string()] {
+        settings.app_id = id;
+        assert!(settings.validate().is_err());
+    }
+}
+
+#[test]
+fn verified_identity_does_not_imply_socket_readiness() {
+    use super::{Adapter, AdapterFactory, Api, Connection, Factory, QqBot, Settings};
+    for (fixture, expected) in [
+        (None, Some("https://api.sgroup.qq.com")),
+        (Some("http://localhost:1234"), None),
+    ] {
+        let settings: Settings =
+            serde_json::from_value(json!({"app_id":APP_ID,"api_origin":fixture})).unwrap();
+        let (token, api) = settings.origins().unwrap();
+        let status = Arc::new(Mutex::new(Value::Null));
+        let factory = Factory {
+            settings: settings.clone(),
+            status: status.clone(),
+            package_version: "1".into(),
+        };
+        assert_eq!(
+            factory.descriptor().capabilities.prompt_text,
+            super::PROMPT_TEXT
+        );
+        let adapter = QqBot(Arc::new(Connection {
+            api: Api::new(token, api, APP_ID.into(), APP_SECRET.into()),
+            settings,
+            status,
+        }));
+        assert!(!adapter.initial_transport_ready());
+        let identity = adapter.verified_installation().unwrap();
+        assert_eq!(identity.installation, APP_ID);
+        assert_eq!(identity.origin.as_deref(), expected);
+    }
 }

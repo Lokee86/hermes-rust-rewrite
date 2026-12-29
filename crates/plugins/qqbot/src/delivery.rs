@@ -175,3 +175,37 @@ fn render_model_menu(text: &str, buttons: &[ModelMenuButton]) -> String {
         .join(", ");
     format!("{text}\nModels: {labels}")
 }
+
+#[test]
+fn menu_exposes_only_button_labels() {
+    assert_eq!(render_model_menu("Pick", &[]), "Pick");
+    let buttons = ["One", "Two"].map(|label| ModelMenuButton {
+        label: label.into(),
+        args: "secret".into(),
+    });
+    assert_eq!(
+        render_model_menu("Pick", &buttons),
+        "Pick\nModels: One, Two"
+    );
+}
+
+#[test]
+fn replies_allow_exactly_128_parts_but_reject_empty_and_oversized_messages() {
+    use mercury_gateway_core::messaging::{Room, RoomKind};
+    let reply = |text: String| {
+        prepare(&DeliveryIntent {
+            id: "id".into(),
+            room: Room {
+                kind: RoomKind::Direct,
+                chat: "user".into(),
+                thread: None,
+            },
+            reply_anchor: None,
+            edit_target: None,
+            body: DeliveryBody::Reply(Message::text(text)),
+        })
+    };
+    assert!(reply(" ".into()).is_err());
+    assert_eq!(reply("x".repeat(MAX_TEXT * 128)).unwrap().len(), 128);
+    assert!(reply("x".repeat(MAX_TEXT * 128 + 1)).is_err());
+}

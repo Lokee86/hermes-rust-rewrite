@@ -54,14 +54,17 @@ impl Api {
         origin.join(path).map_err(|_| ApiError::Configuration)
     }
 
-    pub async fn token(&self, cancel: &CancellationToken) -> Result<String, ApiError> {
-        if let Some((token, expires)) = self
-            .token
+    fn cached_token(&self, at: i64) -> Option<String> {
+        self.token
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            && expires > now() + TOKEN_SKEW_MS
-        {
+            .as_ref()
+            .filter(|(_, expires)| *expires > at + TOKEN_SKEW_MS)
+            .map(|(token, _)| token.clone())
+    }
+
+    pub async fn token(&self, cancel: &CancellationToken) -> Result<String, ApiError> {
+        if let Some(token) = self.cached_token(now()) {
             return Ok(token);
         }
         let url = self.url(&self.token_origin, "/app/getAppAccessToken")?;
@@ -100,8 +103,10 @@ impl Api {
         *self
             .token
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((token.clone(), now() + expire * 1_000));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+            token.clone(),
+            now().saturating_add(expire.saturating_mul(1_000)),
+        ));
         Ok(token)
     }
 
@@ -259,4 +264,78 @@ fn code_failure(code: i64, value: &Value, retry_after: Option<Duration>) -> ApiE
         11241 | 11242 | 11243 => ApiError::Credentials,
         _ => ApiError::Rejected { code, message },
     }
+}
+
+#[tokio::test]
+async fn refreshed_token_uses_seconds_and_expires_before_the_skew_window() {
+    use crate::tests::{APP_ID, APP_SECRET, Fixture};
+    let fixture = Fixture::start().await;
+    let origin = Url::parse(&fixture.origin).unwrap();
+    let api = Api::new(origin.clone(), origin, APP_ID.into(), APP_SECRET.into());
+    let start = now();
+    let token = api.token(&CancellationToken::new()).await.unwrap();
+    assert_eq!(token, "fixture-token");
+    let expires = api.token.lock().unwrap().as_ref().unwrap().1;
+    assert!((start + 7_200_000..=now() + 7_200_000).contains(&expires));
+    assert_eq!(
+        api.cached_token(expires - 60_001).as_deref(),
+        Some("fixture-token")
+    );
+    assert_eq!(api.cached_token(expires - 60_000), None);
+    assert_eq!(api.cached_token(expires), None);
+}
+
+#[tokio::test]
+async fn rejected_sends_cannot_confirm_delivery_even_with_a_message_id() {
+    use axum::{Json, Router, routing::post};
+    use mercury_gateway_core::messaging::{Room, RoomKind};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let app = Router::new().route(
+        "/v2/users/user/messages",
+        post(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", "7")],
+                Json(json!({"id":"ignored"})),
+            )
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let api = Api::new(origin.clone(), origin, String::new(), String::new());
+    let room = Room {
+        kind: RoomKind::Direct,
+        chat: "user".into(),
+        thread: None,
+    };
+    let result = api
+        .send_message("token", &room, &json!({}), &CancellationToken::new())
+        .await;
+    task.abort();
+    assert!(
+        matches!(result,Err(ApiError::RateLimited{retry_after}) if retry_after==Duration::from_secs(7))
+    );
+}
+
+#[test]
+fn maps_qq_and_http_failures_to_retry_policy() {
+    for code in [11244, 11245, 22009] {
+        assert!(
+            matches!(code_failure(code,&Value::Null,None),ApiError::RateLimited{retry_after} if retry_after==Duration::from_secs(1))
+        );
+    }
+    for code in [11241, 11242, 11243] {
+        assert!(matches!(
+            code_failure(code, &Value::Null, None),
+            ApiError::Credentials
+        ));
+    }
+    assert!(matches!(
+        http_failure(StatusCode::BAD_GATEWAY, None),
+        ApiError::Retryable
+    ));
+    assert!(matches!(
+        http_failure(StatusCode::BAD_REQUEST, None),
+        ApiError::Rejected { code: 400, .. }
+    ));
 }

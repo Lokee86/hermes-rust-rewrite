@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const FRAME_LIMIT: usize = 1024 * 1024;
-const DEFAULT_INTENTS: u64 = (1 << 25) | (1 << 30) | (1 << 12) | (1 << 26);
+const DEFAULT_INTENTS: u64 = 0x4600_1000; // Intent bits 12, 25, 26 and 30.
 
 pub(super) const TABLE: &str = "
 CREATE TABLE IF NOT EXISTS messaging_qqbot_state (
@@ -86,15 +86,22 @@ pub(super) async fn serve(
             Err(failure) => failure,
         };
         set_ready(&connection, false);
-        if failure != ConnectionFailure::Retryable {
+        let Some(next) = reconnect_delay(&failure, delay) else {
             return failure;
-        }
+        };
         tokio::select! {
             _ = cancel.cancelled() => return ConnectionFailure::Stopped,
             _ = tokio::time::sleep(delay) => {}
         }
-        delay = (delay * 2).min(Duration::from_secs(5));
+        delay = next;
     }
+}
+
+fn reconnect_delay(failure: &ConnectionFailure, delay: Duration) -> Option<Duration> {
+    if *failure != ConnectionFailure::Retryable {
+        return None;
+    }
+    Some((delay * 2).min(Duration::from_secs(5)))
 }
 
 async fn open(
@@ -316,4 +323,43 @@ fn parse_event(event_type: &str, data: &Value) -> Option<InboundEvent> {
         mentioned: true,
         body: InboundBody::Message(Message::text(content)),
     })
+}
+
+#[test]
+fn retry_backoff_stops_on_permanent_errors_and_caps_at_five_seconds() {
+    let start = Duration::from_millis(250);
+    assert_eq!(reconnect_delay(&ConnectionFailure::Stopped, start), None);
+    assert_eq!(
+        reconnect_delay(&ConnectionFailure::Configuration, start),
+        None
+    );
+    assert_eq!(
+        reconnect_delay(&ConnectionFailure::Retryable, start),
+        Some(Duration::from_millis(500))
+    );
+    assert_eq!(
+        reconnect_delay(&ConnectionFailure::Retryable, Duration::from_secs(4)),
+        Some(Duration::from_secs(5))
+    );
+    assert_eq!(FRAME_LIMIT, 1_048_576);
+    assert_eq!(
+        DEFAULT_INTENTS,
+        (1 << 12) | (1 << 25) | (1 << 26) | (1 << 30)
+    );
+}
+
+#[test]
+fn group_mentions_require_both_group_and_member() {
+    let mut data = serde_json::json!({"id":"event","content":" hi ","group_openid":"group","author":{"member_openid":"member"}});
+    let parse = |data: &Value| parse_event("GROUP_AT_MESSAGE_CREATE", data);
+    let event = parse(&data).unwrap();
+    assert_eq!(event.room.kind, RoomKind::Group);
+    assert_eq!(event.room.chat, "group");
+    assert_eq!(event.sender.id, "member");
+    assert_eq!(event.reply_anchor.as_deref(), Some("event"));
+    data["group_openid"] = Value::from("");
+    assert!(parse(&data).is_none());
+    data["group_openid"] = Value::from("group");
+    data["author"]["member_openid"] = Value::from("");
+    assert!(parse(&data).is_none());
 }
