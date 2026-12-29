@@ -16,6 +16,7 @@ class BridgeStaging(unittest.TestCase):
             destination = Path(temporary)
             root = destination / "node_modules"
             root.mkdir()
+            (destination / "root.d.ts").write_text("keep root declaration")
             removed = ["types.d.ts", "types.d.cts", "types.d.mts", "index.js.map",
                        "index.cjs.map", "index.mjs.map", "types.d.ts.map"]
             retained = ["index.js", "index.ts", "package.json", "WAProto.proto", "LICENSE",
@@ -29,6 +30,7 @@ class BridgeStaging(unittest.TestCase):
             self.assertEqual(stage.inventory(root)["bytes"], sum(len(name) for name in retained))
             stage.trim_development_artifacts(destination)
             self.assertEqual(stage.inventory(root)["files"], len(retained))
+            self.assertEqual((destination / "root.d.ts").read_text(), "keep root declaration")
 
     def test_destination_refuses_unrelated_files_without_removing_them(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -65,7 +67,10 @@ class BridgeStaging(unittest.TestCase):
             modules.mkdir()
             outside = root / "outside.d.ts"
             outside.write_text("keep")
-            (modules / "linked.d.ts").symlink_to(outside)
+            try:
+                (modules / "linked.d.ts").symlink_to(outside)
+            except OSError as error:
+                self.skipTest(f"Symlink creation is unavailable: {error}")
             with self.assertRaisesRegex(RuntimeError, "escapes node_modules"):
                 stage.trim_development_artifacts(stage_root)
             self.assertEqual(outside.read_text(), "keep")
