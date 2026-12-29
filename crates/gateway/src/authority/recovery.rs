@@ -365,6 +365,18 @@ fn copy_attachments(
     Ok(())
 }
 
+impl SubmissionFence {
+    pub(super) fn check(&self, owner: &Shared, view: &View) -> Result<(), RpcError> {
+        if self.instance != owner.instance_id {
+            return Err(RpcError::fenced("owner_changed", "The gateway restarted; reconnect before sending", view));
+        }
+        if self.revision != view.revision || self.generation != view.generation {
+            return Err(RpcError::fenced("revision_conflict", "Session settings changed; reconnect before sending", view));
+        }
+        Ok(())
+    }
+}
+
 impl Shared {
     async fn runtime_for_summary(
         &self,
@@ -389,29 +401,34 @@ impl Shared {
         interrupting: bool,
         local_native: bool,
         fence: Option<SubmissionFence>,
+        route_generation: Option<u64>,
         params: &Value,
     ) -> Result<PrePromptOutcome, RpcError> {
         let keep = |session, fence| Ok(PrePromptOutcome { session, routing: None, pending: None, fence });
+        let origin_summary = lock(&origin.summary).clone();
+        let origin_sid = origin_summary.id.clone();
+        if let Some(sub_id) = input {
+            let cached = self.routed_submissions.lock().await.get(&origin_sid, sub_id);
+            if let Some((target_sid, metadata)) = cached {
+                let (session, routing, pending) = self
+                    .replay_redirected(origin, peer, target_sid, metadata, attachments, local_native)
+                    .await?;
+                return Ok(PrePromptOutcome { session, routing, pending, fence: None });
+            }
+        }
         let skip = params["skip_routing"].as_bool().unwrap_or(false);
         if skip || queue || interrupting || text.is_empty() {
             return keep(origin, fence);
         }
-        let origin_summary = lock(&origin.summary).clone();
-        let origin_sid = origin_summary.id.clone();
         let (routable_origin, scope_label, cwd) = {
             let settings = lock(&origin.settings);
             (is_routable_settings(&settings), hook_scope_label(&settings), settings.cwd.clone())
         };
-        if !routable_origin {
+        // Existing receipts must go through normal replay, even if a plugin was enabled later.
+        let known = input.is_some_and(|id| lock(&origin.view).authority.receipts.iter()
+            .any(|r| r.peer_admission.is_none() && r.input_id.as_deref() == Some(id)));
+        if !routable_origin || known {
             return keep(origin, fence);
-        }
-        if let Some(sub_id) = input
-            && let Some((target_sid, metadata)) = self.routed_submissions.lock().await.get(&origin_sid, sub_id)
-        {
-            let (session, routing, pending) = self
-                .replay_redirected(origin, peer, target_sid, metadata, attachments, local_native)
-                .await?;
-            return Ok(PrePromptOutcome { session, routing, pending, fence: None });
         }
         let Some(runtime) = self.runtime_for_summary(&origin_summary).await else {
             return keep(origin, fence);
@@ -420,11 +437,24 @@ impl Shared {
         if plugins.is_empty() {
             return keep(origin, fence);
         }
+        // The sender's fence applies to the original chat, not the plugin's destination.
+        let check_origin = || {
+            let view = lock(&origin.view);
+            if let Some(fence) = &fence { fence.check(self, &view)?; }
+            if !view.authority.route.is_native()
+                || view.authority.route.generation != route_generation.unwrap_or_else(initial_route_generation)
+            {
+                return Err(stale_route(&view));
+            }
+            Ok(())
+        };
+        check_origin()?;
         let kwargs = self.pre_prompt_kwargs(&origin, &origin_summary, peer, text, !attachments.is_empty());
         let workspace = cwd.unwrap_or_else(|| origin.dir.join("workspace"));
         let context = runtime.hook_context(&origin_sid, &workspace, scope_label);
         let config = lock(&origin.config).clone();
         let action = Self::eval_pre_prompt_plugins(&plugins, config, kwargs, context).await;
+        check_origin()?;
         let (session, routing, pending) = Box::pin(
             self.apply_hook_action(origin, &origin_summary, peer, attachments, input, local_native, action),
         )
@@ -544,13 +574,10 @@ impl Shared {
         attachments: &mut [Attachment],
         local_native: bool,
     ) -> Result<(Arc<LiveSession>, Option<receipt::RouteMetadata>, Option<prompt_hooks::PendingRoutedSubmission>), RpcError> {
-        let target = self.session(&target_sid).await?;
-        let target_summary = lock(&target.summary).clone();
-        if !self.member_can_use_target(peer, &target_summary, !attachments.is_empty())
-            || peer.and_then(Peer::grant).is_some_and(|g| !g.sessions.contains(&target_sid))
-        {
-            return Err(RpcError::new(4403, "permission_denied", "Redirected session is no longer permitted"));
-        }
+        let source = lock(&origin.summary).clone();
+        let (target, target_sid, metadata) = self.authorize_redirect_target(
+            &source, peer, !attachments.is_empty(), target_sid, metadata.reason,
+        ).await.ok_or_else(|| RpcError::new(4403, "permission_denied", "Redirected session is no longer permitted"))?;
         copy_attachments(&origin, &target, attachments, local_native)?;
         if let Some(peer) = peer {
             peer.subscribe(&target, &target_sid);

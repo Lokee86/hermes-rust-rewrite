@@ -171,6 +171,7 @@ impl Receipt {
         // `replacement` is the durable marker for that: `priority` is only the scheduling hint and
         // parking clears it, so a resumed replacement still replays under its own identity.
         text_matches && attachments_match && self.unattended == candidate.unattended
+            && self.routing.as_ref().map(|r| &r.from_session_id) == candidate.routing.as_ref().map(|r| &r.from_session_id)
             && self.replacement == candidate.replacement
     }
 
@@ -955,7 +956,7 @@ impl Shared {
         });
         let pre = Box::pin(self.run_pre_prompt_submit(
                 session, peer, &text, &mut attachments, input.as_deref(),
-                queue, interrupt.priority(), local_native, fence, params,
+                queue, interrupt.priority(), local_native, fence, expected_route_generation, params,
             ))
             .await?;
         let session = pre.session;
@@ -1339,14 +1340,7 @@ impl Shared {
             }
             self.require_admission()?;
             interrupt.check_controller(&view, &origin.actor())?;
-            if let Some(fence) = &fence {
-                if fence.instance != self.instance_id {
-                    return Err(RpcError::fenced("owner_changed", "The gateway restarted; reconnect before sending", &view));
-                }
-                if fence.revision != view.revision || fence.generation != view.generation {
-                    return Err(RpcError::fenced("revision_conflict", "Session settings changed; reconnect before sending", &view));
-                }
-            }
+            if let Some(fence) = &fence { fence.check(self, &view)?; }
             if let Some(occurrence) = &candidate.loop_occurrence {
                 if let Some(existing) = view.authority.receipts.iter()
                     .find(|receipt| receipt.loop_occurrence.as_ref() == Some(occurrence))
