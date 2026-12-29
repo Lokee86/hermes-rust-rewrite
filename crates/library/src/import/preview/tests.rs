@@ -852,6 +852,12 @@ fn labs_messaging_integrations_stay_behind_and_say_why() {
             "{}",
             labs.reason
         );
+        assert!(
+            labs.reason
+                .contains("Nothing is restored, enabled or reauthorized for it"),
+            "{}",
+            labs.reason
+        );
     }
     assert_eq!(
         item(&preview, "upstream:secret:TELEGRAM_BOT_TOKEN").disposition,
