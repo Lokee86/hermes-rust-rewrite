@@ -1152,6 +1152,35 @@ mod storage_tests {
         assert_eq!(read_history(&b).unwrap(), other);
         assert!(restore_conversation(&a, json!({"version":3,"turns":[]})).is_err());
     }
+
+    #[test]
+    fn deleting_a_chat_does_not_wait_on_a_reader_that_holds_the_log() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions/a");
+        let mut history = History::default();
+        history.turns.push(Turn { status: Status::Complete, ..running("kept") });
+        create_conversation(&dir, &history).unwrap();
+        let (profile, _) = db::place(&dir);
+        let reader = db::open(&profile).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader.query_row("SELECT count(*) FROM conversations", [], |row| row.get(0)).unwrap();
+        let started = std::time::Instant::now();
+        delete_conversation(&dir).unwrap();
+        let elapsed = started.elapsed();
+        assert!(!has_conversation(&dir).unwrap(), "the delete still lands");
+        reader.execute_batch("COMMIT").unwrap();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "a held log must not stall the delete: {elapsed:?}"
+        );
+        // Keep the connection open so SQLite cannot truncate on last close.
+        let log = profile.join("mercury.db-wal");
+        assert!(fs::metadata(&log).unwrap().len() > 0);
+        db::settle(&reader).unwrap();
+        let timeout: i64 = reader.query_row("PRAGMA busy_timeout", [], |row| row.get(0)).unwrap();
+        assert_eq!(timeout, 15_000, "ordinary writes still wait for other writers");
+        assert_eq!(fs::metadata(&log).map(|meta| meta.len()).unwrap_or(0), 0, "a free log is truncated");
+    }
 }
 
 /// Atomically replace the destination with an already prepared temporary file.
