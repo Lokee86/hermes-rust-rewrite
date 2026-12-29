@@ -67,7 +67,7 @@ pub(super) async fn send(
     let body = json!({
         "msg_type": msg_type,
         "content": content,
-        "uuid": stable_uuid(&attempt),
+        "uuid": stable_uuid(&attempt.delivery_id, attempt.part),
     });
     let result = if let Some(anchor) = attempt
         .reply_anchor
@@ -109,11 +109,16 @@ fn create_body(room: &Room, body: &Value) -> Value {
     body
 }
 
-fn stable_uuid(attempt: &SendAttempt) -> String {
-    format!("{}-{}", attempt.delivery_id, attempt.part)
-        .chars()
-        .take(50)
-        .collect()
+fn stable_uuid(delivery_id: &str, part: u32) -> String {
+    use base64::Engine;
+    let key = format!("{delivery_id}-{part}");
+    // Truncating the gateway ID can erase the part number and coalesce
+    // distinct chunks. Keep short keys intact and bind long ones to both fields.
+    if key.len() <= 50 {
+        return key;
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }
 
 fn delivery_failure(error: ApiError) -> DeliveryResult {
@@ -262,4 +267,67 @@ fn room_value(room: &Room) -> Value {
         value["thread"] = json!(thread);
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn room() -> Room {
+        Room {
+            kind: RoomKind::Group,
+            chat: "chat".into(),
+            thread: Some("thread".into()),
+        }
+    }
+
+    #[test]
+    fn reply_limit_counts_unicode_parts() {
+        let intent = |count| DeliveryIntent {
+            id: "delivery".to_owned(),
+            room: room(),
+            reply_anchor: None,
+            edit_target: None,
+            body: DeliveryBody::Reply(Message::text("界".repeat(count))),
+        };
+        assert!(prepare(&intent(0)).is_err());
+        assert_eq!(prepare(&intent(MAX_TEXT * 128)).unwrap().len(), 128);
+        assert!(prepare(&intent(MAX_TEXT * 128 + 1)).is_err());
+    }
+
+    #[test]
+    fn retry_keys_distinguish_every_part_even_after_a_long_common_prefix() {
+        let short = "a".repeat(48);
+        assert_eq!(stable_uuid(&short, 0), format!("{short}-0"));
+        let long = "a".repeat(64);
+        let first = stable_uuid(&long, 0);
+        assert_eq!(first.len(), 43);
+        assert_eq!(first, stable_uuid(&long, 0));
+        assert_ne!(first, stable_uuid(&long, 1));
+        assert_ne!(first, stable_uuid(&format!("{long}b"), 0));
+    }
+
+    #[test]
+    fn create_adds_the_recipient_without_mutating_the_reply() {
+        let body = json!({"uuid":"delivery-0"});
+        assert_eq!(
+            create_body(&room(), &body),
+            json!({"uuid":"delivery-0","receive_id":"chat"})
+        );
+        assert_eq!(body, json!({"uuid":"delivery-0"}));
+    }
+
+    #[test]
+    fn model_menu_routes_to_the_same_thread() {
+        let buttons = [ModelMenuButton {
+            label: "Choose".into(),
+            args: "model".into(),
+        }];
+        let card = render_model_menu_card("menu", &buttons, &room());
+        let button = &card["elements"][1]["actions"][0];
+        assert_eq!(
+            button["value"],
+            json!({"model_args":"model","room_kind":"group","chat_id":"chat","thread":"thread"})
+        );
+        assert_eq!(button["text"]["content"], "Choose");
+    }
 }

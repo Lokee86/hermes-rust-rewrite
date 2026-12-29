@@ -434,6 +434,7 @@ fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() 
     fs::write(checkout.join("plugin.json"), r#"{"name":"feishu"}"#).unwrap();
     let mut plugin = Installed {
         name: row.name,
+        version: "2.0.1".into(),
         sha: pin.commit.clone(),
         provenance: Some(PluginProvenance::capture(pin, &checkout, &[], None).unwrap()),
         ..Installed::default()
@@ -446,6 +447,10 @@ fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() 
         let status = if enabled { Package::Enabled } else { Package::Disabled };
         assert_eq!(Package::inspect(root, "feishu"), Some(status));
         assert_eq!(Package::inspect(root, "lark"), Some(status));
+        assert_eq!(
+            Package::inspect_with_version(root, "lark"),
+            Some((status, enabled.then(|| plugin.version.clone())))
+        );
         assert_eq!(fs::read(&index).unwrap(), bytes);
     }
     // A trusted first entry cannot resolve conflicting installation records.

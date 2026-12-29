@@ -266,7 +266,7 @@ fn webhook_url(status: &Value, name: &str) -> String {
     format!("http://127.0.0.1:{port}{}", crate::intake::WEBHOOK_PATH)
 }
 
-fn sign(body: &[u8], timestamp: &str, nonce: &str, encrypt_key: &str) -> String {
+pub(super) fn sign(body: &[u8], timestamp: &str, nonce: &str, encrypt_key: &str) -> String {
     let input = format!(
         "{timestamp}{nonce}{encrypt_key}{}",
         String::from_utf8_lossy(body)
@@ -408,7 +408,8 @@ fn settings_require_an_enabled_feishu_package() {
     let settings = json!({"app_id": APP_ID, "domain": "feishu"});
     assert!(crate::configure(root.path(), settings.clone()).is_err());
     install_feishu_package(root.path());
-    assert!(crate::configure(root.path(), settings.clone()).is_ok());
+    let configured = crate::configure(root.path(), settings.clone()).unwrap();
+    assert!(configured.factory.descriptor().capabilities.threads);
     let mut installed: Vec<mercury_engine::plugins::Installed> =
         serde_json::from_slice(&std::fs::read(root.path().join("plugins/installed.json")).unwrap())
             .unwrap();
@@ -452,6 +453,8 @@ async fn feishu_chat_and_card_replay_after_reconnect_keep_one_result() {
     assert_eq!(first.kind, "reply");
     assert_eq!(first.message_id.as_deref(), Some("om_user_1"));
     assert_eq!(first.body["msg_type"], "text");
+    let first_key = first.body["uuid"].as_str().unwrap();
+    assert!(!first_key.is_empty() && first_key.len() <= 50);
     assert!(
         first.body["content"]
             .as_str()
@@ -573,6 +576,21 @@ async fn feishu_webhook_verifies_challenge_token_signature_and_encryption() {
         .await
         .unwrap();
     assert_eq!(challenge.status(), StatusCode::OK);
+    let malformed = client.post(&url).body("{").send().await.unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    for (len, status) in [
+        (1024 * 1024, StatusCode::OK),
+        (1024 * 1024 + 1, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let mut bytes = json!({"type":"url_verification","token":VERIFY_TOKEN,"challenge":"limit"})
+            .to_string()
+            .into_bytes();
+        bytes.resize(len, b' ');
+        assert_eq!(
+            client.post(&url).body(bytes).send().await.unwrap().status(),
+            status
+        );
+    }
     assert_eq!(
         challenge.json::<Value>().await.unwrap()["challenge"],
         "abc123"
@@ -646,4 +664,62 @@ async fn feishu_webhook_verifies_challenge_token_signature_and_encryption() {
             .contains("answer encrypted hello")
     );
     gateway.shutdown().await.unwrap();
+}
+
+#[test]
+fn credentials_are_replaced_only_for_account_or_origin_changes() {
+    let base = json!({"app_id":APP_ID});
+    let settings: crate::Settings = serde_json::from_value(base.clone()).unwrap();
+    assert_eq!(settings.domain, "feishu");
+    assert_eq!(settings.webhook_port, 8765);
+    for (origin, valid) in [
+        ("http://localhost:8910/", true),
+        ("http://external.test:8910/", false),
+        ("http://127.0.0.1:8910/path", false),
+    ] {
+        let mut fixture = settings.clone();
+        fixture.api_origin = Some(origin.into());
+        assert_eq!(fixture.origin().is_ok(), valid);
+    }
+    assert_eq!(
+        settings.origin().unwrap().as_str(),
+        "https://open.feishu.cn/"
+    );
+    assert!(!crate::replace_credential(&base, &base));
+    for key in ["app_id", "api_origin", "domain", "webhook_port"] {
+        let mut changed = base.clone();
+        changed[key] = json!("other");
+        assert_eq!(
+            crate::replace_credential(&base, &changed),
+            key != "webhook_port"
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_send_has_a_receipt_before_the_transport_is_ready() {
+    use mercury_gateway_core::messaging::Adapter;
+    let fixture = Fixture::start().await;
+    let settings: crate::Settings =
+        serde_json::from_value(json!({"app_id": APP_ID, "api_origin":fixture.origin})).unwrap();
+    let api = crate::Api::new(settings.origin().unwrap(), APP_ID.into(), APP_SECRET.into());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let token = api.tenant_token(&cancel).await.unwrap();
+    let id = api
+        .send_message(&token, &json!({"receive_id": CHAT}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(id, "om_sent_1");
+    assert_eq!(fixture.sends()[0].body["receive_id"], CHAT);
+    let adapter = crate::Feishu(Arc::new(crate::Connection {
+        api,
+        settings,
+        bot_open_id: None,
+        tenant_key: None,
+        status: Arc::new(Mutex::new(Value::Null)),
+    }));
+    assert!(!adapter.initial_transport_ready());
+    let verified = adapter.verified_installation().unwrap();
+    assert_eq!(verified.installation, APP_ID);
+    assert!(verified.origin.is_none());
 }

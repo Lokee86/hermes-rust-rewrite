@@ -94,7 +94,7 @@ async fn webhook(
         Ok(value) => value,
         Err(_) => return bad_request("invalid json"),
     };
-    if state.settings.verification_token.is_none() && state.settings.encrypt_key.is_none() {
+    if !verification_configured(&state.settings) {
         return unauthorized("webhook verification is not configured");
     }
     if outer.get("type").and_then(Value::as_str) == Some("url_verification") {
@@ -139,6 +139,10 @@ async fn webhook(
         Err(GatewayError::Invalid | GatewayError::Unsupported) => bad_request("invalid event"),
         Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "gateway unavailable").into_response(),
     }
+}
+
+fn verification_configured(settings: &Settings) -> bool {
+    settings.verification_token.is_some() || settings.encrypt_key.is_some()
 }
 
 fn challenge_response(payload: &Value, settings: &Settings) -> Response {
@@ -216,20 +220,24 @@ fn verify_signature(headers: &HeaderMap, body: &[u8], encrypt_key: &str) -> bool
     constant_time_eq(signature.as_bytes(), computed.as_bytes()) && timestamp_fresh(timestamp)
 }
 
+fn timestamp_seconds(raw: i64) -> i64 {
+    if raw > 10_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    }
+}
+
 fn timestamp_fresh(timestamp: &str) -> bool {
     let Ok(raw) = timestamp.parse::<i64>() else {
         return false;
     };
-    let seconds = if raw > 10_000_000_000 {
-        raw / 1000
-    } else {
-        raw
-    };
+    let seconds = timestamp_seconds(raw);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or_default();
-    (now - seconds).abs() <= MAX_CLOCK_SKEW_SECONDS
+    now.abs_diff(seconds) <= MAX_CLOCK_SKEW_SECONDS as u64
 }
 
 fn decrypt_body(body: &[u8], encrypt_key: &str) -> Result<Value, ()> {
@@ -445,4 +453,120 @@ fn extract_post_text(content: &str) -> Option<String> {
         }
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_needs_a_nonce_even_when_the_digest_matches() {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-lark-request-timestamp", timestamp.parse().unwrap());
+        for nonce in ["", "nonce"] {
+            let signature = crate::tests::sign(b"{}", &timestamp, nonce, "key");
+            headers.insert("x-lark-request-nonce", nonce.parse().unwrap());
+            headers.insert("x-lark-signature", signature.parse().unwrap());
+            assert_eq!(verify_signature(&headers, b"{}", "key"), !nonce.is_empty());
+        }
+        for len in [0, 1, 16, 31] {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(vec![1; len]);
+            assert!(
+                decrypt_body(json!({"encrypt":encoded}).to_string().as_bytes(), "key").is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn timestamps_accept_seconds_and_millis_but_reject_outliers() {
+        assert_eq!(timestamp_seconds(10_000_000_000), 10_000_000_000);
+        assert_eq!(timestamp_seconds(10_000_000_001), 10_000_000);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        assert!(timestamp_fresh(&now.as_secs().to_string()));
+        assert!(timestamp_fresh(&now.as_millis().to_string()));
+        for stale in ["oops", "0", "-9223372036854775808"] {
+            assert!(!timestamp_fresh(stale));
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_requires_a_verifier_and_acknowledges_the_event_type() {
+        let mut settings: Settings = serde_json::from_value(json!({"app_id":"app"})).unwrap();
+        assert!(!verification_configured(&settings));
+        settings.verification_token = Some("token".into());
+        assert!(verification_configured(&settings));
+        settings.verification_token = None;
+        settings.encrypt_key = Some("key".into());
+        assert!(verification_configured(&settings));
+        for (kind, expected) in [
+            (
+                "card.action.trigger",
+                json!({"toast":{"type":"info","content":"Received"}}),
+            ),
+            ("im.message.receive_v1", json!({"code":0,"msg":"ok"})),
+        ] {
+            let body = axum::body::to_bytes(ok_response(kind).into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn localized_posts_keep_thread_and_require_bot_mention_in_groups() {
+        let mut data = json!({"header":{"event_type":"im.message.receive_v1"},"event":{
+            "sender":{"sender_id":{"user_id":"author"}},
+            "message":{"chat_id":"chat","message_id":"msg","thread_id":"thread","message_type":"post",
+                "content":json!({"zh_cn":{"title":"Title","content":[[
+                    {"tag":"text","text":"Hi "},{"tag":"at","user_name":"Mercury"},{"tag":"a","text":"!"}
+                ]]}}).to_string(),
+                "mentions":[{"id":{"open_id":"bot"}}]}
+        }});
+        let event = parse_event(&data, Some("bot")).unwrap();
+        assert!(event.mentioned);
+        assert_eq!(event.room.thread.as_deref(), Some("thread"));
+        let InboundBody::Message(message) = event.body else {
+            panic!()
+        };
+        assert_eq!(message.text, "Title\nHi @Mercury!");
+        assert!(!parse_event(&data, Some("other")).unwrap().mentioned);
+        data["event"]["message"]["chat_type"] = json!("p2p");
+        assert!(parse_event(&data, None).unwrap().mentioned);
+    }
+
+    #[test]
+    fn card_responses_preserve_scope_and_thread() {
+        let mut data = json!({"header":{"event_type":"card.action.trigger"},"event":{
+            "token":"event","operator":{"open_id":"user"},
+            "action":{"value":{"action_id":"a","response":"approve_persistent","thread":"t","chat_id":"c","message_id":"m"}}
+        }});
+        let event = parse_event(&data, None).unwrap();
+        assert_eq!(event.room.thread.as_deref(), Some("t"));
+        assert_eq!(event.reply_anchor.as_deref(), Some("m"));
+        assert!(matches!(
+            event.body,
+            InboundBody::Control(Control::Respond {
+                response: PromptResponse::ApprovePersistently,
+                ..
+            })
+        ));
+        for (name, expected) in [
+            ("approve_session", PromptResponse::ApproveForSession),
+            ("deny", PromptResponse::Deny),
+        ] {
+            data["event"]["action"]["value"]["response"] = json!(name);
+            let event = parse_event(&data, None).unwrap();
+            assert_eq!(event.id, "event");
+            assert!(
+                matches!(event.body,InboundBody::Control(Control::Respond{response,..}) if response==expected)
+            );
+        }
+        data["event"]["action"]["value"]["response"] = json!("unknown");
+        assert!(parse_event(&data, None).is_none());
+    }
 }
