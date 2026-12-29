@@ -642,6 +642,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn packed_counts_and_unicode_labels_fit_exact_cell_boundaries() {
+        assert_eq!(short("界", 0), "");
+        assert_eq!(short("界", 1), "…");
+        assert_eq!(short("界", 2), "界");
+        assert_eq!(short("a\nb\rc", 3), "abc");
+        assert_eq!(packed(&[], 0), "");
+        let names = ["one".into(), "two".into(), "a long name".into()];
+        assert_eq!(packed(&names, 2), "+3");
+        assert_eq!(packed(&names, 7), "+3 more");
+        assert_eq!(packed(&names, 11), "+3 more");
+        assert_eq!(packed(&names, 12), "one, +2 more");
+        assert_eq!(packed(&names, 17), "one, two, +1 more");
+        assert_eq!(packed(&names, 21), "one, two, a long name");
+        assert_eq!(packed(&names[2..], 3), "a …");
+    }
+
+    #[test]
     fn names_are_whole_and_the_remainder_is_counted() {
         let names = vec!["apple".to_owned(), "browser".into(), "report".into()];
         assert_eq!(packed(&names, 14), "apple, +2 more");

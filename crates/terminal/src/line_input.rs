@@ -742,15 +742,28 @@ impl Editor {
     }
 
     fn viewport(&self, width: usize) -> (String, usize) {
-        let mut start = 0;
-        while UnicodeWidthStr::width(visible(&self.text[start..self.cursor]).as_str()) > width {
-            start += self.text[start..]
-                .graphemes(true)
-                .next()
-                .map_or(0, str::len);
+        // Inserting a base before a combining mark can leave the cursor
+        // inside a grapheme. Only walk the prefix, never past that cursor.
+        let left = visible(&self.text[..self.cursor]);
+        let mut start = left.len();
+        let mut cursor = 0;
+        for (index, part) in left.grapheme_indices(true).rev() {
+            let cells = part.width();
+            if cursor + cells > width {
+                break;
+            }
+            cursor += cells;
+            start = index;
         }
-        let cursor = UnicodeWidthStr::width(visible(&self.text[start..self.cursor]).as_str());
-        (clip(&visible(&self.text[start..]), width), cursor)
+        let draft = visible(&self.text);
+        // If the first hidden cluster crosses the cursor, hide its marks too.
+        if start > 0 && start == left.len() {
+            start = draft
+                .grapheme_indices(true)
+                .find(|(i, _)| *i >= start)
+                .map_or(draft.len(), |(i, _)| i);
+        }
+        (clip(&draft[start..], width), cursor)
     }
 }
 
@@ -808,6 +821,117 @@ mod tests {
     use super::*;
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn resize_after_inserting_before_a_combining_mark_keeps_the_cursor_in_bounds() {
+        let mut editor = Editor::default();
+        editor.insert("\u{301}b");
+        editor.key(key(KeyCode::Home));
+        editor.insert("界");
+        assert_eq!(editor.viewport(1), ("b".into(), 0));
+        assert_eq!(editor.viewport(3), ("界\u{301}b".into(), 2));
+    }
+
+    #[test]
+    fn word_shortcuts_kill_yank_and_navigate_utf8() {
+        use KeyCode::*;
+        let mut editor = Editor::default();
+        editor.insert("one  界面 three");
+        let alt = |code| KeyEvent::new(code, KeyModifiers::ALT);
+        let ctrl = |code| KeyEvent::new(code, KeyModifiers::CONTROL);
+        editor.key(ctrl(Left));
+        assert_eq!(editor.cursor, "one  界面 ".len());
+        editor.key(alt(Char('b')));
+        assert_eq!(editor.cursor, 5);
+        editor.key(alt(Left));
+        assert_eq!(editor.cursor, 0);
+        editor.key(ctrl(Right));
+        assert_eq!(editor.cursor, 3);
+        editor.key(alt(Char('d')));
+        assert_eq!(editor.text, "one three");
+        assert_eq!(editor.cursor, 3);
+        assert_eq!(editor.killed, "  界面");
+        editor.key(ctrl(Char('y')));
+        editor.key(alt(Right));
+        assert_eq!(editor.cursor, editor.text.len());
+        editor.key(alt(Backspace));
+        assert_eq!(editor.text, "one  界面 ");
+        assert_eq!(editor.killed, "three");
+        editor.key(ctrl(Char('w')));
+        assert_eq!(editor.text, "one  ");
+        assert_eq!(editor.killed, "界面 ");
+        editor.key(ctrl(Home));
+        editor.key(alt(Char('f')));
+        assert_eq!(editor.cursor, 3);
+        editor.key(ctrl(End));
+        assert_eq!(editor.cursor, 5);
+        assert!(matches!(editor.key(ctrl(Char('l'))), Action::Clear));
+        assert!(matches!(editor.key(ctrl(Char('q'))), Action::Quit));
+    }
+
+    #[test]
+    fn editing_shortcuts_respect_cluster_boundaries_and_completion_state() {
+        use KeyCode::*;
+        let mut editor = Editor::default();
+        editor.insert("1e\u{301}2");
+        editor.control(Char('a'));
+        editor.control(Char('f'));
+        assert_eq!(editor.cursor, 1);
+        editor.control(Char('d'));
+        assert_eq!(editor.text, "12");
+        editor.control(Char('e'));
+        editor.control(Char('b'));
+        editor.control(Char('h'));
+        assert_eq!((&*editor.text, editor.cursor), ("2", 0));
+        editor.key(key(Delete));
+        assert!(editor.text.is_empty());
+        editor.commands = vec!["/foo".into(), "/fox".into(), "/fly".into()];
+        editor.insert("/f");
+        editor.key(key(Tab));
+        assert_eq!(editor.text, "/foo");
+        editor.key(key(BackTab));
+        assert_eq!(editor.text, "/fly");
+        editor.key(key(Tab));
+        assert_eq!(editor.text, "/foo");
+        editor.key(key(Left));
+        editor.key(key(Tab));
+        assert_eq!(editor.text, "/foo");
+        assert!(editor.completion.is_none());
+        editor.key(key(Esc));
+        assert!(editor.text.is_empty());
+        editor.insert("/foo arg");
+        editor.key(key(Esc));
+        assert_eq!(editor.text, "/foo arg");
+        assert!(editor.hints(24).is_none());
+    }
+
+    #[test]
+    fn history_and_paste_limits_preserve_the_last_complete_entry() {
+        let mut editor = Editor::default();
+        editor.insert(&"x".repeat(LIMIT - 2));
+        editor.insert("a界");
+        assert_eq!(editor.text.len(), LIMIT - 1);
+        assert!(editor.text.ends_with('a'));
+        editor.insert("b");
+        assert_eq!(editor.cursor, LIMIT);
+        editor.submit();
+        for n in 0..HISTORY_LIMIT {
+            editor.insert(&n.to_string());
+            editor.submit();
+        }
+        assert_eq!(editor.history.len(), HISTORY_LIMIT);
+        assert_eq!(editor.history[0], "0");
+        editor.insert(&(HISTORY_LIMIT - 1).to_string());
+        editor.submit();
+        editor.insert("  ");
+        editor.submit();
+        assert_eq!(editor.history[0], "0");
+        editor.insert("draft");
+        editor.control(KeyCode::Char('p'));
+        assert_eq!(editor.text, (HISTORY_LIMIT - 1).to_string());
+        editor.control(KeyCode::Char('n'));
+        assert_eq!(editor.text, "draft");
     }
 
     #[test]

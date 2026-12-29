@@ -247,6 +247,59 @@ pub(super) fn choose(title: &str, items: &[Item<'_>], initial: usize) -> Result<
 mod tests {
     use super::*;
     #[test]
+    fn page_navigation_and_filtering_keep_the_original_selection_index() {
+        use KeyCode::*;
+        let mut items = [("Gateway", "", "gateway"); 20];
+        items[8] = ("Alpha", "Key detected", "custom");
+        let mut menu = super::Menu::new("Provider", &items, 0);
+        for (code, index) in [
+            (PageDown, 8),
+            (PageDown, 16),
+            (PageDown, 19),
+            (PageUp, 11),
+            (Home, 0),
+            (PageUp, 0),
+            (End, 19),
+            (Down, 0),
+            (Up, 19),
+        ] {
+            assert_eq!(menu.key(code), None);
+            assert_eq!(menu.key(Enter), Some(index));
+        }
+        menu.key(Char('9'));
+        assert_eq!(menu.key(Enter), Some(8));
+        assert_eq!(menu.lines(60, 4).len(), 3);
+        assert!(menu.lines(60, 4).last().unwrap().contains("number"));
+        assert!(!menu.lines(59, 4).last().unwrap().contains("number"));
+        menu.key(Backspace);
+        for c in "AlPhA".chars() {
+            menu.key(Char(c));
+        }
+        assert_eq!(menu.key(Enter), Some(8));
+        menu.key(Char('z'));
+        assert_eq!(menu.key(Enter), None);
+        assert!(menu.lines(48, 4)[1].contains("No matches"));
+        menu.key(Char('\n'));
+        assert_eq!(menu.query, "AlPhAz");
+        for _ in 0..50 {
+            menu.key(Char('a'));
+        }
+        assert_eq!(menu.query.len(), 48);
+    }
+
+    #[test]
+    fn key_detection_is_visible_only_when_the_row_has_space() {
+        let items = [("Alpha", "Key detected", "id"), ("Other", "", "other")];
+        let menu = Menu::new("Title", &items, 0);
+        assert_eq!(menu.item_text(0, true, 31), "❯  1 Alpha");
+        assert_eq!(menu.item_text(0, true, 32), "❯  1 Alpha · Key set");
+        assert!(menu.item_text(0, true, 45).ends_with("Key set"));
+        assert!(menu.item_text(0, true, 46).ends_with("Key detected"));
+        assert_eq!(menu.item_text(1, false, 46), "     2  Other");
+        assert_eq!(menu.lines(32, 3).len(), 1);
+    }
+
+    #[test]
     fn move_filter_and_enter_require_a_real_match() {
         let items = [
             ("Gateway", "", ""),
