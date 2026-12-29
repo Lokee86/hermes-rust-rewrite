@@ -2420,7 +2420,7 @@ async fn a_legacy_peer_cannot_admit_an_interrupt() {
         .await;
     native.event("message.delta").await;
 
-    // A legacy connection is not offered native queueing, and may not stop a turn either.
+    // A legacy connection may queue, but may not stop a turn.
     let mut legacy = Client::legacy(&gateway).await;
     let refused = legacy
         .call(
@@ -2448,6 +2448,67 @@ async fn a_legacy_peer_cannot_admit_an_interrupt() {
     assert_eq!(admitted["status"], "queued", "{admitted}");
     legacy.socket.close(None).await.unwrap();
     native.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_queued_submission_starts_when_idle_and_waits_behind_a_busy_turn() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut legacy = Client::legacy(&gateway).await;
+    let sid = legacy
+        .ok("session.create", json!({"title":"Legacy queue"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let idle = legacy
+        .ok("prompt.submit", json!({"session_id":sid,"text":"hello","queued":true}))
+        .await;
+    assert_eq!(idle["status"], "streaming", "{idle}");
+    let idle_admission = idle["admission_id"].as_str().unwrap().to_owned();
+    let complete = legacy.event("message.complete").await;
+    assert_eq!(complete["payload"]["status"], "complete", "{complete}");
+    assert_eq!(complete["admission_id"], idle_admission.as_str(), "{complete}");
+
+    provider.observation_review.hold_next_reply.store(true, Ordering::Release);
+    let head = legacy
+        .ok("prompt.submit", json!({
+            "session_id":sid,"submission_id":"legacy-busy-head","text":"hello","queued":true
+        }))
+        .await;
+    assert_eq!(head["status"], "streaming", "{head}");
+    let queued = legacy
+        .ok("prompt.submit", json!({
+            "session_id":sid,"submission_id":"legacy-busy-queued","text":"hello","queued":true
+        }))
+        .await;
+    assert_eq!(queued["status"], "queued", "{queued}");
+    assert!(queued["admission_id"].is_string(), "{queued}");
+    assert_ne!(queued["admission_id"], head["admission_id"]);
+
+    let busy = legacy
+        .call("prompt.submit", json!({
+            "session_id":sid,"submission_id":"legacy-busy-refused","text":"hello"
+        }))
+        .await;
+    assert_eq!(busy["error"]["data"]["reason"], "session_busy", "{busy}");
+    assert_eq!(
+        legacy.ok("session.status", json!({"session_id":sid})).await["output"],
+        "Running"
+    );
+
+    provider.observation_review.finish.notify_one();
+    let first = legacy.event("message.complete").await;
+    assert_eq!(first["payload"]["status"], "complete", "{first}");
+    assert_eq!(first["admission_id"], head["admission_id"], "{first}");
+    let second = legacy.event("message.complete").await;
+    assert_eq!(second["payload"]["status"], "complete", "{second}");
+    assert_eq!(second["admission_id"], queued["admission_id"], "{second}");
+
+    legacy.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
 

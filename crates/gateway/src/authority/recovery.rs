@@ -306,7 +306,12 @@ pub(super) fn finish_submit_reply(canonical: bool, receipt: Value) -> RpcResult 
     if canonical {
         Ok(receipt)
     } else {
-        Ok(json!({"status": "streaming", "admission_id": receipt["admission_id"]}))
+        let status = if matches!(receipt["status"].as_str(), Some("queued" | "parked")) {
+            "queued"
+        } else {
+            "streaming"
+        };
+        Ok(json!({"status": status, "admission_id": receipt["admission_id"]}))
     }
 }
 
