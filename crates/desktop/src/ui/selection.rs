@@ -152,29 +152,30 @@ impl Selection {
         Some(result)
     }
 
-    fn highlight(&self, renderer: &mut Renderer, origin: Point, clip: Rectangle, color: Color) {
-        let Some((start, end)) = self.range() else {
-            return;
-        };
-        for run in self.paragraph.buffer().layout_runs() {
-            if let Some((x, width)) = run.highlight(start, end) {
-                let rect = Rectangle {
-                    x: origin.x + x,
-                    y: origin.y + run.line_top,
-                    width,
-                    height: run.line_height,
-                };
-                if let Some(bounds) = rect.intersection(&clip) {
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds,
-                            ..Default::default()
-                        },
-                        color,
-                    );
-                }
-            }
-        }
+    fn highlights(
+        &self,
+        origin: Point,
+        clip: Rectangle,
+    ) -> impl Iterator<Item = renderer::Quad> + '_ {
+        self.range().into_iter().flat_map(move |(start, end)| {
+            self.paragraph
+                .buffer()
+                .layout_runs()
+                .filter_map(move |run| {
+                    let (x, width) = run.highlight(start, end)?;
+                    let bounds = Rectangle {
+                        x: origin.x + x,
+                        y: origin.y + run.line_top,
+                        width,
+                        height: run.line_height,
+                    }
+                    .intersection(&clip)?;
+                    Some(renderer::Quad {
+                        bounds,
+                        ..Default::default()
+                    })
+                })
+        })
     }
 }
 
@@ -383,15 +384,13 @@ impl Widget<Action, Theme, Renderer> for Selectable<'_> {
         if let Some(active) = &tree.state.downcast_ref::<State>().selection
             && let Some(clip) = layout.bounds().intersection(viewport)
         {
-            active.highlight(
-                renderer,
-                layout.position(),
-                clip,
-                Color {
-                    a: 0.32,
-                    ..theme.palette().primary
-                },
-            );
+            let color = Color {
+                a: 0.32,
+                ..theme.palette().primary
+            };
+            for quad in active.highlights(layout.position(), clip) {
+                renderer.fill_quad(quad, color);
+            }
         }
     }
     fn mouse_interaction(
@@ -428,25 +427,29 @@ mod tests {
         },
     };
 
-    fn copy_key() -> Event {
+    fn test_renderer() -> Renderer {
+        iced::futures::executor::block_on(Renderer::new(
+            crate::appearance::UI_FONT,
+            14.into(),
+            Some("tiny-skia"),
+        ))
+        .unwrap()
+    }
+
+    fn key_event(key: &str, modifiers: Modifiers) -> Event {
         Event::Keyboard(keyboard::Event::KeyPressed {
-            key: Key::Character("c".into()),
-            modified_key: Key::Character("c".into()),
+            key: Key::Character(key.into()),
+            modified_key: Key::Character(key.into()),
             physical_key: Physical::Code(Code::KeyC),
             location: Location::Standard,
-            modifiers: Modifiers::COMMAND,
+            modifiers,
             text: None,
             repeat: false,
         })
     }
 
     fn exercise(content: Element<'static, Action>, reverse: bool) -> Vec<Action> {
-        let mut renderer = iced::futures::executor::block_on(Renderer::new(
-            crate::appearance::UI_FONT,
-            14.into(),
-            Some("tiny-skia"),
-        ))
-        .unwrap();
+        let mut renderer = test_renderer();
         let mut ui = iced_runtime::UserInterface::build(
             content,
             Size::new(640.0, 220.0),
@@ -479,12 +482,16 @@ mod tests {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             b,
         );
-        send(copy_key(), b);
+        send(key_event("x", Modifiers::COMMAND), b);
+        send(key_event("c", Modifiers::empty()), b);
+        send(key_event("c", Modifiers::COMMAND | Modifiers::SHIFT), b);
+        send(key_event("c", Modifiers::COMMAND | Modifiers::ALT), b);
+        send(key_event("c", Modifiers::COMMAND), b);
         send(
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             Point::new(550.0, 90.0),
         );
-        send(copy_key(), b);
+        send(key_event("c", Modifiers::COMMAND), b);
         messages
     }
 
@@ -525,7 +532,199 @@ mod tests {
             held: false,
         };
         assert_eq!(selection.selected().as_deref(), Some("αβ\n🙂"));
+        let clip = Rectangle::with_size(Size::new(480.0, 250.0));
+        let origin = Point::new(30.0, 20.0);
+        let local: Vec<_> = selection
+            .highlights(Point::ORIGIN, clip)
+            .map(|quad| quad.bounds)
+            .collect();
+        let shifted: Vec<_> = selection
+            .highlights(origin, clip)
+            .map(|quad| quad.bounds)
+            .collect();
+        assert_eq!(local.len(), 2);
+        assert!(local[0].x > 0.0 && local[1].y > 0.0);
+        assert_eq!(shifted.len(), 2);
+        for (rect, moved) in local.iter().zip(&shifted) {
+            assert_eq!(moved.x, rect.x + origin.x);
+            assert_eq!(moved.y, rect.y + origin.y);
+        }
+        let sliver = Rectangle {
+            width: 1.0,
+            height: 1.0,
+            ..shifted[0]
+        };
+        assert_eq!(
+            selection
+                .highlights(origin, sliver)
+                .map(|quad| quad.bounds)
+                .collect::<Vec<_>>(),
+            [sliver]
+        );
         selection.end = selection.start;
         assert!(selection.selected().is_none());
+        assert!(selection.highlights(origin, clip).next().is_none());
+    }
+
+    #[test]
+    fn text_cursor_only_over_plain_text_and_links_keep_their_pointer() {
+        use iced_runtime::user_interface::State::Updated;
+        let mut renderer = test_renderer();
+        let link = Span::new("click").link("https://example.org");
+        for (element, expected) in [
+            (plain(widget::text("click")), mouse::Interaction::Text),
+            (
+                rich(vec![link].into(), 16.into(), None),
+                mouse::Interaction::Pointer,
+            ),
+        ] {
+            let mut ui = iced_runtime::UserInterface::build(
+                element,
+                Size::new(640.0, 220.0),
+                Default::default(),
+                &mut renderer,
+            );
+            for (position, want) in [
+                (Point::new(5.0, 6.0), expected),
+                (Point::new(550.0, 90.0), mouse::Interaction::None),
+            ] {
+                let (state, _) = ui.update(
+                    &[Event::Mouse(mouse::Event::CursorMoved { position })],
+                    mouse::Cursor::Available(position),
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut Vec::new(),
+                );
+                let Updated {
+                    mouse_interaction, ..
+                } = state
+                else {
+                    panic!("unexpected rebuild")
+                };
+                assert_eq!(mouse_interaction, want);
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_keeps_heading_offsets_and_code_line_breaks() {
+        let renderer = test_renderer();
+        let mut settings = markdown::Settings::with_text_size(16, Theme::Light);
+        settings.code_size = 16.into();
+        let mut blocks = markdown::parse("# Title\n\n~~~\none\ntwo\n~~~\n");
+        let Some(markdown::Item::Heading(level, title)) = blocks.next() else {
+            panic!("heading")
+        };
+        let Some(markdown::Item::CodeBlock { lines, .. }) = blocks.next() else {
+            panic!("code")
+        };
+        let layout = |mut element: Element<'_, Action>| {
+            let mut tree = Tree::new(&element);
+            element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(640.0, 220.0)),
+            )
+        };
+        for (index, offset) in [(0, 0.0), (1, 8.0)] {
+            let node = layout(heading(settings, &level, &title, index));
+            assert_eq!(node.children()[0].bounds().y, offset);
+        }
+        assert_eq!(lines.len(), 2);
+        let both = layout(code(settings, &lines));
+        let one = layout(code(settings, &lines[..1]));
+        assert_eq!(both.children()[0].bounds().x, 4.0);
+        assert_eq!(both.children()[0].bounds().y, 4.0);
+        let height = layout(rich(
+            vec![Span::new("one")].into(),
+            settings.code_size,
+            Some(settings.style.code_block_font),
+        ))
+        .bounds()
+        .height;
+        assert!((one.bounds().height - 40.0 - height).abs() < 0.01);
+        assert!((both.bounds().height - one.bounds().height - height).abs() < 0.01);
+    }
+
+    #[test]
+    fn drawing_a_selection_changes_only_the_dragged_region_and_blur_clears_it() {
+        let mut renderer = test_renderer();
+        let mut ui = iced_runtime::UserInterface::build(
+            plain(
+                widget::text("copy only the first part")
+                    .font(Font::MONOSPACE)
+                    .size(16),
+            ),
+            Size::new(320.0, 48.0),
+            Default::default(),
+            &mut renderer,
+        );
+        let mut frame = |events: &[Event], point| {
+            let _ = ui.update(
+                events,
+                mouse::Cursor::Available(point),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            ui.draw(
+                &mut renderer,
+                &Theme::Light,
+                &renderer::Style::default(),
+                mouse::Cursor::Unavailable,
+            );
+            renderer.screenshot(Size::new(320, 48), 1.0, Color::WHITE)
+        };
+        let left = Point::new(1.0, 6.0);
+        let right = Point::new(43.0, 6.0);
+        let before = frame(&[], left);
+        assert!(before.chunks_exact(4).any(|pixel| pixel != [255; 4]));
+        frame(
+            &[Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left,
+            ))],
+            left,
+        );
+        let after = frame(
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: right }),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            right,
+        );
+        assert!(before != after);
+        // The translucent selection must leave the glyphs readable.
+        let selected = after
+            .chunks_exact(320 * 4)
+            .take(18)
+            .flat_map(|row| row[..25 * 4].chunks_exact(4));
+        assert!(selected.clone().any(|pixel| pixel[0] < 160));
+        assert!(
+            selected
+                .clone()
+                .any(|pixel| pixel[0] > 160 && pixel[0] < 255)
+        );
+        for (a, b) in before
+            .chunks_exact(320 * 4)
+            .zip(after.chunks_exact(320 * 4))
+        {
+            assert!(a[64 * 4..] == b[64 * 4..]);
+        }
+        assert!(frame(&[Event::Window(iced::window::Event::Unfocused)], right) == before);
+    }
+
+    #[test]
+    fn reusing_a_row_replaces_plain_text_state_with_link_state() {
+        let plain = plain(widget::text("before"));
+        let rich = rich(
+            vec![Span::new("after").link("https://example.org")].into(),
+            16.into(),
+            None,
+        );
+        let mut tree = Tree::new(&plain);
+        let old = tree.children[0].tag;
+        tree.diff(&rich);
+        assert!(tree.children[0].tag != old);
+        assert!(tree.children[0].tag == Tree::new(&rich).children[0].tag);
     }
 }
