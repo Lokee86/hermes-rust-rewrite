@@ -5496,6 +5496,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tempfile",
+ "tungstenite 0.30.0",
 ]
 
 [[package]]

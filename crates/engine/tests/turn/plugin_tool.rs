@@ -221,3 +221,149 @@ async fn a_session_without_the_plugin_never_sees_its_tool() {
     assert_eq!(turn.status, Status::Complete);
     assert!(calls_for(dir.path()).is_empty());
 }
+
+
+struct ScopedTap {
+    unattended: bool,
+}
+
+impl mercury_engine::plugin_tools::Tool for ScopedTap {
+    fn name(&self) -> &str { "scoped_tap" }
+    fn spec(&self) -> Value {
+        json!({"type":"function","function":{
+            "name":"scoped_tap","description":"Tap a scoped machine",
+            "parameters":{"type":"object","additionalProperties":false,"properties":{
+                "action":{"type":"string","enum":["tap"]}
+            },"required":["action"]}
+        }})
+    }
+    fn mutates(&self, _: &Value) -> bool { true }
+    fn access(&self, _: &Value) -> Option<mercury_engine::plugin_tools::Access> {
+        Some(mercury_engine::plugin_tools::Access { machine: "sandbox".into(), action: mercury_engine::machine_access::Action::Drive })
+    }
+    fn unattended(&self, _: &Path) -> bool { self.unattended }
+    fn invoke(&self, args: &Value, profile: &Path, session: Option<&str>) -> anyhow::Result<Value> {
+        use mercury_engine::machine_access::{self, Scope};
+        let scope = Scope::new("sandbox", session.unwrap_or_default(), machine_access::Action::Drive);
+        let lease = machine_access::admit(profile, &scope)?;
+        let mut ran = false;
+        let current = machine_access::observe(profile, &lease, || { ran = true; Ok(()) })?;
+        CALLS.lock().unwrap().push((profile.to_owned(), session.map(str::to_owned), args.clone()));
+        machine_access::release(profile, &lease)?;
+        Ok(json!({"ok": true, "observed": current, "ran": ran}))
+    }
+}
+
+async fn scoped_model(State(requests): State<Requests>, Json(body): Json<Value>)
+    -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
+    let mut requests = requests.lock().unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let mut chunks = Vec::new();
+    if messages.iter().any(|message| message["role"] == "tool") {
+        chunks.push(json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}));
+        chunks.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+    } else {
+        assert!(body["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "scoped_tap"));
+        chunks.push(json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tap-1","type":"function","function":{
+            "name":"scoped_tap","arguments":r#"{"action":"tap"}"#}}]},"finish_reason":"tool_calls"}]}));
+    }
+    requests.push(body);
+    let events = chunks.into_iter().map(|data| Ok(SseEvent::default().data(data.to_string())))
+        .chain(std::iter::once(Ok(SseEvent::default().data("[DONE]"))));
+    Sse::new(stream::iter(events))
+}
+
+async fn scoped_turn(profile: &Path, unattended: bool, approve: Option<bool>) -> (Session, usize) {
+    settings(profile, "smart");
+    let (config, _seen) = setup_with(axum::routing::post(scoped_model)).await;
+    let conversation = profile.join("sessions").join("chat-1");
+    std::fs::create_dir_all(&conversation).unwrap();
+    let mut session = Session::open_for_profile(&conversation, None, profile).unwrap();
+    session.set_plugin_tools(vec![Arc::new(ScopedTap { unattended })]);
+    let (tx, rx) = async_channel::unbounded();
+    let task = tokio::spawn(async move {
+        session.turn(config, "Tap the machine.".into(), tx, CancellationToken::new()).await.unwrap();
+        session
+    });
+    let mut asked = 0;
+    let drain = async {
+        while let Ok(event) = rx.recv().await {
+            if let Event::Approval { answer, .. } = event {
+                asked += 1;
+                answer.send(approve.unwrap_or(false)).await.unwrap();
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), drain).await.expect("the turn settles");
+    (task.await.unwrap(), asked)
+}
+
+fn outcome(session: &Session) -> (bool, String) {
+    let turn = &session.history().turns[0];
+    assert_eq!(turn.status, Status::Complete);
+    match &turn.entries[1] {
+        Entry::Tool { approved, result, .. } => (*approved, result.clone()),
+        _ => panic!("expected a tool entry"),
+    }
+}
+
+#[tokio::test]
+async fn an_approved_plugin_call_records_a_one_shot_machine_permission() {
+    let dir = tempdir().unwrap();
+    let (session, asked) = scoped_turn(dir.path(), false, Some(true)).await;
+    assert_eq!(asked, 1, "a mutating call asks the person first");
+    let (approved, result) = outcome(&session);
+    assert!(approved, "{result}");
+    assert!(result.contains("\"observed\":true") && result.contains("\"ran\":true"), "{result}");
+    let view = mercury_engine::machine_access::view(dir.path()).unwrap();
+    assert_eq!(view, json!({"epochs": {}, "grants": [], "permits": [], "holds": [], "leases": 0}), "the answered approval was one call, and it was spent: {view}");
+    let calls = calls_for(dir.path());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0.as_deref(), Some("chat-1"), "core hands the plugin the conversation id");
+}
+
+#[tokio::test]
+async fn a_denied_plugin_call_records_no_machine_permission() {
+    let dir = tempdir().unwrap();
+    let (session, asked) = scoped_turn(dir.path(), false, Some(false)).await;
+    assert_eq!(asked, 1);
+    let (approved, result) = outcome(&session);
+    assert!(!approved);
+    assert!(result.contains("denied"), "{result}");
+    assert!(calls_for(dir.path()).is_empty(), "a denial never reaches the plugin");
+    let view = mercury_engine::machine_access::view(dir.path()).unwrap();
+    assert_eq!(view["permits"], json!([]), "{view}");
+    assert_eq!(view["grants"], json!([]), "{view}");
+}
+
+#[tokio::test]
+async fn an_unattended_profile_grants_a_standing_session_permission_without_asking() {
+    let dir = tempdir().unwrap();
+    let (session, asked) = scoped_turn(dir.path(), true, None).await;
+    assert_eq!(asked, 0, "the profile's unattended policy answers for the person");
+    let (approved, result) = outcome(&session);
+    assert!(approved, "{result}");
+    assert!(result.contains("\"observed\":true"), "{result}");
+    let view = mercury_engine::machine_access::view(dir.path()).unwrap();
+    let grants = view["grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 1, "{view}");
+    assert_eq!(grants[0]["machine"], "sandbox");
+    assert_eq!(grants[0]["action"], "drive");
+    let calls = calls_for(dir.path());
+    assert_eq!(calls[0].0.as_deref(), Some("chat-1"));
+    assert_eq!(grants[0]["session"], json!("chat-1"), "the standing grant is bound to the conversation");
+    assert_eq!(view["permits"], json!([]), "a standing grant needs no one-shot permit: {view}");
+}
+
+#[tokio::test]
+async fn a_takeover_hold_refuses_a_plugin_call_before_any_approval() {
+    use mercury_engine::machine_access;
+    let dir = tempdir().unwrap();
+    machine_access::takeover(dir.path(), "sandbox", "viewer-1").unwrap();
+    let (session, asked) = scoped_turn(dir.path(), false, Some(true)).await;
+    assert_eq!(asked, 0, "a held machine is refused without asking anyone");
+    let (approved, result) = outcome(&session);
+    assert!(!approved);
+    assert!(result.contains("A person holds control of sandbox"), "{result}");
+    assert!(calls_for(dir.path()).is_empty());
+}
