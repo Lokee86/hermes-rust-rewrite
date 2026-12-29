@@ -11,6 +11,13 @@ use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
 
 mod selection;
 
+fn selection_message(action: selection::Action) -> Message {
+    match action {
+        selection::Action::Copy(value) => Message::Copy(value),
+        selection::Action::Link(url) => Message::Link(url),
+    }
+}
+
 pub(super) const REPAIR_INPUT: &str = "mercury-workspace-destination";
 
 mod remote_inbox {
@@ -1200,7 +1207,7 @@ impl Mercury {
             let mut turn_block = column![].spacing(18).width(Fill);
             let (visible, speaker) = super::group_prompt(&turn.prompt);
             if !visible.is_empty() || !turn.attachments.is_empty() {
-                let mut user_content=column![selection::plain(text(visible).size(appearance::chat_size(13.0)).line_height(1.4))].spacing(3);
+                let mut user_content=column![selection::plain(text(visible).size(appearance::chat_size(13.0)).line_height(1.4)).map(selection_message)].spacing(3);
                 for file in &turn.attachments { user_content=user_content.push(text(&file.name).size(12).color(p.muted)); }
                 let user = user_bubble(user_content.into(), portal, p);
                 let mut user_block = column![mouse_area(user).on_right_press(Message::MessageMenu(self.run_id, turn_index, usize::MAX))].spacing(4);
@@ -1219,7 +1226,7 @@ impl Mercury {
             for (entry_index, entry) in turn.entries.iter().enumerate() {
                 match entry {
                     Entry::User { text: body } => {
-                        turn_block = turn_block.push(user_bubble(selection::plain(text(body).size(appearance::chat_size(13.0)).line_height(1.4)), portal, p));
+                        turn_block = turn_block.push(user_bubble(selection::plain(text(body).size(appearance::chat_size(13.0)).line_height(1.4)).map(selection_message), portal, p));
                     }
                     Entry::Assistant { text: body, calls, .. } => {
                         let mut assistant = column![].spacing(12);
@@ -1294,7 +1301,7 @@ impl Mercury {
                             }
                         }
                         turn_block = turn_block.push(container(column![header,
-                            selection::plain(text(short(&super::tool_summary::readable(result), 1600)).size(11).font(Font::MONOSPACE).color(p.muted))].spacing(5)).padding([4, 12]));
+                            selection::plain(text(short(&super::tool_summary::readable(result), 1600)).size(11).font(Font::MONOSPACE).color(p.muted)).map(selection_message)].spacing(5)).padding([4, 12]));
                     }
                 }
             }
@@ -1801,17 +1808,17 @@ impl<'a> markdown::Viewer<'a, Message> for Reply {
             if let Some(font) = span.font.as_mut() && font.weight == iced::font::Weight::Bold { font.weight = iced::font::Weight::Semibold; }
             span
         }).collect();
-        let content = selection::rich(spans.into(), settings.text_size, None);
+        let content = selection::rich(spans.into(), settings.text_size, None).map(selection_message);
         self.caption(content, None, || rendered_text(text, settings))
     }
 
     fn heading(&self, settings: markdown::Settings, level: &'a markdown::HeadingLevel, text: &'a markdown::Text, index: usize) -> Element<'a, Message> {
-        let heading = selection::heading(settings, level, text, index);
+        let heading = selection::heading(settings, level, text, index).map(selection_message);
         self.caption(heading, Some(accessibility::HEADING), || rendered_text(text, settings))
     }
 
     fn code_block(&self, settings: markdown::Settings, _: Option<&'a str>, _: &'a str, lines: &'a [markdown::Text]) -> Element<'a, Message> {
-        let block = selection::code(settings, lines);
+        let block = selection::code(settings, lines).map(selection_message);
         self.caption(block, None, || lines.iter().map(|line| rendered_text(line, settings)).collect::<Vec<_>>().join("\n"))
     }
 

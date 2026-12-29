@@ -1,6 +1,5 @@
 //! Mouse selection for a single rendered transcript block. Keep the existing text widgets
 //! in charge of drawing, link clicks and accessibility operations.
-use super::Message;
 use iced::{
     Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Renderer, Size, Theme,
     advanced::{
@@ -15,9 +14,15 @@ use iced::{
 };
 use std::sync::Arc;
 
+#[derive(Clone, Debug)]
+pub(super) enum Action {
+    Copy(String),
+    Link(markdown::Uri),
+}
+
 type Span = text::Span<'static, markdown::Uri>;
 
-pub(super) fn plain<'a>(content: widget::Text<'a>) -> Element<'a, Message> {
+pub(super) fn plain<'a>(content: widget::Text<'a>) -> Element<'a, Action> {
     Element::new(Selectable {
         child: content.into(),
         rich: None,
@@ -28,10 +33,10 @@ pub(super) fn rich<'a>(
     spans: Arc<[Span]>,
     size: Pixels,
     font: Option<Font>,
-) -> Element<'a, Message> {
+) -> Element<'a, Action> {
     let mut child = widget::rich_text(spans.clone())
         .size(size)
-        .on_link_click(Message::Link);
+        .on_link_click(Action::Link);
     if let Some(face) = font {
         child = child.font(face);
     }
@@ -46,7 +51,7 @@ pub(super) fn heading<'a>(
     level: &markdown::HeadingLevel,
     content: &markdown::Text,
     index: usize,
-) -> Element<'a, Message> {
+) -> Element<'a, Action> {
     use markdown::HeadingLevel::*;
     let size = match level {
         H1 => settings.h1_size,
@@ -72,7 +77,7 @@ pub(super) fn heading<'a>(
 pub(super) fn code<'a>(
     settings: markdown::Settings,
     lines: &[markdown::Text],
-) -> Element<'a, Message> {
+) -> Element<'a, Action> {
     use widget::scrollable::{Direction, Scrollbar};
     let mut spans = Vec::new();
     for (i, line) in lines.iter().enumerate() {
@@ -98,7 +103,7 @@ pub(super) fn code<'a>(
 }
 
 struct Selectable<'a> {
-    child: Element<'a, Message>,
+    child: Element<'a, Action>,
     rich: Option<(Arc<[Span]>, Pixels, Option<Font>)>,
 }
 
@@ -205,7 +210,7 @@ impl Selectable<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
         renderer: &Renderer,
-        shell: &mut Shell<'_, Message>,
+        shell: &mut Shell<'_, Action>,
     ) -> mouse::Cursor {
         match event {
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
@@ -244,7 +249,7 @@ impl Selectable<'_> {
     }
 }
 
-impl Widget<Message, Theme, Renderer> for Selectable<'_> {
+impl Widget<Action, Theme, Renderer> for Selectable<'_> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
@@ -308,7 +313,7 @@ impl Widget<Message, Theme, Renderer> for Selectable<'_> {
         cursor: mouse::Cursor,
         renderer: &Renderer,
         clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
+        shell: &mut Shell<'_, Action>,
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
@@ -333,7 +338,7 @@ impl Widget<Message, Theme, Renderer> for Selectable<'_> {
                     && !shell.is_event_captured() =>
             {
                 if let Some(value) = state.selection.as_ref().and_then(Selection::selected) {
-                    shell.publish(Message::Copy(value));
+                    shell.publish(Action::Copy(value));
                     shell.capture_event();
                 }
             }
@@ -435,7 +440,7 @@ mod tests {
         })
     }
 
-    fn exercise(content: Element<'static, Message>, reverse: bool) -> Vec<Message> {
+    fn exercise(content: Element<'static, Action>, reverse: bool) -> Vec<Action> {
         let mut renderer = iced::futures::executor::block_on(Renderer::new(
             crate::appearance::UI_FONT,
             14.into(),
@@ -492,7 +497,7 @@ mod tests {
             let reply = rich(vec![link].into(), 16.into(), Some(Font::MONOSPACE));
             for element in [user, reply] {
                 let messages = exercise(element, reverse);
-                let [Message::Copy(part)] = messages.as_slice() else {
+                let [Action::Copy(part)] = messages.as_slice() else {
                     panic!("expected one copy, no link activation and no stale selection");
                 };
                 assert!(!part.is_empty() && part.len() < value.len() && value.starts_with(part));
