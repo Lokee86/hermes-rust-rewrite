@@ -34,7 +34,7 @@ mod tests {
     fn the_published_table_names_every_class_with_a_status_and_a_boundary() {
         let table = table();
         assert_eq!(table["contract"], json!("hermes.plugin.sdk"), "a reader gates on this name");
-        assert_eq!(table["version"], json!(1), "a published version is bumped, never reused");
+        assert_eq!(table["version"], json!(2), "a published version is bumped, never reused");
         let names: Vec<_> = rows().iter().map(|row| row["class"].as_str().unwrap().to_owned()).collect();
         assert_eq!(names, ["tool", "command", "hook", "system_prompt_section", "context_reference",
             "memory_provider", "skill", "mcp_server", "messaging_platform", "model_provider",

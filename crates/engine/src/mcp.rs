@@ -541,6 +541,8 @@ impl Mcp {
         self
     }
 
+    pub(crate) const HOOK_METHOD: &str = "hermes/hook";
+
     /// Run a Mercury lifecycle hook on the server; its callbacks' non-null results.
     pub(crate) async fn hook(&mut self, hook: &str, mut kwargs: Value) -> Result<Vec<Value>> {
         if let Some(source) = &self.authority
@@ -562,7 +564,7 @@ impl Mcp {
                 kwargs["tool_name"] = json!(raw);
             }
         }
-        let reply = self.request("hermes/hook", json!({"name": hook, "kwargs": kwargs})).await?;
+        let reply = self.request(Self::HOOK_METHOD, json!({"name": hook, "kwargs": kwargs})).await?;
         Ok(reply["results"].as_array().cloned().unwrap_or_default())
     }
 
@@ -991,7 +993,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
             "tools/list" => ok(json!({"tools":[{"name":"echo","description":"Echo a value","inputSchema":{"type":"object"}}]})).into_response(),
             "tools/call" => {
                 let reply = json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":msg["params"]["arguments"]["value"]}]}});
-                ([("content-type","text/event-stream")], format!("event: message\ndata: {reply}\n\n")).into_response()
+                ([("content-type","text/event-stream")], format!("\u{feff}data: {reply}\n\n")).into_response()
             }
             _ => StatusCode::BAD_REQUEST.into_response(),
         }

@@ -175,7 +175,7 @@ impl LinkedDevice<'_> {
 }
 
 fn parse_quote(quote: &Value) -> Option<SignalQuote> {
-    let timestamp = quote["id"].as_i64().filter(|id| *id > 0)?;
+    let timestamp = sent_timestamp(&quote["id"])?;
     let author = canonical(&quote["authorUuid"], &quote["author"])?;
     Some(SignalQuote {
         author,
@@ -194,6 +194,19 @@ fn parse_attachments(message: &Value) -> Option<Vec<SignalAttachment>> {
             size: item["size"].as_u64(),
         })
     }).collect()
+}
+
+fn sent_timestamp(value: &Value) -> Option<i64> {
+    value.as_i64().filter(|timestamp| *timestamp > 0)
+}
+
+fn group_route(group: &Value) -> Option<SignalRoute> {
+    // Older envelopes can omit the type. A group update can carry text or an avatar.
+    if group.get("type").is_some_and(|kind| kind.as_str() != Some("DELIVER")) {
+        return None;
+    }
+    let group_id = group["groupId"].as_str().filter(|id| !id.trim().is_empty())?;
+    Some(SignalRoute::Group { group_id: group_id.to_owned() })
 }
 
 /// Classify one receive-stream envelope. Returns `None` for anything that is not inbound input:
@@ -217,11 +230,9 @@ pub fn parse_envelope(
     if data.is_some() && sync_sent.is_some() { return None; }
     let (route, message, timestamp) = if let Some(message) = data {
         // A live data message: direct unless it carries a group.
-        let timestamp = envelope["timestamp"].as_i64()?;
+        let timestamp = sent_timestamp(&envelope["timestamp"])?;
         let route = match message.get("groupInfo") {
-            Some(group) => SignalRoute::Group {
-                group_id: group["groupId"].as_str().filter(|id| !id.trim().is_empty())?.to_owned(),
-            },
+            Some(group) => group_route(group)?,
             None => SignalRoute::Direct { peer: sender.clone() },
         };
         (route, message, timestamp)
@@ -234,7 +245,7 @@ pub fn parse_envelope(
             && local.matches(&sender, number_of(envelope))
             && local.matches(&destination, &sent["destination"])
             && sent.get("groupInfo").is_none();
-        let timestamp = sent["timestamp"].as_i64()?;
+        let timestamp = sent_timestamp(&sent["timestamp"])?;
         if !is_self || outbound_echo_timestamps.contains(&timestamp) {
             return None;
         }
@@ -535,6 +546,42 @@ mod tests {
             json!({"sourceUuid": PEER_ACI, "timestamp": 11, "dataMessage": group}),
             json!({"sourceUuid": LOCAL_ACI, "sourceDevice": 3, "syncMessage": {"sentMessage": sent}}),
         ].map(|frame| parse_envelope(local(), &empty_echoes(), &frame))
+    }
+
+    #[test]
+    fn a_group_without_an_explicit_type_stays_in_its_group() {
+        let frame = json!({"sourceUuid":PEER_ACI,"timestamp":11,"dataMessage":{
+            "groupInfo":{"groupId":"team"},"message":"hello"
+        }});
+        let event = parse_envelope(local(), &empty_echoes(), &frame).unwrap();
+        assert_eq!(event.route, SignalRoute::Group { group_id: "team".into() });
+    }
+
+    #[test]
+    fn group_protocol_frames_cannot_become_chat_or_direct_messages() {
+        for kind in [json!("UPDATE"), json!("QUIT"), json!("REQUEST_INFO"), json!(""), json!(null), json!(true)] {
+            for mut message in [json!({"message":"changed"}), json!({"attachments":[{"id":"avatar"}]})] {
+                message["groupInfo"] = json!({"groupId":"team","type":kind});
+                let frame = json!({"sourceUuid":PEER_ACI,"timestamp":11,"dataMessage":message});
+                assert!(parse_envelope(local(), &empty_echoes(), &frame).is_none(), "{frame}");
+            }
+        }
+    }
+
+    #[test]
+    fn nonpositive_timestamps_cannot_identify_messages() {
+        for timestamp in [0_i64, -1, i64::MIN] {
+            let sent = json!({"timestamp":timestamp,"destinationUuid":LOCAL_ACI,"message":"self"});
+            for frame in [
+                json!({"sourceUuid":PEER_ACI,"timestamp":timestamp,"dataMessage":{"message":"direct"}}),
+                json!({"sourceUuid":PEER_ACI,"timestamp":timestamp,"dataMessage":{
+                    "groupInfo":{"groupId":"team","type":"DELIVER"},"message":"group"
+                }}),
+                json!({"sourceUuid":LOCAL_ACI,"sourceDevice":3,"syncMessage":{"sentMessage":sent}}),
+            ] {
+                assert!(parse_envelope(local(), &empty_echoes(), &frame).is_none(), "{frame}");
+            }
+        }
     }
 
     #[test]

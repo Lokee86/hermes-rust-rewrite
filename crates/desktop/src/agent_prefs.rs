@@ -185,7 +185,7 @@ pub(super) fn model_view(state: &State, dark: bool) -> Element<'_, Message> {
         routes = routes.push(choice(endpoint.name.clone(), format!("{} · {}", ui::short(&endpoint.base_url, 48), if endpoint.has_key { tr("key saved") } else { tr("no key") }),
             state.model.endpoint.as_deref() == Some(endpoint.id.as_str()), Action::Route(Some(endpoint.id.clone()))));
     }
-    let model_row = row![field(tr("Model ID"), &state.model_draft, Action::ModelId).on_submit(act(Action::SaveModel)).width(Fill),
+    let model_row = row![crate::wayland::ime_input(field(tr("Model ID"), &state.model_draft, Action::ModelId).on_submit(act(Action::SaveModel)).width(Fill)),
         button(text(tr("Save")).size(12)).padding([7, 14]).on_press(act(Action::SaveModel))].spacing(8).align_y(Alignment::Center);
     let mut body = column![
         settings::card(vec![settings::card_row_stacked(tr("Provider"), tr("Where this agent's chats are sent."), routes.into(), dark)], dark),

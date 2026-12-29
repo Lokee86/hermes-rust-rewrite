@@ -28,23 +28,18 @@ case $conclusion in
   *) echo "Run $run ended $conclusion; leaving the issue alone."; exit 0 ;;
 esac
 
-body="${TMPDIR:-/tmp}/main-red-$run.md"
+build_dir=$(mktemp -d)
+trap 'rm -rf -- "$build_dir"' EXIT
+body="$build_dir/main-red.md"
+rustc --edition=2021 "$here/ci-review-jobs.rs" -o "$build_dir/ci-review-jobs"
 {
   echo "Main's Build fails at \`${sha:0:7}\`: $url"
   echo
-  echo "Every pull request's merge commit includes main, so these failures show up on pull requests too until main is fixed. This issue closes itself when main's Build passes."
   gh api "repos/$repo/actions/runs/$run/jobs?filter=latest&per_page=100" --paginate \
-    --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled")
-          | select(.name != "Build passed") | [.name, .html_url, .id, .conclusion] | @tsv' |
-  while IFS=$'\t' read -r name job_url id job_conclusion; do
-    echo
-    echo "### [$name]($job_url) ($job_conclusion)"
-    # A cancelled job on main usually never got a runner: its log says nothing useful.
-    if [[ "$job_conclusion" == cancelled ]]; then echo "Cancelled before it finished; rerun the failed jobs."; continue; fi
-    echo '```text'
-    "$here/ci-failures.sh" "$repo" "$id" 30 | sed 's/```/` ` `/g'
-    echo '```'
-  done
+    --jq '.jobs[] | ["Build", .name, .status, (.conclusion // ""), .html_url, .id,
+      (.runner_id // "-"), (if .steps == null then "-" else (.steps | length) end),
+      ([.steps[]? | select(.conclusion == "failure" or .conclusion == "timed_out") | .name][0] // "-")] | @tsv' |
+    "$build_dir/ci-review-jobs" "$here/ci-failures.sh" "$repo" --main
 } > "$body"
 
 if [[ "${DRY_RUN:-}" == 1 ]]; then echo "Would ${issue:+update #$issue}${issue:-open an issue}:"; cat "$body"; exit 0; fi

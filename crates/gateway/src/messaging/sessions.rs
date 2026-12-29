@@ -934,7 +934,7 @@ fn outbound_message(scope: &Ingress, session: &Path, text: &str, tools: bool, tu
                 && requests <= mercury_engine::MAX_ATTACHMENTS
                 && let Some(file) = reply_file(scope, &session.join("workspace"), path.trim())
             {
-                message.attachments.push(file);
+                attach_once(&mut message, file);
             } else {
                 refused = true;
             }
@@ -957,6 +957,16 @@ fn outbound_message(scope: &Ingress, session: &Path, text: &str, tools: bool, tu
     message
 }
 
+/// One reply names a file once. A path repeated in the reply, a second spelling of it, or the
+/// media a tool already produced and the reply names again would otherwise deliver the same file
+/// twice and spend two of the eight attachment slots on one copy. Attachments are addressed by
+/// their content, so the same bytes are one attachment however the reply reached them.
+fn attach_once(message: &mut Message, file: AttachmentRef) {
+    if !message.attachments.iter().any(|sent| sent.id() == file.id()) {
+        message.attachments.push(file);
+    }
+}
+
 /// Generated images and spoken audio from the originating turn's media-tool results join the
 /// reply as attachments, next to any `MEDIA:` file. Only the turn named by the receipt is read,
 /// never the newest turn, so a delayed or retried reply cannot deliver another turn's media.
@@ -964,7 +974,7 @@ fn deliver_tool_media(scope: &Ingress, session: &Path, turn: Option<usize>, mess
     let room = mercury_engine::MAX_ATTACHMENTS.saturating_sub(message.attachments.len());
     for (name, _mime, bytes) in turn_tool_media(session, turn, room) {
         if let Ok(reference) = scope.store.put_attachment(&scope.connection, name, &bytes) {
-            message.attachments.push(reference);
+            attach_once(message, reference);
         }
     }
 }

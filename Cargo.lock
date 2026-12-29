@@ -2572,17 +2572,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "eventsource-stream"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74fef4569247a5f429d9156b9d0a2599914385dd189c539334c625d8099d90ab"
-dependencies = [
- "futures-core",
- "nom",
- "pin-project-lite",
-]
-
-[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5695,7 +5684,6 @@ dependencies = [
  "chrono-tz",
  "directories",
  "dom_query",
- "eventsource-stream",
  "fancy-regex 0.16.2",
  "flate2",
  "fs2",
@@ -5732,6 +5720,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-feishu-plugin"
+version = "0.5.0"
+dependencies = [
+ "aes 0.8.4",
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "cbc 0.1.2",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mercury-library",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "mercury-gateway"
 version = "0.5.0"
 dependencies = [
@@ -5747,6 +5757,7 @@ dependencies = [
  "mercury-computer-use-plugin",
  "mercury-discord-plugin",
  "mercury-engine",
+ "mercury-feishu-plugin",
  "mercury-gateway-core",
  "mercury-handoff-plugin",
  "mercury-image-plugin",
