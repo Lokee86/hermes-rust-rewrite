@@ -11,9 +11,15 @@ Run `cargo test --locked -p mercury-gateway-core --lib feishu_chat_and_card_acti
 3. Restart the owner and connection on that profile. Replay the same chat event and card action through the package fixture. Check the chat, session and a single native decision at the original destination. Repeating the card action under a new event ID is refused as stale.
 4. Disable the connection and restart. Confirm later input causes no model turn or delivery. Report fixture and live results separately, omitting account identifiers, credentials and message contents.
 
+## Optional native plugin
+
+The optional [Feishu/Lark plugin](../plugins/feishu/src/lib.rs) registers platform `feishu` when the gateway is built with `--features feishu`. It is not part of the default build and does not replace the installed catalog package review above. The plugin requires the `feishu` catalog package to be installed, trusted and enabled in the profile; creating a connection refuses a missing or disabled package, and the verification status reports the installed package version. It owns Feishu/Lark protocol handling: webhook challenge, verification token, signature and AES-CBC payload checks, app and tenant matching, `im.message.receive_v1` text and post intake, `card.action.trigger` approval and clarification actions, reply/create delivery with stable `uuid` values, and approval, clarification and model-menu cards. The gateway owns admission, durable receipts, outbox retries and revocation; disabling the connection stops its webhook and later input.
+
+Run `cargo test --locked -p mercury-feishu-plugin --lib -- --test-threads=1` for the loopback fixture. It covers missing and disabled package refusal, challenge, token, signature, stale timestamp and encrypted payload checks; a chat reply; an approval card and card action; replay of both events after the owner and adapter restart with one native result and no new send; a later message in the same chat; and disabled input. The fixture uses a loopback Feishu API and webhook, not a live Feishu/Lark app. Record the Mercury revision, plugin version and date with any live result. Long-connection intake, media, document comments and meeting invitations are not implemented by this plugin.
+
 ## Superseded transport design
 
-The design and acceptance tests below are historical. They do not describe a registered Mercury transport or block the [adapter sequence](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order).
+The design and acceptance tests below are historical. They describe the original bundled proposal, not the optional plugin above, and do not block the [adapter sequence](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order).
 
 The original proposal would register one bundled Rust adapter as `feishu` for Feishu and Lark. An installed bot can serve authorized chats and threads, respond to native cards and share rich posts and files. Optional provider document and meeting events use normal native authority with their own grants. [Shared gateway contract](ADAPTER_CONTRACT.md#shared-requirements-for-stock-plugins) · [Hermes Feishu/Lark guide](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/messaging/feishu.md)
 
