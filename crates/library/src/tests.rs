@@ -1631,3 +1631,47 @@ fn a_missing_project_or_session_reports_the_catalog_errors() {
     assert!(error.contains("Workspace does not exist in this library"), "{error}");
     assert_eq!(library.session(&chat.id).unwrap().project_id.as_deref(), Some(project.id.as_str()));
 }
+
+#[test]
+fn single_record_access_refuses_unknown_catalog_versions_without_writing() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let chat = library.create_session(None, Some("Saved")).unwrap();
+    let conn = db::open(temporary.path()).unwrap();
+    conn.execute("UPDATE documents SET body = json_set(body, '$.version', 2) WHERE name = 'catalog'", []).unwrap();
+    let before = library.catalog_revision().unwrap();
+    let error = library.touch_session(&chat.id).unwrap_err().to_string();
+    assert!(error.contains("Unsupported native catalog format 2"), "{error}");
+    assert_eq!(library.catalog_revision(), Some(before));
+    assert!(library.session(&chat.id).is_err());
+    assert!(library.session_dir(&chat.id).is_err());
+    assert!(library.workspace_for_session(&chat.id).is_err());
+}
+
+#[test]
+fn single_record_workspace_uses_the_validated_primary_folder() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let workspace = temporary.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut project = library.add_project(&workspace).unwrap();
+    let chat = library.create_session(Some(&project.id), Some("Attached")).unwrap();
+    let mut conn = db::open(temporary.path()).unwrap();
+    let mut save = |p: &Project| {
+        db::rewrite_record(&mut conn, CATALOG, "project", &p.id, &serde_json::to_string(p).unwrap()).unwrap();
+    };
+    let primary = fs::canonicalize(workspace).unwrap();
+    project.folders = vec![ProjectFolder { path: primary.clone(), is_primary: true, label: None, added_at: None }];
+    project.path = temporary.path().join("stale");
+    save(&project);
+    assert_eq!(library.workspace_for_session(&chat.id).unwrap(), Some(primary));
+    let mut second = project.folders[0].clone();
+    second.path = temporary.path().join("second");
+    project.folders.push(second);
+    save(&project);
+    assert!(library.workspace_for_session(&chat.id).is_err());
+    project.folders.clear();
+    project.path = "relative".into();
+    save(&project);
+    assert!(library.workspace_for_session(&chat.id).is_err());
+}

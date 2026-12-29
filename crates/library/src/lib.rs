@@ -744,9 +744,7 @@ impl Library {
 
     pub fn workspace_for_session(&self, id: &str) -> Result<Option<PathBuf>> {
         self.holding_catalog(|| {
-            let db_handle = self.catalog_database()?;
-            if !db::document_exists(&db_handle, CATALOG)? {
-                drop(db_handle);
+            let Some(db_handle) = self.catalog_database()? else {
                 return self.locked_catalog(false, |catalog| {
                     let session = find_session(catalog, id)?;
                     session
@@ -755,7 +753,7 @@ impl Library {
                         .map(|id| ensure_project(catalog, id).map(|project| project.path.clone()))
                         .transpose()
                 });
-            }
+            };
             let (session, _) = self.one_session(&db_handle, id)?;
             let Some(project_id) = session.project_id.as_deref() else { return Ok(None) };
             Ok(Some(self.one_project(&db_handle, project_id)?.path))
@@ -772,15 +770,13 @@ impl Library {
         f: impl FnOnce(&mut SessionRecord, &Path) -> Result<T>,
     ) -> Result<T> {
         self.holding_catalog(|| {
-            let mut db_handle = self.catalog_database()?;
-            if !db::document_exists(&db_handle, CATALOG)? {
-                drop(db_handle);
+            let Some(mut db_handle) = self.catalog_database()? else {
                 return self.locked_catalog(save, |catalog| {
                     let session = find_session_mut(catalog, id)?;
                     let directory = self.checked_directory(&session.id)?;
                     f(session, &directory)
                 });
-            }
+            };
             let (mut session, directory) = self.one_session(&db_handle, id)?;
             let result = f(&mut session, &directory)?;
             if save {
@@ -794,10 +790,19 @@ impl Library {
     }
 
     /// Open the profile's database for one catalog access, never decoding the whole catalog.
-    fn catalog_database(&self) -> Result<Connection> {
+    fn catalog_database(&self) -> Result<Option<Connection>> {
+        #[derive(Deserialize)]
+        struct Header {
+            version: u32,
+        }
+
         #[cfg(test)]
         catalog_probe::bump(&catalog_probe::DB_OPENS);
-        db::open(&self.root)
+        let db = db::open(&self.root)?;
+        let Some(body) = db::document_body(&db, CATALOG)? else { return Ok(None) };
+        let header: Header = serde_json::from_str(&body).context("Could not read the native conversation catalog")?;
+        validate_version(header.version)?;
+        Ok(Some(db))
     }
 
     /// One session record and its folder, read without decoding the rest of the catalog.
@@ -823,9 +828,11 @@ impl Library {
         let Some(body) = db::read_record(db_handle, CATALOG, "project", id)? else {
             return Err(anyhow::anyhow!("Workspace does not exist in this library"));
         };
-        let project: Project = serde_json::from_str(&body)
+        let mut project: Project = serde_json::from_str(&body)
             .context("Could not read the native conversation catalog")?;
         ensure!(project.id == id, "Workspace does not exist in this library");
+        project.path = project.primary_path();
+        validate_projects(std::slice::from_ref(&project))?;
         Ok(project)
     }
 
@@ -1181,14 +1188,14 @@ fn migrate_project_folders(catalog: &mut Catalog) {
     }
 }
 
-fn validate_catalog(catalog: &Catalog) -> Result<()> {
-    ensure!(
-        catalog.version == 1,
-        "Unsupported native catalog format {}",
-        catalog.version
-    );
+fn validate_version(version: u32) -> Result<()> {
+    ensure!(version == 1, "Unsupported native catalog format {version}");
+    Ok(())
+}
+
+fn validate_projects(projects: &[Project]) -> Result<()> {
     let mut ids = HashSet::new();
-    for project in &catalog.projects {
+    for project in projects {
         ensure!(
             safe_id(&project.id) && ids.insert(&project.id),
             "Invalid or duplicate workspace identifier in catalog"
@@ -1213,6 +1220,12 @@ fn validate_catalog(catalog: &Catalog) -> Result<()> {
             "A project catalog entry may have at most one primary folder"
         );
     }
+    Ok(())
+}
+
+fn validate_catalog(catalog: &Catalog) -> Result<()> {
+    validate_version(catalog.version)?;
+    validate_projects(&catalog.projects)?;
     let mut roots = HashSet::new();
     for repo in &catalog.discovered_repos {
         ensure!(
@@ -1220,7 +1233,7 @@ fn validate_catalog(catalog: &Catalog) -> Result<()> {
             "Discovered repo roots in the catalog must be absolute and unique"
         );
     }
-    ids.clear();
+    let mut ids = HashSet::new();
     for session in &catalog.sessions {
         ensure!(
             safe_id(&session.id) && ids.insert(&session.id),

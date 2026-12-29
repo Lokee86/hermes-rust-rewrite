@@ -349,7 +349,8 @@ pub fn record_count(root: &Path, document: &str, kind: &str) -> Result<Option<us
     Ok(Some(usize::try_from(count)?))
 }
 
-fn document_body(db: &Connection, name: &str) -> Result<Option<String>> {
+/// Read a document's header without loading any of its records.
+pub fn document_body(db: &Connection, name: &str) -> Result<Option<String>> {
     Ok(db.query_row("SELECT body FROM documents WHERE name = ?1", [name], |row| row.get(0)).optional()?)
 }
 
@@ -365,11 +366,6 @@ pub(crate) fn read_document_in(db: &Connection, name: &str) -> Result<Option<Doc
         .query_map([name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Some(Document { body, records }))
-}
-
-/// Whether a document has been stored, without reading its records.
-pub fn document_exists(db: &Connection, name: &str) -> Result<bool> {
-    Ok(document_body(db, name)?.is_some())
 }
 
 /// One stored record's body, without decoding the document's other records.
@@ -674,13 +670,13 @@ mod tests {
             ],
         };
         let mut db = open(dir.path()).unwrap();
-        assert!(!document_exists(&db, "catalog").unwrap());
+        assert!(document_body(&db, "catalog").unwrap().is_none());
         assert_eq!(read_record(&db, "catalog", "session", "b").unwrap(), None);
         assert!(rewrite_record(&mut db, "catalog", "session", "b", "x").is_err());
-        assert!(!document_exists(&db, "catalog").unwrap());
+        assert!(document_body(&db, "catalog").unwrap().is_none());
         write_document(&mut db, "catalog", None, &first).unwrap();
-        assert!(document_exists(&db, "catalog").unwrap());
-        assert!(!document_exists(&db, "other").unwrap());
+        assert!(document_body(&db, "catalog").unwrap().is_some());
+        assert!(document_body(&db, "other").unwrap().is_none());
         assert_eq!(read_record(&db, "catalog", "session", "b").unwrap().as_deref(), Some("2"));
         assert_eq!(read_record(&db, "catalog", "session", "missing").unwrap(), None);
         assert_eq!(read_record(&db, "catalog", "project", "b").unwrap(), None);
