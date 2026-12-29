@@ -39,25 +39,22 @@ fn extract_admitted_session_checks_precedence_and_ignores_same_session() {
     assert!(redirect::extract_admitted_session(&json!({"routed_session_id": "   "}), "s1").is_none());
     assert!(redirect::extract_admitted_session(&json!({}), "s1").is_none());
 
-    let preferred = redirect::extract_admitted_session(
-        &json!({
+    let receipt = json!({
             "routed_session_id": "s2",
             "ref": {"session_id": "s3"},
             "session_id": "s4",
             "routing_reason": "matched",
-        }),
-        "s1",
-    )
-    .unwrap();
-    assert_eq!(preferred.session_id, "s2");
-    assert_eq!(preferred.reason.as_deref(), Some("matched"));
+    });
+    let preferred = redirect::extract_admitted_session(&receipt, "s1").unwrap();
+    assert_eq!(preferred, "s2");
 
-    let from_ref = redirect::extract_admitted_session(&json!({"ref": {"session_id": "s3"}}), "s1").unwrap();
-    assert_eq!(from_ref.session_id, "s3");
-    assert_eq!(from_ref.reason, None);
+    let receipt = json!({"routed_session_id":" ", "ref": {"session_id": "s3"}});
+    let from_ref = redirect::extract_admitted_session(&receipt, "s1").unwrap();
+    assert_eq!(from_ref, "s3");
 
-    let from_top = redirect::extract_admitted_session(&json!({"session_id": "s4"}), "s1").unwrap();
-    assert_eq!(from_top.session_id, "s4");
+    let receipt = json!({"session_id": "s4"});
+    let from_top = redirect::extract_admitted_session(&receipt, "s1").unwrap();
+    assert_eq!(from_top, "s4");
 }
 
 #[test]
@@ -188,6 +185,25 @@ fn quick_entry_redirected_receipt_clears_pending_and_opens_target() {
             assert_eq!(app.chat.sid.as_deref(), Some(target.id.as_str()));
             assert_eq!(app.banner.as_ref().map(|b| b.text.as_str()), Some("Sent in Quick topic"));
 
+            drop(app);
+            host.shutdown().await.unwrap();
+        });
+    });
+}
+
+#[test]
+fn a_refused_switch_keeps_the_active_source_tab_and_its_warning() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let (mut app, _boot) = Mercury::new();
+            let (_conn, host, origin, target) = attach_pair(&mut app, "", "Billing").await;
+            app.draft_files.pending = 1;
+            let receipt = json!({"session_id":target.id});
+            let redirect = redirect::extract_admitted_session(&receipt, &origin.id).unwrap();
+            let _ = app.follow_redirected_session(&origin.id, redirect);
+            assert_eq!(app.current.as_ref().unwrap().id, origin.id);
+            assert!(app.tabs.entries.iter().any(|tab| tab.id == origin.id));
+            assert!(app.banner.as_ref().unwrap().text.contains("attachment"));
             drop(app);
             host.shutdown().await.unwrap();
         });

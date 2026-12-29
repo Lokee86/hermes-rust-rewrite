@@ -1712,13 +1712,6 @@ impl Mercury {
         self.save_tabs();
         self.follow_submission()
     }
-    fn follow_redirected_session(&mut self, source_sid: &str, target: redirect::RedirectedSession) -> Task<Message> {
-        if redirect::should_recycle_draft(self.fresh_draft, self.current.as_ref()) { self.tabs.close(source_sid); }
-        let Some(summary) = self.find_chat(&target.session_id) else { self.fresh_draft = false; self.save_tabs(); return self.follow_submission(); };
-        let title = summary.title.clone();
-        self.open_gateway_chat(summary); self.note(redirect::redirect_notice(&title));
-        Task::none()
-    }
     fn apply_projects(&mut self, result: Result<Value, String>) {
         if let Ok(rows) = result {
             for row in rows["projects"].as_array().into_iter().flatten() {

@@ -2,28 +2,13 @@
 use mercury_library::SessionSummary;
 use serde_json::Value;
 
-pub(super) struct RedirectedSession {
-    pub(super) session_id: String,
-    pub(super) reason: Option<String>,
-}
-
-fn non_empty(value: Option<&str>) -> Option<String> {
-    value.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
-}
-
-/// Extract the admitted session ID when a gateway hook redirected the send to a
-/// different conversation. Returns `None` for ordinary same-session receipts.
-pub(super) fn extract_admitted_session(receipt: &Value, current_sid: &str) -> Option<RedirectedSession> {
-    let target = receipt["routed_session_id"]
-        .as_str()
-        .or_else(|| receipt["ref"]["session_id"].as_str())
-        .or_else(|| receipt["session_id"].as_str())
-        .and_then(|s| non_empty(Some(s)))?;
-    if target == current_sid {
-        return None;
-    }
-    let reason = non_empty(receipt["routing_reason"].as_str());
-    Some(RedirectedSession { session_id: target, reason })
+/// Ignore empty redirect fields and ordinary same-session receipts.
+pub(super) fn extract_admitted_session<'a>(receipt: &'a Value, current_sid: &str) -> Option<&'a str> {
+    [&receipt["routed_session_id"], &receipt["ref"]["session_id"], &receipt["session_id"]]
+        .into_iter()
+        .filter_map(|id| id.as_str().map(str::trim))
+        .find(|id| !id.is_empty())
+        .filter(|id| *id != current_sid)
 }
 
 /// Only recycle the source tab when it was an untouched empty draft.
