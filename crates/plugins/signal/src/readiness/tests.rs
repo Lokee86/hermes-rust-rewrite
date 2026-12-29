@@ -40,6 +40,7 @@ const MANUAL: Timing = Timing {
 struct Fixture {
     version: Mutex<String>,
     version_error: Mutex<bool>,
+    rpc_reply: Mutex<Option<(&'static str, Value)>>,
     single: Mutex<bool>,
     /// Pad the version reply to exactly this many bytes.
     reply_len: Mutex<Option<usize>>,
@@ -123,6 +124,13 @@ async fn rpc(State(daemon): Shared, Json(request): Json<Value>) -> Reply {
             }]});
         }
         other => panic!("unexpected method {other}"),
+    }
+    let replacement = daemon.rpc_reply.lock().unwrap().clone();
+    if let Some((method, value)) = replacement
+        && request["method"] == method
+    {
+        reply = value;
+        reply["id"] = request["id"].clone();
     }
     if let Some(len) = *daemon.reply_len.lock().unwrap() {
         reply["pad"] = json!("");
@@ -257,6 +265,73 @@ impl Operator {
 
     async fn next(&mut self) -> Received {
         timeout(Duration::from_secs(10), self.received.recv()).await.unwrap().unwrap()
+    }
+}
+
+#[test]
+fn rpc_envelopes_preserve_well_formed_successes_and_errors() {
+    for result in [Value::Null, json!({"version":"0.14.10"}), json!([])] {
+        assert!(valid_rpc_reply(&json!({"jsonrpc":"2.0","id":"check","result":result}), "check"));
+    }
+    for code in [-32601, -32602, -32603] {
+        let error = json!({"jsonrpc":"2.0","id":"check",
+            "error":{"code":code,"message":"unavailable","data":{"detail":"private"}}});
+        assert!(valid_rpc_reply(&error, "check"));
+    }
+}
+
+#[test]
+fn rpc_envelopes_reject_wrong_versions_ids_and_error_shapes() {
+    for reply in [
+        json!({"id":"check","result":{}}),
+        json!({"jsonrpc":"1.0","id":"check","result":{}}),
+        json!({"jsonrpc":null,"id":"check","result":{}}),
+        json!({"jsonrpc":"2.0","id":"other","result":{}}),
+        json!({"jsonrpc":"2.0","id":1,"result":{}}),
+        json!({"jsonrpc":"2.0","id":null,"result":{}}),
+        json!({"jsonrpc":"2.0","result":{}}),
+        json!({"jsonrpc":"2.0","id":"check"}),
+        json!({"jsonrpc":"2.0","id":"check","result":{},"error":{"code":-1,"message":"failed"}}),
+        json!({"jsonrpc":"2.0","id":"check","result":null,"error":null}),
+        json!({"jsonrpc":"2.0","id":"check","error":{"code":-32601}}),
+        json!({"jsonrpc":"2.0","id":"check","error":{"message":"failed"}}),
+        json!({"jsonrpc":"2.0","id":"check","error":{"code":-32601,"message":null}}),
+        json!({"jsonrpc":"2.0","id":"check","error":{"code":"-32601","message":"failed"}}),
+        json!({"jsonrpc":"2.0","id":"check","error":{"code":-32601.0,"message":"failed"}}),
+        json!({"jsonrpc":"2.0","id":"check","error":{"code":false,"message":"failed"}}),
+        json!({"jsonrpc":"2.0","id":"check","error":null}),
+        json!([]),
+    ] {
+        assert!(!valid_rpc_reply(&reply, "check"), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn malformed_rpc_replies_never_open_the_receive_stream() {
+    let version = json!({"version":"0.14.10"});
+    let accounts = json!([{"aci":ACI,"number":NUMBER}]);
+    for (method, reply) in [
+        ("version", json!({"jsonrpc":"1.0","result":version})),
+        ("version", json!({"result":version})),
+        ("version", json!({"jsonrpc":"2.0","result":version,
+            "error":{"code":-32603,"message":"private-daemon-detail"}})),
+        ("listAccounts", json!({"jsonrpc":"1.0","result":accounts})),
+        ("listAccounts", json!({"jsonrpc":"2.0","result":accounts,
+            "error":{"code":-32603,"message":"private-daemon-detail"}})),
+        ("listAccounts", json!({"jsonrpc":"2.0","error":{"code":-32601}})),
+        ("listAccounts", json!({"error":{"code":-32601,"message":"private-daemon-detail"}})),
+    ] {
+        let (daemon, endpoint, _server) = Fixture::start().await;
+        *daemon.rpc_reply.lock().unwrap() = Some((method, reply));
+        let mut operator = connect(&endpoint, MANUAL);
+        let state = operator.until(|state| *state != Readiness::Checking).await;
+        assert_eq!(state, Readiness::DaemonUnavailable, "{method}");
+        assert_eq!(daemon.opened.load(Ordering::SeqCst), 0, "{method}");
+        assert!(!serde_json::to_string(&state).unwrap().contains("private-daemon-detail"));
+        *daemon.rpc_reply.lock().unwrap() = None;
+        operator.link.repair();
+        operator.ready().await;
+        assert_eq!(daemon.opened.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -759,6 +834,66 @@ mod intake {
     use std::collections::HashSet;
 
     const PEER: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+    #[tokio::test]
+    async fn protocol_only_frames_advance_without_starting_turns() {
+        let (daemon, endpoint, server) = Fixture::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let model = test_support::Model::new().await;
+        let (ready, mut connected) = mpsc::unbounded_channel();
+        let gateway = model.gateway(root.path(), vec![AdapterConfig {
+            name: "signal-fixture".into(),
+            factory: Arc::new(Owner(ready)),
+            policy: AccessPolicy {
+                users: [format!("aci:{PEER}")].into_iter().collect(),
+                ..Default::default()
+            },
+        }]).await;
+        let ingress = connected.recv().await.unwrap();
+        let device = Device::new(&endpoint, ACI).unwrap();
+        let stream = format!("receive:{}:{}:2", device.endpoint, ACI);
+        let local = LinkedDevice { aci: Uuid::parse_str(ACI).unwrap(), number: Some(NUMBER), device: 2 };
+        let (mut link, incoming) = Link::intake(device, local, ingress.clone()).await.unwrap();
+        while !matches!(link.state(), Readiness::Ready { .. }) {
+            link.changed().await.unwrap();
+        }
+        for (index, message) in [
+            json!({"reaction":{"emoji":"👍","targetSentTimestamp":10}}),
+            json!({"remoteDelete":{"timestamp":10}}),
+            json!({"expiresInSeconds":60,"isExpirationUpdate":true}),
+            json!({"message":" \n","attachments":[]}),
+            json!({"quote":{"id":10,"authorUuid":PEER,"text":"earlier"}}),
+            json!({"message":"hello"}),
+        ].into_iter().enumerate() {
+            let data = json!({"account":NUMBER,"envelope":{
+                "sourceUuid":PEER,"timestamp":index + 1,"dataMessage":message
+            }});
+            let frame = format!("id: 50-{}\nevent: receive\ndata: {data}\n\n", index + 1);
+            daemon.streams.lock().unwrap().last().unwrap().send(Bytes::from(frame)).unwrap();
+        }
+        daemon.say("id: 50-7\nevent: receive\ndata: [\n\n");
+        let ordinary = AtomicUsize::new(0);
+        let error = timeout(Duration::from_secs(20), incoming.run_matching(None, |_| {
+            ordinary.fetch_add(1, Ordering::SeqCst);
+            true
+        }, HashSet::new, async |_| {
+            anyhow::bail!("No attachments expected")
+        })).await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("Malformed Signal event"));
+        assert_eq!(ordinary.load(Ordering::SeqCst), 1);
+        assert_eq!(ingress.checkpoint(stream).await.unwrap().as_deref(), Some("50-6"));
+        timeout(Duration::from_secs(10), async {
+            while model.requests().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let requests = model.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].to_string().contains("hello"));
+        drop(link);
+        gateway.shutdown().await.unwrap();
+        server.stop().await;
+    }
 
     #[tokio::test]
     async fn a_failed_group_admission_replays_from_the_last_committed_frame() {

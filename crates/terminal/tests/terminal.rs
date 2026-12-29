@@ -80,6 +80,28 @@ async fn fixture() -> Result<String> {
     Ok(url)
 }
 
+fn fixture_env(root: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
+    let env = vec![
+        ("HOME", root.as_os_str().to_owned()),
+        ("PATH", std::env::var_os("PATH").unwrap_or_default()),
+    ];
+    #[cfg(windows)]
+    {
+        // Winsock needs SystemRoot. Keep profile and temporary files inside the fixture.
+        let mut env = env;
+        env.push((
+            "SystemRoot",
+            std::env::var_os("SystemRoot").expect("Windows system root"),
+        ));
+        for key in ["USERPROFILE", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA"] {
+            env.push((key, root.as_os_str().to_owned()));
+        }
+        env
+    }
+    #[cfg(not(windows))]
+    env
+}
+
 fn binary(root: &Path, url: &str) -> Command {
     let mut cmd = Command::new(EXE);
     cmd.kill_on_drop(true)
@@ -87,8 +109,7 @@ fn binary(root: &Path, url: &str) -> Command {
         .stdin(Stdio::null())
         .current_dir(root)
         .env_clear()
-        .env("HOME", root)
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .envs(fixture_env(root))
         .env("MERCURY_DATA_DIR", root)
         .env("MERCURY_BASE_URL", url)
         .env("MERCURY_MODEL", "fixture-model")
@@ -168,6 +189,15 @@ async fn interactive_chat_restores_the_terminal() -> Result<()> {
     result?
 }
 
+// Windows ConPTY requests the initial cursor position before rendering.
+fn answer_cursor_query(bytes: &[u8], input: &mut impl Write) -> Result<()> {
+    if bytes.windows(4).any(|window| window == b"\x1b[6n") {
+        input.write_all(b"\x1b[1;1R")?;
+        input.flush()?;
+    }
+    Ok(())
+}
+
 fn chat_pty(root: &Path, url: &str, bare: bool, seed: bool) -> Result<()> {
     let pair = native_pty_system().openpty(PtySize {
         rows: 28,
@@ -177,8 +207,9 @@ fn chat_pty(root: &Path, url: &str, bare: bool, seed: bool) -> Result<()> {
     let mut cmd = CommandBuilder::new(EXE);
     cmd.env_clear();
     cmd.cwd(root);
-    cmd.env("HOME", root);
-    cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    for (key, value) in fixture_env(root) {
+        cmd.env(key, value);
+    }
     cmd.env("TERM", "xterm-256color");
     cmd.env("MERCURY_DATA_DIR", root);
     cmd.env("MERCURY_BASE_URL", url);
@@ -226,6 +257,7 @@ fn chat_pty(root: &Path, url: &str, bare: bool, seed: bool) -> Result<()> {
                             vt.screen().contents()
                         )
                     })?;
+                answer_cursor_query(&bytes, &mut input)?;
                 vt.process(&bytes);
                 if !vt.screen().alternate_screen()
                     && vt
@@ -541,8 +573,9 @@ fn setup_pty(root: &Path, save: bool) -> Result<()> {
     })?;
     let mut cmd = CommandBuilder::new(EXE);
     cmd.env_clear();
-    cmd.env("HOME", root);
-    cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    for (key, value) in fixture_env(root) {
+        cmd.env(key, value);
+    }
     cmd.env("ANTHROPIC_API_KEY", "fixture-private-key");
     cmd.arg("--data-dir");
     cmd.arg(root);
@@ -570,6 +603,7 @@ fn setup_pty(root: &Path, save: bool) -> Result<()> {
         ] {
             while !screen.contains(label) {
                 let chunk = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+                answer_cursor_query(&chunk, &mut input)?;
                 screen.push_str(&String::from_utf8_lossy(&chunk));
             }
             ensure!(!screen.contains("fixture-private-key"));

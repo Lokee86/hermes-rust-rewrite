@@ -106,6 +106,10 @@ pub(crate) async fn lock(path: &Path) -> Result<File> {
     let parent = path.parent().context("Missing OAuth store directory")?;
     std::fs::create_dir_all(parent)?;
     let file = File::options().read(true).write(true).create(true).truncate(false).open(path.with_extension("lock"))?;
+    acquire_lock(file).await
+}
+
+async fn acquire_lock(file: File) -> Result<File> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match file.try_lock_exclusive() {
@@ -130,7 +134,7 @@ fn save(path: &Path, tokens: &Tokens) -> Result<()> {
 pub async fn disconnect() -> Result<()> {
     let path=store_path()?;let _guard=lock(&path).await?;
     let mut marker=NamedTempFile::new_in(path.parent().context("Missing OAuth store directory")?)?;
-    marker.write_all(b"Desktop account disconnected\n")?;marker.as_file().sync_all()?;
+    writeln!(&mut marker, "Desktop account disconnected {}", crate::provider::new_grant_identity())?;marker.as_file().sync_all()?;
     marker.persist(path.with_file_name("portal-disconnected"))?;
     match std::fs::remove_file(path) { Ok(())=>Ok(()),Err(error) if error.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(error)=>Err(error.into()) }
 }
@@ -263,6 +267,51 @@ async fn renew_token(prev: Tokens) -> Result<Tokens> {
     decode(&response.json().await?, Some(&prev))
 }
 
+/// A pending sign-in belongs to the profile and saved account it started with.
+#[derive(Clone)]
+struct LoginTarget {
+    path: PathBuf,
+    profile: std::sync::Arc<same_file::Handle>,
+    grant: Option<String>,
+    stored: Option<[u8; 32]>,
+    disconnected: Option<[u8; 32]>,
+}
+
+impl LoginTarget {
+    async fn capture(path: PathBuf) -> Result<Self> {
+        let parent = path.parent().context("Missing Portal sign-in directory")?;
+        std::fs::create_dir_all(parent)?;
+        let path = parent.canonicalize()?.join(path.file_name().context("Missing Portal sign-in file")?);
+        let _guard = lock(&path).await?;
+        Self::read(path)
+    }
+
+    fn read(path: PathBuf) -> Result<Self> {
+        let stored = file_revision(&path)?;
+        let grant = read_own(&path).ok().flatten().map(|token| token.grant());
+        let disconnected = file_revision(&path.with_file_name("portal-disconnected"))?;
+        let parent = path.parent().context("Missing Portal sign-in directory")?;
+        let profile = std::sync::Arc::new(same_file::Handle::from_path(parent)?);
+        Ok(Self { path, profile, grant, stored, disconnected })
+    }
+
+    fn matches(&self, current: &Self) -> bool {
+        self.profile == current.profile && self.disconnected == current.disconnected && match (&self.grant, &current.grant) {
+            (Some(before), Some(now)) => before == now,
+            _ => self.stored == current.stored,
+        }
+    }
+}
+
+fn file_revision(path: &Path) -> Result<Option<[u8; 32]>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref().try_into().expect("SHA-256 digest"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("Could not read the saved Portal sign-in"),
+    }
+}
+
 #[derive(Clone)]
 pub struct DeviceLogin {
     pub verification_url: String,
@@ -270,19 +319,24 @@ pub struct DeviceLogin {
     device_code: String,
     expires: Instant,
     interval: u64,
+    target: LoginTarget,
 }
 impl std::fmt::Debug for DeviceLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("DeviceLogin([private])") }
 }
 
 pub async fn begin_login() -> Result<DeviceLogin> {
+    let target = LoginTarget::capture(store_path()?).await?;
     let response = client()?.post(format!("{PORTAL}/api/oauth/device/code")).form(&[("client_id",CLIENT_ID),("scope",SCOPE)]).send().await?;
     ensure!(response.status().is_success(),"Nous sign-in returned HTTP {}",response.status());
-    let body: Value = response.json().await?;
+    device_login(response.json().await?, target)
+}
+
+fn device_login(body: Value, target: LoginTarget) -> Result<DeviceLogin> {
     let url = verified_portal_url(body["verification_uri_complete"].as_str().or_else(||body["verification_uri"].as_str()).context("Missing Nous verification URL")?)?;
     Ok(DeviceLogin { verification_url:url.to_string(), user_code:body["user_code"].as_str().context("Missing user code")?.into(),
         device_code:body["device_code"].as_str().context("Missing device code")?.into(), expires:Instant::now()+Duration::from_secs(body["expires_in"].as_u64().unwrap_or(600).min(3600)),
-        interval:body["interval"].as_u64().unwrap_or(5).clamp(1,60) })
+        interval:body["interval"].as_u64().unwrap_or(5).clamp(1,60), target })
 }
 
 impl DeviceLogin {
@@ -292,6 +346,20 @@ impl DeviceLogin {
             result = tokio::time::timeout_at(self.expires,self.poll()) => result.context("Nous sign-in code expired")?,
         }
     }
+    async fn complete(&self, body: &Value) -> Result<()> {
+        let token = decode(body, None)?;
+        let path = &self.target.path;
+        // Only capture may create the store. A delayed reply cannot recreate a moved profile.
+        let file = File::options().read(true).write(true).open(path.with_extension("lock"))
+            .context("Portal profile changed. Start sign-in again.")?;
+        let _guard = acquire_lock(file).await?;
+        let current = LoginTarget::read(path.clone())?;
+        ensure!(self.target.matches(&current), "Portal sign-in changed. Start sign-in again.");
+        save(path, &token)?;
+        // Retire only this profile's guest. Its claim marker remains.
+        crate::free_tier::FreeTier::at(path.parent().context("Missing Portal sign-in directory")?, PORTAL)?.forget()
+    }
+
     async fn poll(&self) -> Result<()> {
         let client = client()?;
         let mut interval = self.interval;
@@ -304,12 +372,7 @@ impl DeviceLogin {
             }
             let body: Value = response.json().await?;
             if status.is_success() {
-                let token = decode(&body,None)?;
-                let path = store_path()?;
-                let _guard = lock(&path).await?;
-                save(&path,&token)?;
-                // The account replaces the free tier; the claim marker keeps it from returning.
-                return crate::free_tier::FreeTier::local()?.forget();
+                return self.complete(&body).await;
             }
             match body["error"].as_str() {
                 Some("authorization_pending") => (),
@@ -399,9 +462,11 @@ mod tests {
 
     #[tokio::test]
     async fn device_login_expires_before_the_first_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = LoginTarget::capture(dir.path().join("portal-oauth.json")).await.unwrap();
         let login = DeviceLogin {
             verification_url: PORTAL.into(), user_code: "fixture".into(), device_code: "fixture".into(),
-            expires: Instant::now() + Duration::from_millis(20), interval: 60,
+            expires: Instant::now() + Duration::from_millis(20), interval: 60, target,
         };
         let error = login.finish(CancellationToken::new()).await.unwrap_err();
         assert_eq!(error.to_string(), "Nous sign-in code expired");
@@ -498,6 +563,187 @@ mod tests {
     }
 
     use serde_json::json;
+
+    fn login_fixture(name: &str) -> Option<PathBuf> {
+        if let Some(root) = std::env::var_os("MERCURY_PORTAL_LOGIN_FIXTURE") {
+            return Some(root.into());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("current")).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact").arg(format!("portal::tests::{name}")).arg("--test-threads=1")
+            .env("MERCURY_PORTAL_LOGIN_FIXTURE", dir.path())
+            .env("MERCURY_DATA_DIR", dir.path().join("current"))
+            .env("HERMES_HOME", dir.path().join("cli"))
+            .output().unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "stdout: {}\nstderr: {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        None
+    }
+
+    fn login_reply(access: &str) -> Value {
+        json!({"access_token": access, "refresh_token": "fixture-refresh",
+            "expires_in": 3600, "scope": SCOPE, "inference_base_url": INFERENCE})
+    }
+
+    #[tokio::test]
+    async fn a_device_login_cannot_recreate_or_take_over_a_replaced_profile() {
+        let Some(root) = login_fixture("a_device_login_cannot_recreate_or_take_over_a_replaced_profile") else { return };
+        let origin = root.join("origin");
+        let path = origin.join("portal-oauth.json");
+        let login = pending_login(path.clone()).await;
+        std::fs::rename(&origin, root.join("renamed")).unwrap();
+        assert!(login.complete(&login_reply("late")).await.is_err());
+        assert!(!origin.exists());
+
+        std::fs::create_dir(&origin).unwrap();
+        let replacement = pending_login(path.clone()).await;
+        assert!(login.complete(&login_reply("late")).await.is_err());
+        assert!(!path.exists());
+        replacement.complete(&login_reply("new")).await.unwrap();
+    }
+
+    #[test]
+    fn only_a_missing_sign_in_file_has_no_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(file_revision(&dir.path().join("missing")).unwrap().is_none());
+        assert!(file_revision(dir.path()).is_err());
+    }
+
+    async fn pending_login(path: PathBuf) -> DeviceLogin {
+        let target = LoginTarget::capture(path).await.unwrap();
+        let start = Instant::now();
+        let login = device_login(serde_json::json!({
+            "verification_uri": PORTAL, "user_code": "fixture-code",
+            "device_code": "fixture-device", "expires_in": 60, "interval": 1,
+        }), target).unwrap();
+        assert!(login.expires >= start + Duration::from_secs(60));
+        assert!(login.expires <= Instant::now() + Duration::from_secs(60));
+        login
+    }
+
+    async fn put_login(path: &Path, token: &Tokens) {
+        let _guard = lock(path).await.unwrap();
+        save(path, token).unwrap();
+    }
+
+    #[tokio::test]
+    async fn device_login_completes_only_in_its_original_profile() {
+        let Some(root) = login_fixture("device_login_completes_only_in_its_original_profile") else { return };
+        let origin = root.join("origin");
+        let current = store_path().unwrap();
+        let other = decode(&login_reply("fixture-other"), None).unwrap();
+        put_login(&current, &other).await;
+        let other_bytes = std::fs::read(&current).unwrap();
+        let login = pending_login(origin.join("portal-oauth.json")).await;
+        let guest = br#"{"token":"fixture-guest","welcome_claim":true}"#;
+        std::fs::write(origin.join("portal-guest.json"), guest).unwrap();
+        std::fs::write(current.with_file_name("portal-guest.json"), guest).unwrap();
+
+        login.complete(&login_reply("fixture-authorized")).await.unwrap();
+
+        assert_eq!(read_own(&origin.join("portal-oauth.json")).unwrap().unwrap().access_token, "fixture-authorized");
+        assert!(std::fs::read(&current).unwrap() == other_bytes, "another profile's sign-in must remain intact");
+        assert!(!origin.join("portal-guest.json").exists());
+        assert!(std::fs::read(current.with_file_name("portal-guest.json")).unwrap() == guest,
+            "another profile's guest must remain intact");
+    }
+
+    #[tokio::test]
+    async fn device_login_cannot_replace_a_newer_grant_with_the_same_bearer() {
+        let Some(_) = login_fixture("device_login_cannot_replace_a_newer_grant_with_the_same_bearer") else { return };
+        let path = store_path().unwrap();
+        let first = decode(&login_reply("fixture-same"), None).unwrap();
+        for stored in [Some(serde_json::to_vec(&first).unwrap()), None, Some(b"not a saved sign-in".to_vec())] {
+            if path.exists() { std::fs::remove_file(&path).unwrap(); }
+            if let Some(bytes) = stored { std::fs::write(&path, bytes).unwrap(); }
+            let login = pending_login(path.clone()).await;
+            let replacement = decode(&login_reply("fixture-same"), None).unwrap();
+            assert_ne!(first.grant(), replacement.grant());
+            put_login(&path, &replacement).await;
+            let current = std::fs::read(&path).unwrap();
+            let guest = path.with_file_name("portal-guest.json");
+            std::fs::write(&guest, b"fixture-guest").unwrap();
+
+            let error = login.complete(&login_reply("fixture-late")).await.unwrap_err();
+
+            assert_eq!(error.to_string(), "Portal sign-in changed. Start sign-in again.");
+            assert!(std::fs::read(&path).unwrap() == current);
+            assert!(guest.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn device_login_cannot_undo_a_later_or_repeated_sign_out() {
+        let Some(_) = login_fixture("device_login_cannot_undo_a_later_or_repeated_sign_out") else { return };
+        let path = store_path().unwrap();
+        let marker = path.with_file_name("portal-disconnected");
+        for already_disconnected in [false, true] {
+            if marker.exists() { std::fs::remove_file(&marker).unwrap(); }
+            if already_disconnected { disconnect().await.unwrap(); }
+            let login = pending_login(path.clone()).await;
+            disconnect().await.unwrap();
+            let disconnected = std::fs::read(&marker).unwrap();
+
+            let error = login.complete(&login_reply("fixture-late")).await.unwrap_err();
+
+            assert_eq!(error.to_string(), "Portal sign-in changed. Start sign-in again.");
+            assert!(!path.exists());
+            assert!(std::fs::read(&marker).unwrap() == disconnected);
+        }
+    }
+
+    #[tokio::test]
+    async fn device_login_rechecks_after_waiting_for_the_store_lock() {
+        let Some(_) = login_fixture("device_login_rechecks_after_waiting_for_the_store_lock") else { return };
+        let path = store_path().unwrap();
+        put_login(&path, &decode(&login_reply("fixture-original"), None).unwrap()).await;
+        let login = pending_login(path.clone()).await;
+        let guard = lock(&path).await.unwrap();
+        let reply = login_reply("fixture-late");
+        let mut completing = Box::pin(login.complete(&reply));
+        assert!(futures_util::poll!(&mut completing).is_pending());
+        let replacement = decode(&login_reply("fixture-replacement"), None).unwrap();
+        save(&path, &replacement).unwrap();
+        let current = std::fs::read(&path).unwrap();
+        drop(guard);
+
+        let error = completing.await.unwrap_err();
+
+        assert_eq!(error.to_string(), "Portal sign-in changed. Start sign-in again.");
+        assert!(std::fs::read(path).unwrap() == current);
+    }
+
+    #[tokio::test]
+    async fn device_login_allows_refresh_of_the_original_grant() {
+        let Some(_) = login_fixture("device_login_allows_refresh_of_the_original_grant") else { return };
+        let path = store_path().unwrap();
+        let first = decode(&login_reply("fixture-original"), None).unwrap();
+        put_login(&path, &first).await;
+        let login = pending_login(path.clone()).await;
+        let renewed = decode(&login_reply("fixture-renewed"), Some(&first)).unwrap();
+        assert_eq!(renewed.grant(), first.grant());
+        put_login(&path, &renewed).await;
+
+        login.complete(&login_reply("fixture-authorized")).await.unwrap();
+
+        let saved = read_own(&path).unwrap().unwrap();
+        assert_eq!(saved.access_token, "fixture-authorized");
+        assert_ne!(saved.grant(), first.grant());
+    }
+
+    #[tokio::test]
+    async fn device_login_can_repair_an_unchanged_malformed_store() {
+        let Some(_) = login_fixture("device_login_can_repair_an_unchanged_malformed_store") else { return };
+        let path = store_path().unwrap();
+        std::fs::write(&path, b"not a saved sign-in").unwrap();
+        let login = pending_login(path.clone()).await;
+
+        login.complete(&login_reply("fixture-repaired")).await.unwrap();
+
+        assert_eq!(read_own(&path).unwrap().unwrap().access_token, "fixture-repaired");
+    }
+
     #[test] fn verifies_credential_destination_and_scope() {
         let good=json!({"access_token":"sample","refresh_token":"refresh","expires_in":3600,"scope":"inference:invoke","inference_base_url":WELCOME});
         let original=decode(&good,None).unwrap();

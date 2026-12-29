@@ -122,6 +122,7 @@ mod archive_restore;
 mod import_tests;
 #[path = "interaction_tests/remote_inbox_tests.rs"]
 mod remote_inbox;
+pub(crate) mod accessibility_tests;
 mod approval_reconnect_tests;
 
 fn test_root() -> PathBuf {

@@ -10,6 +10,10 @@
 
 在歡迎畫面選擇 **繁體中文**，再按 **個人化設定**。日後可到 **設定 → 外觀 → 介面語言** 切換。Mercury 會將選項儲存在目前設定檔的 `appearance-preferences.json`。選擇沿用系統語言時，可在啟動前設定環境變數 `MERCURY_LANGUAGE=zh-Hant`。
 
+## 使用螢幕閱讀器
+
+在桌面主視窗中，用螢幕閱讀器瀏覽可見的對話。開啟命令面板後，閱讀器會讀出目前的選項，面板後方的對話會隱藏。按 Escape 返回聊天。按 **Ctrl+K**（macOS 上按 **Command+K**），搜尋 **Attach file** 加入檔案。只有一項工具要求待處理時，先核對工具名稱和引數，再搜尋 **Allow once** 或 **Deny**。在供應商設定中，用 Tab 和 Shift+Tab 切換欄位。API 金鑰欄位只報告焦點和標籤，不讀出金鑰。各平台的實際報讀驗證請見 [#298](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/298)。
+
 ## 連接模型
 
 如果已有支援的訂閱或 API 金鑰，請到 **設定 → 供應商** 選擇相應的登入方式。若要使用中國大陸的模型服務，請先在供應商的管理介面確認帳戶可用的地區、相容 API 和模型 ID。

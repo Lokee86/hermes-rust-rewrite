@@ -83,11 +83,8 @@ enum Action {
     Setup,
     /// Update the CLI from the installation channel.
     Update {
-        /// Follow the terminal preview branch.
-        #[arg(long, conflicts_with = "main")]
-        preview: bool,
-        /// Switch to the main branch.
-        #[arg(long)]
+        /// Follow main for source installations.
+        #[arg(long, alias = "preview")]
         main: bool,
     },
     /// List terminal provider names and key variables offline.
@@ -199,7 +196,7 @@ pub async fn run() -> Result<()> {
         "Provider selection requires a new chat"
     );
     match &options.command {
-        Some(Action::Update { preview, main }) => return crate::launcher::update(*preview, *main),
+        Some(Action::Update { main }) => return crate::launcher::update(*main),
         Some(Action::Providers) => {
             crate::providers::list()?;
             return Ok(());
@@ -761,7 +758,7 @@ async fn interactive(mut ui: Ui, seed: Option<String>) -> Result<()> {
         .await
         .context("Terminal input stopped unexpectedly")??;
     if result? {
-        crate::launcher::update(false, false)?;
+        crate::launcher::update(false)?;
     }
     Ok(())
 }

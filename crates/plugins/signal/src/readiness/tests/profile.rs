@@ -471,6 +471,32 @@ async fn a_failed_number_lookup_replays_then_skips_a_confirmed_mismatch() {
 }
 
 #[tokio::test]
+async fn an_ambiguous_preflight_reply_cannot_dispatch_a_message() {
+    let (daemon, endpoint, server) = Fixture::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let (model, owner) = live(&daemon, &endpoint, root.path()).await;
+    *daemon.rpc_reply.lock().unwrap() = Some(("version", json!({
+        "jsonrpc":"2.0","result":{"version":"0.14.10"},
+        "error":{"code":-32603,"message":"private-daemon-detail"}
+    })));
+    message_for(&daemon, ACI, 1, PEER, json!({"message":"hello"}));
+    let snapshot = status(&owner, |s| {
+        let row = &s["deliveries"][0];
+        row["attempt"].as_u64().is_some_and(|n| n > 0)
+            && matches!(row["part_state"].as_str(), Some("pending" | "sent"))
+    }).await;
+    assert_eq!(snapshot["deliveries"][0]["part_state"], "pending");
+    assert!(daemon.sent.lock().unwrap().is_empty());
+    assert!(!snapshot.to_string().contains("private-daemon-detail"));
+    *daemon.rpc_reply.lock().unwrap() = None;
+    status(&owner, |s| s["deliveries"][0]["part_state"] == "sent").await;
+    assert_eq!(model.requests().len(), 1);
+    assert_eq!(daemon.sent.lock().unwrap().len(), 1);
+    owner.shutdown().await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn stream_loss_during_preflight_retries_an_unsent_reply() {
     let (daemon, endpoint, server) = Fixture::start().await;
     let root = tempfile::tempdir().unwrap();

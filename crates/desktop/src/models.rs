@@ -70,6 +70,7 @@ impl std::fmt::Debug for Action {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Preset {
+    Plugin(mercury_engine::model_provider::PluginId),
     Nous,
     OpenRouter,
     OpenAi,
@@ -77,6 +78,7 @@ pub(super) enum Preset {
     GoogleAiStudio,
     MartLlm,
     HaryAi,
+    TrustedRouter,
     OpenCodeGo,
     CommandCode,
     /// An endpoint the user describes from scratch: no name and no address to delete first.
@@ -90,6 +92,7 @@ pub(super) enum Preset {
 impl Preset {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Plugin(id) => id.provider().name,
             Self::Nous => "Nous Portal",
             Self::OpenRouter => "OpenRouter",
             Self::OpenAi => "OpenAI",
@@ -97,6 +100,7 @@ impl Preset {
             Self::GoogleAiStudio => "Google AI Studio",
             Self::MartLlm => "MartLLM",
             Self::HaryAi => "HaryAI",
+            Self::TrustedRouter => "TrustedRouter",
             Self::OpenCodeGo => "OpenCode Go",
             Self::CommandCode => "Command Code",
             Self::Custom => "",
@@ -113,11 +117,21 @@ impl Preset {
         match self {
             Self::Nous => settings::View::Accounts,
             Self::Custom | Self::Ollama | Self::LmStudio | Self::LlamaCpp | Self::Vllm | Self::CliProxyApi => settings::View::CustomEndpoints,
-            Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::GoogleAiStudio | Self::MartLlm | Self::HaryAi | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
+            Self::Plugin(_) | Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::GoogleAiStudio | Self::MartLlm | Self::HaryAi | Self::TrustedRouter | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
+        }
+    }
+    fn kind(self) -> ProviderKind {
+        match self {
+            Self::Plugin(id) => ProviderKind::Plugin(id),
+            Self::CliProxyApi => ProviderKind::CliProxyApi,
+            Self::OpenCodeGo => ProviderKind::OpenCodeGo,
+            Self::CommandCode => ProviderKind::CommandCode,
+            _ => ProviderKind::Auto,
         }
     }
     fn base(self) -> &'static str {
         match self {
+            Self::Plugin(id) => id.provider().base_url,
             Self::Nous => portal::INFERENCE,
             Self::OpenRouter => mercury_engine::OPENROUTER,
             Self::OpenAi => mercury_engine::OPENAI,
@@ -125,6 +139,7 @@ impl Preset {
             Self::GoogleAiStudio => mercury_engine::GOOGLE_AI_STUDIO,
             Self::MartLlm => mercury_engine::MARTLLM,
             Self::HaryAi => mercury_engine::HARYAI,
+            Self::TrustedRouter => mercury_engine::TRUSTEDROUTER,
             Self::OpenCodeGo => OPENCODE_GO,
             Self::CommandCode => mercury_engine::COMMANDCODE,
             Self::Custom => "",
@@ -1238,12 +1253,7 @@ impl Mercury {
                 self.settings_view = preset.page();
                 self.screen = Screen::Provider;
                 self.config = Config {
-                    kind: match preset {
-                        Preset::CliProxyApi => ProviderKind::CliProxyApi,
-                        Preset::OpenCodeGo => ProviderKind::OpenCodeGo,
-                        Preset::CommandCode => ProviderKind::CommandCode,
-                        _ => ProviderKind::Auto,
-                    },
+                    kind: preset.kind(),
                     commandcode_env_zdr: None,
                     cliproxyapi: None,
                     base_url: preset.base().into(),
@@ -1971,6 +1981,9 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
     content.into()
 }
 pub(super) fn builtin_api_key_provider(kind: ProviderKind, base_url: &str) -> Option<&'static str> {
+    if let ProviderKind::Plugin(id) = kind {
+        return Some(id.provider().name);
+    }
     if kind == ProviderKind::OpenCodeGo {
         return Some("OpenCode Go");
     }
@@ -1987,6 +2000,7 @@ pub(super) fn builtin_api_key_provider(kind: ProviderKind, base_url: &str) -> Op
         "generativelanguage.googleapis.com" => Some("Google AI Studio"),
         "api.martllm.com" => Some("MartLLM"),
         "api.haryai.com" => Some("HaryAI"),
+        "api.trustedrouter.com" => Some("TrustedRouter"),
         _ => None,
     }
 }
@@ -2185,7 +2199,7 @@ fn catalog_groups(app: &Mercury) -> Vec<(Option<&str>, Vec<&Model>)> {
     sections
 }
 
-const SEARCH_INPUT: &str = "models-search";
+pub(super) const SEARCH_INPUT: &str = "models-search";
 const FOCUS_TARGETS: [&str; 11] = [
     super::COMPOSER_ID,
     "mercury-session-search",
@@ -2295,6 +2309,7 @@ mod tests {
         assert_eq!((Preset::GoogleAiStudio.name(), Preset::GoogleAiStudio.base()), ("Google AI Studio", mercury_engine::GOOGLE_AI_STUDIO));
         assert_eq!((Preset::MartLlm.name(), Preset::MartLlm.base()), ("MartLLM", mercury_engine::MARTLLM));
         assert_eq!((Preset::HaryAi.name(), Preset::HaryAi.base()), ("HaryAI", mercury_engine::HARYAI));
+        assert_eq!((Preset::TrustedRouter.name(), Preset::TrustedRouter.base()), ("TrustedRouter", mercury_engine::TRUSTEDROUTER));
         assert_eq!((Preset::OpenCodeGo.name(), Preset::OpenCodeGo.base()), ("OpenCode Go", OPENCODE_GO));
         assert_eq!((Preset::CommandCode.name(), Preset::CommandCode.base()), ("Command Code", mercury_engine::COMMANDCODE));
         assert_eq!((Preset::Custom.name(), Preset::Custom.base()), ("", ""), "a new endpoint starts empty");
@@ -2347,6 +2362,21 @@ mod tests {
             assert_eq!(app.config.base_url, mercury_engine::HARYAI);
             assert_eq!(app.models.endpoint_name, "HaryAI");
             assert_eq!(provider_label(&app), "HaryAI");
+        });
+    }
+
+    #[test]
+    fn trustedrouter_preset_selects_api_keys_view_and_base_url() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.portal_connected = false;
+            app.models.endpoints.clear();
+            let _ = app.update(Message::Models(Action::Preset(Preset::TrustedRouter)));
+            assert_eq!(app.settings_view, settings::View::ApiKeys);
+            assert_eq!(app.config.kind, ProviderKind::Auto);
+            assert_eq!(app.config.base_url, mercury_engine::TRUSTEDROUTER);
+            assert_eq!(app.models.endpoint_name, "TrustedRouter");
+            assert_eq!(provider_label(&app), "TrustedRouter");
         });
     }
 
@@ -2709,6 +2739,7 @@ mod tests {
                 ("https://generativelanguage.googleapis.com/v1beta/openai", "Google AI Studio"),
                 ("https://api.martllm.com/v1", "MartLLM"),
                 ("https://api.haryai.com/v1", "HaryAI"),
+                ("https://api.trustedrouter.com/v1", "TrustedRouter"),
                 ("https://example.test/v1", "Custom endpoint"),
             ] {
                 app.config.base_url = base.into();
@@ -2903,6 +2934,37 @@ mod tests {
             assert_eq!(pick(&mut app, "unlisted", None), "seed");
             assert_eq!(pick(&mut app, portal::AUTO_MODEL, Some("team")), "seed", "Auto has no group");
             assert_eq!(pick(&mut app, portal::AUTO_MODEL, None), portal::AUTO_MODEL);
+        });
+    }
+
+    #[test]
+    fn model_provider_preset_requires_an_explicit_key_and_model() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            mercury_gateway::register_model_providers().unwrap();
+            let id = mercury_engine::model_provider::PluginId::lookup("claude-api").unwrap();
+            let (mut app, _) = crate::Mercury::new();
+            app.config.api_key = "other-provider".into();
+            let _ = app.update(Message::Models(Action::Preset(Preset::Plugin(id))));
+            assert_eq!(app.config.kind, ProviderKind::Plugin(id));
+            assert_eq!(app.config.base_url, mercury_engine::ANTHROPIC);
+            assert_eq!(app.models.endpoint_name, "Claude API (paid)");
+            assert!(app.config.api_key.is_empty());
+            assert!(app.config.model.is_empty());
+            assert_eq!(app.settings_view, settings::View::ApiKeys);
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            app.config.model = "claude-fixture".into();
+            app.config.api_key = "sk-ant-api03-fixture".into();
+            let old = Config { kind: ProviderKind::Auto, api_key: "old-key".into(), ..app.config.clone() };
+            let legacy = vault.save(None, "Anthropic", &old).unwrap();
+            let saved = vault.save(None, "Claude API", &app.config).unwrap();
+            let endpoints = vault.list().unwrap();
+            let mut restored = Config { api_key: String::new(), ..app.config.clone() };
+            let profile = restore_endpoint(&vault, &endpoints, &mut restored, Some(&legacy.id)).unwrap().unwrap();
+            assert_eq!(profile.id, saved.id);
+            assert_eq!(restored.api_key, "sk-ant-api03-fixture");
+            assert_eq!(restored.kind, ProviderKind::Plugin(id));
+            assert_eq!(vault.config(&legacy.id).unwrap().api_key, "old-key");
         });
     }
 

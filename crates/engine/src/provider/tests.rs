@@ -1,4 +1,5 @@
 mod interrupted_batch;
+mod model_plugin;
 mod persistent;
 use super::*;
 use crate::usage::Meter;
@@ -363,6 +364,37 @@ fn catalog_requests_use_provider_routes_and_authentication() {
     }
 }
 
+#[test]
+fn trustedrouter_reads_its_public_catalog_without_the_key() {
+    let provider = Provider::new(Config { api_key: "trustedrouter-fixture-key".into(), ..config(TRUSTEDROUTER) }).unwrap();
+    let mut requests = provider.catalog_requests().unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = requests.remove(0).build().unwrap();
+    assert_eq!(request.url().as_str(), "https://api.trustedrouter.com/v1/models?output_modalities=text");
+    assert_eq!(request.headers()["accept"], "application/json");
+    assert!(request.headers().get("authorization").is_none());
+
+    let missing = Provider::new(Config { api_key: String::new(), ..config(TRUSTEDROUTER) });
+    assert!(missing.err().unwrap().to_string().contains("Enter your provider API key"));
+}
+
+#[test]
+fn only_trustedrouter_requests_name_the_app() {
+    for (base, title) in [
+        (TRUSTEDROUTER, Some("Mercury")),
+        (OPENROUTER, None),
+        ("https://api.trustedrouter.com.evil.example/v1", None),
+    ] {
+        let provider = Provider::new(Config { api_key: "title-fixture-key".into(), ..config(base) }).unwrap();
+        let request = provider
+            .post(&provider.endpoint, &json!({}), "application/json", "title-fixture-key")
+            .build()
+            .unwrap();
+        assert_eq!(request.headers().get("x-title").map(|value| value.to_str().unwrap()), title, "{base}");
+        assert_eq!(request.headers()["authorization"], "Bearer title-fixture-key");
+    }
+}
+
 #[tokio::test]
 async fn structured_completion_uses_the_native_provider_request() {
     let router = Router::new()
@@ -461,6 +493,11 @@ fn endpoint_detection_preserves_explicit_paths_and_supports_ipv6_loopback() {
             "https://api.haryai.com/v1/chat/completions",
         ),
         (
+            TRUSTEDROUTER,
+            Protocol::OpenAi,
+            "https://api.trustedrouter.com/v1/chat/completions",
+        ),
+        (
             "https://api.anthropic.com",
             Protocol::Anthropic,
             "https://api.anthropic.com/v1/messages",
@@ -523,6 +560,11 @@ fn credential_fallback_is_limited_to_exact_official_origins_and_paths() {
         official_key_env("https://api.haryai.com/v1/chat/completions"),
         Some("HARYAI_API_KEY")
     );
+    assert_eq!(official_key_env(TRUSTEDROUTER), Some("TRUSTEDROUTER_API_KEY"));
+    assert_eq!(
+        official_key_env("https://api.trustedrouter.com/v1/chat/completions"),
+        Some("TRUSTEDROUTER_API_KEY")
+    );
     assert_eq!(official_key_env(OPENCODE_GO), Some("OPENCODE_GO_API_KEY"));
     assert_eq!(official_key_env("https://opencode.ai/zen/go/v1/"), Some("OPENCODE_GO_API_KEY"));
     for base in [
@@ -534,6 +576,8 @@ fn credential_fallback_is_limited_to_exact_official_origins_and_paths() {
         "https://user@api.openai.com/v1",
         "https://api.openai.com/v1?api_key=wrong",
         "https://generativelanguage.googleapis.com/v1beta/models",
+        "https://api.trustedrouter.com/custom",
+        "https://api.trustedrouter.com.evil.example/v1",
         crate::portal::INFERENCE,
     ] {
         assert_eq!(official_key_env(base), None);

@@ -89,7 +89,11 @@ fn routing_warning(label: &str, blocks: &[&Yaml]) -> String {
     format!(" Resolve conflicting {label} settings ({}) in the source profile and preview again.", differing.join(", "))
 }
 
-pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
+pub(super) fn items(
+    root: &Path,
+    config: &Yaml,
+    digests: &mut BTreeMap<String, String>,
+) -> Result<Vec<PreviewItem>> {
     let mut items = vec![];
     let mut present = BTreeSet::new();
     for name in env_keys(&root.join(".env"))? {
@@ -130,6 +134,9 @@ pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
         });
     }
     let legacy = match read_small(&root.join("gateway.json"))?
+        .inspect(|bytes| {
+            digests.insert("gateway.json".into(), crate::native_backup::sha256(bytes));
+        })
         .map(|bytes| serde_json::from_slice::<Yaml>(&bytes))
         .transpose()
     {

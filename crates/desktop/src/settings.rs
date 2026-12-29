@@ -548,6 +548,9 @@ fn api_key_editor(app: &Mercury) -> Element<'_, Message> {
     } else {
         section = section.push(text(super::models::provider_label(app)).size(14).font(semibold()));
     }
+    if app.config.kind.is_plugin() {
+        section = section.push(text(tr("API usage is billed separately. Subscription logins and automatic fallback are disabled.")).size(12).color(p.muted));
+    }
     let key = text_input(tr("Paste API key"), &app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
     let model = text_input(tr("Model ID"), &app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
     let name = text_input(tr("Endpoint name"), &app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
@@ -577,7 +580,12 @@ fn api_keys(app: &Mercury) -> Element<'_, Message> {
     use super::models::{Action, Preset};
     let p=ui::palette(app.dark);
     let mut content=column![section_heading("key",tr("API keys"),app.dark)].spacing(12);
-    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::GoogleAiStudio,Preset::MartLlm,Preset::HaryAi,Preset::OpenCodeGo,Preset::CommandCode] {
+    let plugins = mercury_engine::model_provider::registered();
+    let has_claude_api = plugins.iter().any(|id| id.as_str() == "claude-api");
+    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::GoogleAiStudio,Preset::MartLlm,Preset::HaryAi,Preset::TrustedRouter,Preset::OpenCodeGo,Preset::CommandCode]
+        .into_iter().filter(|preset| *preset != Preset::Anthropic || !has_claude_api)
+        .chain(plugins.into_iter().map(Preset::Plugin))
+    {
         content=content.push(button(row![text(tr(preset.name())).size(14).font(semibold()),Space::new().width(Fill),icon("chevron",16.0,p.muted)].spacing(10)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(preset)))).padding([10,12]).width(Fill).style(button::text));
     }
     if app.is_portal() {
@@ -891,7 +899,7 @@ pub(super) fn icon(name: &str, size: f32, color: Color) -> Element<'static, Mess
 
 /// Port of about-settings.tsx: VersionHero (BrandMark, app name, version ·
 /// channel), the Updates section, and the VersionDetails card.
-fn about(app:&Mercury)->Element<'_,Message>{
+pub(super) fn about(app:&Mercury)->Element<'_,Message>{
     let p=ui::palette(app.dark);
     let revision=super::statusbar::source_revision();
     let version=crate::updates::current();
@@ -907,8 +915,7 @@ fn about(app:&Mercury)->Element<'_,Message>{
     let state=&app.updates;
     let act=|action|Message::Updates(action);
     let mut buttons=row![].spacing(8);
-    if state.update.is_some()&&state.saved.is_none() {buttons=buttons.push(button(text(tr("Download update")).size(12)).padding([5,10]).on_press_maybe((!state.busy).then(||act(super::updates::Action::Download))));}
-    if state.saved.is_some() {buttons=buttons.push(button(text(if cfg!(target_os="linux") {tr("Show in folder")} else {tr("Quit and install")}).size(12)).padding([5,10]).on_press_maybe((!state.busy).then(||act(super::updates::Action::Install))));}
+    if state.update.is_some() {buttons=buttons.push(button(text(tr("Update now")).size(12)).padding([5,10]).on_press_maybe((!state.busy).then(||act(super::updates::Action::UpdateNow))));}
     buttons=buttons.push(button(text(if state.busy {tr("Working…")} else {tr("Check for updates")}).size(12)).padding([5,10]).style(ui::quiet_button).on_press_maybe((!state.busy).then(||act(super::updates::Action::Check))))
         .push(button(text(tr("Release notes")).size(12)).padding([5,10]).style(ui::quiet_button).on_press(Message::Link(super::updates::RELEASES.into())));
     let updates=card(column![
@@ -1093,6 +1100,19 @@ mod endpoint_text_tests {
             &mut messages,
         );
         messages
+    }
+
+    #[test]
+    fn registering_claude_replaces_only_the_anthropic_preset() {
+        use crate::interaction_tests::{element_texts, isolated_ui_test};
+        isolated_ui_test(|| {
+            mercury_gateway::register_model_providers().unwrap();
+            let app = sample_api_key_app();
+            let labels = element_texts(api_keys(&app));
+            assert!(labels.iter().any(|label| label == "OpenRouter"));
+            assert!(!labels.iter().any(|label| label == "Anthropic"));
+            assert_eq!(labels.iter().filter(|label| *label == "Claude API (paid)").count(), 1);
+        });
     }
 
     #[test]

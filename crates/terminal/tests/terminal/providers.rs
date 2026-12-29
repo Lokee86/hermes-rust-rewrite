@@ -147,8 +147,9 @@ fn exercise_picker(root: &Path, url: &str) -> Result<()> {
     })?;
     let mut cmd = CommandBuilder::new(EXE);
     cmd.env_clear();
-    cmd.env("HOME", root);
-    cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    for (key, value) in fixture_env(root) {
+        cmd.env(key, value);
+    }
     cmd.env("NO_COLOR", "1");
     cmd.env("SSH_TTY", "fixture");
     cmd.arg("--data-dir");
@@ -183,6 +184,7 @@ fn exercise_picker(root: &Path, url: &str) -> Result<()> {
                 let chunk = rx
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     .with_context(|| format!("waiting for {label}"))?;
+                answer_cursor_query(&chunk, &mut input)?;
                 screen.push_str(&String::from_utf8_lossy(&chunk));
             }
             ensure!(!screen.contains("fixture-only-secret"));

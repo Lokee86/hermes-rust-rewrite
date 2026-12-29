@@ -256,10 +256,7 @@ impl State {
                 self.notice = None;
                 return Task::perform(async move {
                     let token = info.owner.local_token().await.map_err(|e| format!("{e:#}"))?;
-                    let response = reqwest::Client::new().get(format!("{}/api/status", info.http_url)).bearer_auth(&token).send().await.map_err(|e| e.to_string())?;
-                    if !response.status().is_success() { return Err(crate::tr_format!("Could not check owner enrollment ({}).", "无法检查所有者注册状态（{}）。", "無法檢查擁有者註冊狀態（{}）。", response.status())); }
-                    let status: Value = response.json().await.map_err(|e| e.to_string())?;
-                    if status["oauth_owner_enrolled"] == true { return Err(tr("An OAuth owner is already enrolled.").into()); }
+                    check_owner_enrollment(&info.http_url, &token).await?;
                     super::gateway_oauth::mercury_sign_in(info.profile_root, info.http_url, Some(token), true).await
                 }, Action::Enrolled);
             }
@@ -285,6 +282,32 @@ impl State {
         }
         Task::none()
     }
+}
+
+
+async fn check_owner_enrollment(http_url: &str, token: &str) -> Result<(), String> {
+    let response = super::gateway_oauth::client()?
+        .get(format!("{http_url}/api/status"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| mercury_engine::redacted_request_error("Could not check owner enrollment", e.without_url(), &[token]).to_string())?;
+    if !response.status().is_success() {
+        return Err(crate::tr_format!(
+            "Could not check owner enrollment ({}).",
+            "无法检查所有者注册状态（{}）。",
+            "無法檢查擁有者註冊狀態（{}）。",
+            response.status()
+        ));
+    }
+    let status: Value = response
+        .json()
+        .await
+        .map_err(|e| mercury_engine::redacted_request_error("Invalid owner enrollment response", e.without_url(), &[token]).to_string())?;
+    if status["oauth_owner_enrolled"] == true {
+        return Err(tr("An OAuth owner is already enrolled.").into());
+    }
+    Ok(())
 }
 
 pub(super) async fn catalog_request(
@@ -450,4 +473,85 @@ fn detail<'a>(label: &'a str, value: &str, dark: bool) -> Element<'a, Message> {
     ]
     .spacing(12)
     .into()
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+    use axum::{Json, Router, routing::get};
+    use serde_json::json;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    #[tokio::test]
+    async fn owner_enrollment_status_check_bypasses_proxies_and_redacts_token() {
+        if let Some(target) = std::env::var_os("MERCURY_NO_PROXY_TARGET") {
+            let target = target.to_string_lossy().into_owned();
+            check_owner_enrollment(&target, "local-owner-bearer-555").await.unwrap();
+            let enrolled = check_owner_enrollment(&target, "local-owner-bearer-555").await.unwrap_err();
+            assert_eq!(enrolled, tr("An OAuth owner is already enrolled."));
+            let err = check_owner_enrollment("http://127.0.0.1:1/local-owner-bearer-555", "local-owner-bearer-555")
+                .await
+                .unwrap_err();
+            assert!(err.contains("Could not check owner enrollment"), "{err}");
+            assert!(!err.contains("local-owner-bearer-555"), "{err}");
+            return;
+        }
+
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_clone = direct_hits.clone();
+        let app = Router::new().route(
+            "/api/status",
+            get(move |headers: axum::http::HeaderMap| {
+                let hits = direct_hits_clone.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer local-owner-bearer-555");
+                    let enrolled = hits.fetch_add(1, Ordering::SeqCst) > 0;
+                    Json(json!({"oauth_owner_enrolled": enrolled}))
+                }
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_base = format!("http://{}", target_listener.local_addr().unwrap());
+        let target_server = tokio::spawn(async move { axum::serve(target_listener, app).await.unwrap() });
+
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_clone = proxy_hits.clone();
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+        let proxy_server = tokio::spawn(async move {
+            while let Ok((_stream, _)) = proxy_listener.accept().await {
+                proxy_hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_gateway::enrollment_tests::owner_enrollment_status_check_bypasses_proxies_and_redacts_token",
+            ])
+            .env("MERCURY_NO_PROXY_TARGET", &target_base)
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .await
+            .unwrap();
+
+        target_server.abort();
+        proxy_server.abort();
+
+        assert!(
+            result.status.success(),
+            "child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+    }
 }

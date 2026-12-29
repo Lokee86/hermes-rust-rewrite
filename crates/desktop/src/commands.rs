@@ -17,7 +17,7 @@ use iced::{
 };
 use std::fmt;
 
-const INPUT_ID: &str = "mercury-command-palette-input";
+pub(super) const INPUT_ID: &str = "mercury-command-palette-input";
 const LIST_ID: &str = "mercury-command-palette-list";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,13 +471,38 @@ impl crate::Mercury {
             allow,
         ))
     }
+
+    pub(super) fn answer_pending_approval(
+        &mut self,
+        allow: bool,
+        window: iced::window::Id,
+        event: &keyboard::Event,
+    ) -> Task<crate::Message> {
+        if self.webview.window != Some(window)
+            || !self.main_window_uncovered()
+            || self.vault.has_dialog()
+            || self.reasoning.anchor.is_some()
+            || self.layout_menu || self.attach_menu || self.statusbar.menu.is_some()
+            || matches!(event, keyboard::Event::KeyPressed { repeat: true, .. })
+        {
+            return Task::none();
+        }
+        let Some(review) = PendingReview::capture(self) else {
+            return Task::none();
+        };
+        self.update(crate::Message::Approve(
+            review.call.id,
+            review.generation,
+            allow,
+        ))
+    }
 }
 
 #[derive(Default)]
 pub struct Commands {
     review: Option<PendingReview>,
     open: bool,
-    query: String,
+    pub(super) query: String,
     selected: usize,
     context: Context,
     bindings: Vec<(Command, Vec<String>)>,
@@ -515,6 +540,10 @@ impl Commands {
         self.selected = selected
             .and_then(|command| items.iter().position(|item| item.command == command))
             .unwrap_or(0);
+    }
+    pub(super) fn selected_label(&self, portal: bool) -> Option<&'static str> {
+        if !self.is_open() { return None; }
+        self.visible().get(self.selected).map(|item| item.display_label(portal))
     }
     pub fn selected_command(&self) -> Option<Command> {
         self.visible().get(self.selected).map(|item| item.command)
@@ -975,6 +1004,97 @@ mod tests {
         assert!(app.commands.review.is_none());
         assert!(iced_runtime::task::into_stream(app.answer_palette_review(false)).is_none());
         assert_eq!(app.composer.text(), "Draft to keep");
+
+        let _ = app.update(AppMessage::Onboarding(crate::onboarding::Action::Close));
+        assert!(app.main_window_uncovered());
+        // Only a fresh press in the uncovered main window may answer the card.
+        use keyboard::{Key, Location, Modifiers, key::{Code, Named, Physical}};
+        let main = app.webview.window.unwrap();
+        let decide = |app: &mut crate::Mercury, window, repeat, allow| {
+            let (key, code) = if allow { (Named::Enter, Code::Enter) } else { (Named::Backspace, Code::Backspace) };
+            let event = keyboard::Event::KeyPressed {
+                key: Key::Named(key),
+                modified_key: Key::Named(key),
+                physical_key: Physical::Code(code),
+                location: Location::Standard,
+                modifiers: Modifiers::COMMAND | Modifiers::ALT,
+                text: None,
+                repeat,
+            };
+            iced_runtime::task::into_stream(app.dispatch_keyboard(event, iced::event::Status::Captured, window)).is_some()
+        };
+        app.approvals.clear();
+        assert!(!decide(app, main, false, true));
+        app.approvals.push(approval());
+        for allow in [true, false] {
+            assert!(!decide(app, iced::window::Id::unique(), false, allow));
+            assert!(!decide(app, main, true, allow));
+            app.models.picker = true;
+            assert!(!decide(app, main, false, allow));
+            app.models.picker = false;
+            app.layout_menu = true;
+            assert!(!decide(app, main, false, allow));
+            app.layout_menu = false;
+            app.attach_menu = true;
+            assert!(!decide(app, main, false, allow));
+            app.attach_menu = false;
+            app.statusbar.menu = Some(crate::statusbar::Menu::Resources);
+            assert!(!decide(app, main, false, allow));
+            app.statusbar.menu = None;
+            app.reasoning.anchor = Some(iced::Rectangle::default());
+            assert!(!decide(app, main, false, allow));
+            app.reasoning.anchor = None;
+        }
+        // The reasoning menu handles Enter before the approval shortcut. Exercise
+        // the vault guard independently, with only the empty credential form open.
+        {
+            use crate::vault;
+            use iced::futures::StreamExt;
+            let load = vault::update(app, vault::Message::Refresh);
+            let mut actions = iced_runtime::task::into_stream(load).unwrap();
+            while let Some(action) = actions.next().await {
+                if let iced_runtime::Action::Output(AppMessage::Vault(message)) = action {
+                    let _ = vault::update(app, message);
+                }
+            }
+            let _ = vault::update(app, vault::Message::Add);
+            assert!(app.vault.has_dialog());
+            assert!(!decide(app, main, false, true));
+            assert!(!decide(app, main, false, false));
+            let _ = vault::update(app, vault::Message::Cancel);
+            assert!(!app.vault.has_dialog());
+        }
+        assert!(decide(app, main, false, true));
+        assert!(decide(app, main, false, false));
+        app.approvals.push(approval());
+        assert!(!decide(app, main, false, false));
+        app.approvals.pop();
+        app.screen = Screen::Provider;
+        assert!(!decide(app, main, false, true));
+
+        let key = |ch: &str, modifiers| keyboard::Event::KeyPressed {
+            key: Key::Character(ch.into()),
+            modified_key: Key::Character(ch.into()),
+            physical_key: Physical::Code(Code::Slash),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        };
+        let slash = key("/", Modifiers::empty());
+        assert!(iced_runtime::task::into_stream(app.focus_composer_shortcut(&slash)).is_none());
+        app.screen = Screen::Chat;
+        app.layout_menu = true;
+        assert!(iced_runtime::task::into_stream(app.focus_composer_shortcut(&slash)).is_none());
+        app.layout_menu = false;
+        app.attach_menu = true;
+        assert!(iced_runtime::task::into_stream(app.focus_composer_shortcut(&slash)).is_none());
+        app.attach_menu = false;
+        let _ = app.focus_composer_shortcut(&key("/", Modifiers::COMMAND));
+        let _ = app.focus_composer_shortcut(&key("x", Modifiers::empty()));
+        assert_eq!(app.composer.text(), "Draft to keep");
+        let _ = app.focus_composer_shortcut(&slash);
+        assert_eq!(app.composer.text().matches('/').count(), 1);
         window.dispatch(AppMessage::Close);
         drop(window);
         gateway.shutdown().await.unwrap();

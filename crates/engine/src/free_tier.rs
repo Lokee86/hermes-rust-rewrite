@@ -182,7 +182,7 @@ impl FreeTier {
     pub fn local() -> Result<Self> { Self::at(Session::default_dir()?, PORTAL) }
     pub fn at(dir: impl Into<PathBuf>, portal: &str) -> Result<Self> {
         let client = Client::builder().user_agent(user_agent()).timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none()).build()?;
+            .redirect(reqwest::redirect::Policy::none()).no_proxy().build()?;
         Ok(Self { dir: dir.into(), portal: portal.trim_end_matches('/').into(), client })
     }
 

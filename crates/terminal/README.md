@@ -47,7 +47,7 @@ Add `~/.local/bin` (Windows `$HOME\.local\bin`) to PATH if needed. The installer
 Follow the [platform build prerequisites](../../docs/configuration-reference.md#build-from-source) and put Cargo's bin directory on your PATH. This preview builds the CLI from source once. The first build downloads dependencies and can take several minutes. The Rust installer shows the current step and elapsed time, keeps compiler diagnostics on failure, and opens setup in an interactive terminal.
 
 ```sh
-git clone --depth 1 --single-branch --branch feat/mercury-terminal https://github.com/itsflownium/mercury-hermes-rust-rewrite.git mercury-terminal
+git clone --depth 1 --single-branch --branch main https://github.com/itsflownium/mercury-hermes-rust-rewrite.git mercury-terminal
 cd mercury-terminal
 rustc --edition 2024 crates/terminal/install.rs -o target-mercury-install && ./target-mercury-install
 ```
@@ -64,7 +64,7 @@ mercury setup          # change preferences
 mercury update         # update the CLI on the current channel
 ```
 
-Source installs use Cargo for updates. The preview tracks `feat/mercury-terminal`. Use `mercury update --main` only after the terminal ships on main. Source installs from this preview and pinned preview revisions default to the preview channel. Use `mercury update --preview` to select it explicitly.
+Source installs use Cargo and track `main`. Run `mercury update` to update. If you installed the original preview, run `mercury update --main` once to leave the retired preview branch. Prebuilt installs follow stable releases.
 
 Chat uses the same native gateway and Reliquary integration as Desktop. Use the same profile and data directory on the same machine to share memory. A saved provider choice applies to new chats only. Sending a prompt may incur provider charges.
 

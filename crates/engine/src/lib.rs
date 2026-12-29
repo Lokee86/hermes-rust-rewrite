@@ -65,6 +65,7 @@ pub use context::{
 };
 pub mod settings;
 mod privacy;
+pub use privacy::redacted_request_error;
 mod processes;
 pub use processes::{ProcessCompletion, ProcessControls};
 pub mod tools;
@@ -79,6 +80,7 @@ mod context;
 mod turn_compaction;
 use turn_compaction::TurnCompaction;
 mod turn_controls;
+pub mod model_provider;
 pub mod models;
 pub mod credentials;
 pub mod secret;
@@ -100,7 +102,7 @@ pub mod media_tools;
 pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_may_have_turns, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub mod cliproxyapi;
 pub mod fallback;
-pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, GOOGLE_AI_STUDIO, MARTLLM, HARYAI, CLIPROXYAPI, OPENCODE_GO, COMMANDCODE};
+pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, GOOGLE_AI_STUDIO, MARTLLM, HARYAI, TRUSTEDROUTER, CLIPROXYAPI, OPENCODE_GO, COMMANDCODE};
 pub use history::{Store as ConversationWriter, persist_with_retry};
 use history::{PromptSnapshot, Store};
 use std::sync::Arc;
@@ -475,7 +477,8 @@ impl Session {
         self.turn_with_options(config,models::GenerationOptions::default(),prompt,attachments,events,cancel).await
     }
     pub async fn turn_with_options(&mut self, config:Config, options:models::GenerationOptions, prompt:String, attachments:Vec<Attachment>, events:Sender<Event>, cancel:CancellationToken)->Result<()> {
-        self.execute(config, options, prompt, attachments, events, cancel, true, TurnControls::default()).await
+        // Keep the full execution future off callers’ stacks through the nested turn adapters.
+        Box::pin(self.execute(config, options, prompt, attachments, events, cancel, true, TurnControls::default())).await
     }
 
     /// The gateway commits the terminal snapshot and admission receipt together.

@@ -81,6 +81,8 @@ fn digest(text: &str) -> Result<&str> {
 fn checksum(path: &Path) -> Result<String> {
     #[cfg(windows)]
     let output = Command::new("powershell.exe")
+        // Let Windows PowerShell load its own modules when launched from PowerShell 7.
+        .env_remove("PSModulePath")
         .env("MERCURY_HASH_FILE", path)
         .args([
             "-NoProfile",

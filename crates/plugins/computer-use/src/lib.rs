@@ -251,7 +251,6 @@ impl Backends {
         let entries = &mut self.lock().entries;
         let Some(entry) = entries.get_mut(&key) else { return };
         if !entry.pending_stop || entry.in_flight > 0 { return; }
-        entry.pending_stop = false;
         let Some(epoch) = self.policy.agent_epoch(profile) else { return };
         self.retire_locked(entries, &key, epoch);
     }
@@ -281,22 +280,22 @@ impl Backends {
             true
         } else {
             if let Some(kept) = entries.get_mut(key) {
-                kept.pending_stop = false;
+                // A stale lease cannot cancel a final close. Reopening the viewer can.
                 kept.epoch = self.policy.agent_epoch(&profile).unwrap_or(epoch);
             }
             false
         }
     }
 
-    /// Retire every screen driver idle past its own profile's window on a fresh decision epoch.
-    /// A driver with a call in flight is marked and retired when that call settles; a user
-    /// device is never due, and a screen a person holds stays.
+    /// Retire idle screens and retry final closes deferred while a person held control, on a
+    /// fresh decision epoch. A driver with a call in flight is marked and retired when that call
+    /// settles; a user device is never due, and a screen a person holds stays.
     pub fn sweep(&self) -> Vec<String> {
         let now = self.now();
         let mut released = Vec::new();
         let Registry { entries, viewers } = &mut *self.lock();
         let due: Vec<Key> = entries.iter()
-            .filter(|(key, entry)| !entry.route.device() && !viewers.contains(*key) && entry.idle_due(now))
+            .filter(|(key, entry)| !entry.route.device() && !viewers.contains(*key) && (entry.pending_stop || entry.idle_due(now)))
             .map(|(key, _)| key.clone())
             .collect();
         for key in due {

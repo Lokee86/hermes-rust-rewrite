@@ -86,13 +86,17 @@ async fn an_acknowledged_send_beats_a_late_read_and_only_accept_changes_the_draf
     }
     let (_gateway, _owner) = fixture().await;
     let mut window = enabled_window().await;
+    window.dispatch(Message::Onboarding(crate::onboarding::Action::Close));
     let before_send = recall(&window).revision;
     edit(&mut window, "draft that was never sent");
     assert!(recall(&window).entries.is_empty());
     window.send(SENT);
+    // The history plugin can acknowledge a prompt before chat projects its first turn.
     window
         .until(|app| {
             !app.running
+                && !app.chat.submitting
+                && !app.history.turns.is_empty()
                 && app
                     .profile_settings
                     .recall
@@ -106,15 +110,37 @@ async fn an_acknowledged_send_beats_a_late_read_and_only_accept_changes_the_draf
         Some(vec!["old content".into()]),
     )));
     assert_eq!(recall(&window).entries, [SENT]);
+    assert_eq!(window.app.history.turns[0].prompt, SENT);
+    let check_reader = |window: &Window, draft: &str, shown: bool| {
+        let tree =
+            crate::interaction_tests::accessibility_tests::window(&window.app, crate::COMPOSER_ID);
+        let editor = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+        assert_eq!(editor.1.value(), Some(draft));
+        assert_eq!(
+            tree.nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some("Use suggestion")),
+            shown
+        );
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.live().is_some() && n.value() == Some(SENT))
+        );
+    };
     edit(&mut window, "Out");
+    check_reader(&window, "Out", true);
     let accept = click(&window, "Use suggestion");
     window.dispatch(click(&window, "Dismiss"));
     window.dispatch(accept);
     assert_eq!(window.app.composer.text(), "Out");
     assert!(suggested(&window.app).is_none());
+    check_reader(&window, "Out", false);
     edit(&mut window, "Outl");
     window.dispatch(click(&window, "Use suggestion"));
     assert_eq!(window.app.composer.text(), SENT);
+    check_reader(&window, SENT, false);
     assert!(!window.app.chat.submitting && !window.app.running);
     assert_eq!(window.app.history.turns.len(), 1);
     edit(&mut window, "Out");

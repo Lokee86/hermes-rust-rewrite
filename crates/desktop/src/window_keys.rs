@@ -12,7 +12,9 @@ use std::{
 /// Focus and key events share one subscription to preserve their order.
 #[derive(Clone)]
 pub(super) enum Input {
-    Focus,
+    Focus(bool),
+    Read,
+    Viewport,
     Key(iced::keyboard::Event, iced::event::Status),
 }
 

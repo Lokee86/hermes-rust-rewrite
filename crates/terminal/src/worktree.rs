@@ -461,12 +461,14 @@ mod tests {
 
     #[test]
     fn porcelain_nul_parser_preserves_spaces_newlines_and_unicode() {
-        let records = parse("worktree /repo\0HEAD aaa\0branch refs/heads/main\0\0worktree /repo/.worktrees/界 name\nline\0HEAD bbb\0locked manual\0\0".as_bytes()).unwrap();
-        assert_eq!(records.len(), 2);
-        assert_eq!(
-            records[1].path,
-            PathBuf::from("/repo/.worktrees/界 name\nline")
+        let root = if cfg!(windows) { "C:/repo" } else { "/repo" };
+        let child = format!("{root}/.worktrees/界 name\nline");
+        let output = format!(
+            "worktree {root}\0HEAD aaa\0branch refs/heads/main\0\0worktree {child}\0HEAD bbb\0locked manual\0\0"
         );
+        let records = parse(output.as_bytes()).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].path, PathBuf::from(child));
         assert!(records[1].locked);
     }
 

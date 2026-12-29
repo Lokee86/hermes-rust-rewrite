@@ -3,8 +3,6 @@ use anyhow::{Context, Result, ensure};
 use std::{env, fs, path::Path, process::Command};
 
 use crate::release::REPO;
-const PREVIEW: &str = "feat/mercury-terminal";
-
 fn executable(name: &str) -> String {
     format!("{name}{}", env::consts::EXE_SUFFIX)
 }
@@ -55,7 +53,7 @@ fn channel(root: &Path) -> Result<&'static str> {
     let installs = records["installs"]
         .as_object()
         .context("Missing Cargo install records")?;
-    let source = installs
+    let _ = installs
         .iter()
         .find(|(id, meta)| {
             id.starts_with("mercury-cli ")
@@ -63,19 +61,8 @@ fn channel(root: &Path) -> Result<&'static str> {
                     .as_array()
                     .is_some_and(|bins| bins.iter().any(|bin| bin == &executable("mercury-cli")))
         })
-        .context("Cargo does not manage this installation")?
-        .0;
-    Ok(
-        if source.contains(&format!("?branch={PREVIEW}#"))
-            || source.contains("?branch=feat%2Fmercury-terminal#")
-            || source.contains("(path+file:")
-            || source.contains("?rev=")
-        {
-            PREVIEW
-        } else {
-            "main"
-        },
-    )
+        .context("Cargo does not manage this installation")?;
+    Ok("main")
 }
 
 fn install_command(root: &Path, branch: &str) -> Command {
@@ -99,11 +86,11 @@ fn install_command(root: &Path, branch: &str) -> Command {
     cmd
 }
 
-pub fn update(preview: bool, main: bool) -> Result<()> {
+pub fn update(main: bool) -> Result<()> {
     let exe = env::current_exe()?.canonicalize()?;
     if crate::release::managed(&exe) {
         ensure!(
-            !preview && !main,
+            !main,
             "Prebuilt installs follow stable releases. Use a source install for Git branches."
         );
         crate::release::install()?;
@@ -111,14 +98,7 @@ pub fn update(preview: bool, main: bool) -> Result<()> {
     }
     let root = installed_root(&exe)
         .context("Update requires a Cargo installation. See the terminal install guide.")?;
-    let current = channel(root)?;
-    let branch = if preview {
-        PREVIEW
-    } else if main {
-        "main"
-    } else {
-        current
-    };
+    let branch = channel(root)?;
     eprintln!(
         "  ◈  Mercury  ·  updating from {branch}\n     Building the CLI. This may take a few minutes."
     );
@@ -167,18 +147,19 @@ mod installation_tests {
     use super::*;
 
     #[test]
-    fn preview_updates_stay_on_the_official_preview_branch() {
+    fn source_updates_follow_main_after_the_preview_branch_is_retired() {
         let temp = tempfile::tempdir().unwrap();
-        for (query, branch) in [
-            ("?branch=feat/mercury-terminal", PREVIEW),
-            ("?branch=feat%2Fmercury-terminal", PREVIEW),
-            ("?branch=main", "main"),
+        for query in [
+            "?branch=feat/mercury-terminal",
+            "?branch=feat%2Fmercury-terminal",
+            "?branch=main",
+            "?rev=abc123",
         ] {
             let key = format!("mercury-cli 0.5.0 (git+{REPO}{query}#abc123)");
             let records =
                 serde_json::json!({"installs":{(key):{"bins":[executable("mercury-cli")]}}});
             fs::write(temp.path().join(".crates2.json"), records.to_string()).unwrap();
-            assert_eq!(channel(temp.path()).unwrap(), branch);
+            assert_eq!(channel(temp.path()).unwrap(), "main");
         }
     }
 

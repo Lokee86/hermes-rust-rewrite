@@ -124,9 +124,18 @@ async fn measure(exe: &Path, port: u16, home: &Path, profile: &Path) -> Value {
         serde_json::from_slice(&fs::read(profile.join("journey.json")).unwrap()).unwrap();
     metrics["startup_us"] = json!(startup.as_micros());
     metrics["idle_rss_bytes"] = json!(rss);
-    metrics["os"] = json!(env::consts::OS);
-    metrics["arch"] = json!(env::consts::ARCH);
+    record_platform(&mut metrics);
     metrics
+}
+
+fn record_platform(metrics: &mut Value) {
+    // Older packaged probes omitted both fields. Keep same-target runs usable
+    // and identify the fallback instead of silently claiming a measured target.
+    if metrics.get("os").is_none() && metrics.get("arch").is_none() {
+        metrics["os"] = json!(env::consts::OS);
+        metrics["arch"] = json!(env::consts::ARCH);
+        metrics["platform_source"] = json!("runner");
+    }
 }
 
 #[tokio::test]
@@ -215,6 +224,7 @@ fn fingerprint(path: &Path) -> String {
 struct Limits {
     os: String,
     arch: String,
+    debug_assertions: Option<bool>,
     startup_us: u64,
     idle_rss_bytes: u64,
     first_delta_us: u64,
@@ -227,6 +237,13 @@ impl Limits {
             return Err(format!(
                 "Expected limits for {} {}",
                 result["os"], result["arch"]
+            ));
+        }
+        if let Some(expected) = self.debug_assertions
+            && result["debug_assertions"].as_bool() != Some(expected)
+        {
+            return Err(format!(
+                "Expected debug_assertions={expected} in the measured executable"
             ));
         }
         for (name, limit) in [
@@ -270,6 +287,43 @@ fn limits_require_the_same_platform_and_check_every_metric() {
     let mut unknown = baseline;
     unknown["unrecognized"] = json!(2);
     assert!(serde_json::from_value::<Limits>(unknown).is_err());
+}
+
+#[test]
+fn platform_comes_from_the_executable_when_available() {
+    let mut sample = json!({"os":"windows", "arch":"aarch64"});
+    record_platform(&mut sample);
+    assert_eq!(sample, json!({"os":"windows", "arch":"aarch64"}));
+
+    let mut legacy = json!({});
+    record_platform(&mut legacy);
+    assert_eq!(legacy["os"], env::consts::OS);
+    assert_eq!(legacy["arch"], env::consts::ARCH);
+    assert_eq!(legacy["platform_source"], "runner");
+
+    let mut partial = json!({"os":"windows"});
+    record_platform(&mut partial);
+    assert!(partial.get("arch").is_none());
+}
+
+#[test]
+fn windows_reference_checks_the_measured_executable_mode() {
+    let limits: Limits =
+        serde_json::from_str(include_str!("desktop_journey/windows-x86_64.json")).unwrap();
+    let mut sample = json!({
+        "os":"windows", "arch":"x86_64", "debug_assertions":false,
+        "startup_us":1, "idle_rss_bytes":1, "first_delta_us":1, "stop_us":1
+    });
+    limits.check(&sample).unwrap();
+    for value in [json!(true), json!("false"), Value::Null] {
+        sample["debug_assertions"] = value;
+        assert!(
+            limits
+                .check(&sample)
+                .unwrap_err()
+                .contains("debug_assertions")
+        );
+    }
 }
 
 #[path = "../build/revision.rs"]
@@ -322,4 +376,78 @@ fn revision_resolves_relative_paths_at_the_checkout_root() {
         (args == ["rev-parse", "--git-path", "HEAD"]).then(|| ".git/HEAD".to_owned())
     });
     assert_eq!(inputs, [head]);
+}
+
+#[test]
+fn revision_follows_the_checkout_even_with_a_shared_cargo_target() {
+    // Exercise Cargo's build-script cache without compiling Mercury or changing a real Git checkout.
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    for (name, digit) in [("first", "1"), ("second", "2")] {
+        let root = dir.path().join(name);
+        let pkg = root.join("crates/desktop");
+        for child in [
+            ".cargo",
+            ".git/refs",
+            ".git/objects",
+            "crates/desktop/build",
+            "crates/desktop/src",
+        ] {
+            fs::create_dir_all(root.join(child)).unwrap();
+        }
+        fs::write(root.join(".git/HEAD"), format!("{}\n", digit.repeat(40))).unwrap();
+        fs::write(
+            root.join(".cargo/config.toml"),
+            include_str!("../../../.cargo/config.toml"),
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname='revision-check'\nversion='0.0.0'\nedition='2024'\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("build.rs"), include_str!("../build.rs")).unwrap();
+        fs::write(
+            pkg.join("build/revision.rs"),
+            include_str!("../build/revision.rs"),
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("src/main.rs"),
+            r#"fn main(){print!("{}", env!("MERCURY_DESKTOP_SOURCE_REVISION"));}"#,
+        )
+        .unwrap();
+    }
+    let (current, legacy) = revision::SOURCE_REVISION_KEYS;
+    let run = |name: &str, overrides: &[(&str, &str)]| {
+        let output = Command::new(env!("CARGO"))
+            .args(["run", "--quiet", "--offline"])
+            .current_dir(dir.path().join(name).join("crates/desktop"))
+            .env("CARGO_TARGET_DIR", &target)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove(current)
+            .env_remove(legacy)
+            .envs(overrides.iter().copied())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(run("first", &[]), "1".repeat(40));
+    assert_eq!(run("second", &[]), "2".repeat(40));
+    assert_eq!(run("first", &[]), "1".repeat(40));
+
+    // Explicit overrides win, then removing them restores automatic discovery.
+    assert_eq!(run("first", &[(legacy, "abc1234")]), "abc1234");
+    let both = [
+        ("MERCURY_DESKTOP_SOURCE_REVISION", "def4567"),
+        (legacy, "abc1234"),
+    ];
+    assert_eq!(run("first", &both), "def4567");
+    assert_eq!(run("first", &[]), "1".repeat(40));
 }

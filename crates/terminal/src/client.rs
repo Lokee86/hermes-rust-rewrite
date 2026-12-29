@@ -1114,6 +1114,19 @@ async fn session_event(
             complete(payload, session, backend);
             refresh_requests(connection, session, backend).await?;
         }
+        kind => session_status(kind, payload, connection, session, backend).await?,
+    }
+    Ok(())
+}
+
+async fn session_status(
+    kind: &str,
+    payload: &Value,
+    connection: &Connection,
+    session: &mut Session,
+    backend: &Backend,
+) -> Result<()> {
+    match kind {
         "approval.request" | "clarify.request" | "clarification.request" | "request.open" => {
             refresh_requests(connection, session, backend).await?;
             emit(backend, Event::Status("Request pending".into()));

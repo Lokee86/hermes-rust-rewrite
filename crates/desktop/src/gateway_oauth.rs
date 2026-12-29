@@ -5,7 +5,7 @@
 //! access token is the bearer for `/api/auth/ws-ticket`.
 use crate::i18n::tr;
 use super::credential_files;
-use mercury_engine::{mcp_oauth::{random, s256, wait_for_code}, secret};
+use mercury_engine::{mcp_oauth::{random, s256, wait_for_code}, redacted_request_error, secret};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io, path::{Path, PathBuf}, time::Duration};
 
@@ -53,8 +53,8 @@ fn write(root: &Path, all: &SignIns) -> Result<(), String> {
 }
 
 fn key(base: &str) -> String { base.trim().trim_end_matches('/').to_owned() }
-fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())
+pub(super) fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).no_proxy().build().map_err(|e| e.to_string())
 }
 fn now() -> i64 { chrono::Utc::now().timestamp() }
 
@@ -82,7 +82,8 @@ pub(super) async fn sign_out(root: &Path, base: &str) -> Result<(), String> {
     if tokens["mercury"].as_bool() == Some(true) {
         let refresh = tokens["refresh_token"].as_str().filter(|s| !s.is_empty()).ok_or(tr("No refresh token to revoke."))?;
         let response = client()?.post(format!("{base}/auth/mercury/revoke"))
-            .json(&json!({"refresh_token": refresh})).send().await.map_err(|e| e.to_string())?;
+            .json(&json!({"refresh_token": refresh})).send().await
+            .map_err(|e| redacted_request_error("Could not revoke the gateway session", e.without_url(), &[refresh]).to_string())?;
         if !response.status().is_success() { return Err(crate::tr_format!("Could not revoke the gateway session ({}).", "无法撤销网关会话（{}）。", "無法撤銷閘道工作階段（{}）。", response.status())); }
     }
     // Do not erase a newer sign-in that arrived while revocation was in flight.
@@ -104,7 +105,7 @@ pub(super) async fn flows(base: &str) -> Result<Value, String> {
     let response = client()?.get(format!("{}/api/status", key(base))).send().await
         .map_err(|_| tr("The gateway is not answering. A Hermes Cloud agent may be waking up — try again in a minute.").to_owned())?;
     if !response.status().is_success() { return Err(crate::tr_format!("Could not discover gateway sign-in ({}).", "无法发现网关登录方式（{}）。", "無法發現閘道登入方式（{}）。", response.status())); }
-    response.json::<Value>().await.map_err(|e| e.to_string())
+    response.json::<Value>().await.map_err(|e| redacted_request_error("Invalid gateway status response", e.without_url(), &[]).to_string())
 }
 
 #[cfg(test)]
@@ -187,10 +188,11 @@ async fn mercury_sign_in_with(root: PathBuf, base: String, local_token: Option<S
     let (verifier, state) = (random(32), random(32));
     let mut start = client()?.post(format!("{base}/auth/mercury/start"))
         .json(&json!({"redirect_uri": redirect, "state": state, "code_challenge": s256(&verifier), "enroll_owner": enroll}));
+    let start_secrets: Vec<&str> = local_token.as_deref().into_iter().collect();
     if let Some(token) = &local_token { start = start.bearer_auth(token); }
-    let response = start.send().await.map_err(|e| e.to_string())?;
+    let response = start.send().await.map_err(|e| redacted_request_error("Could not start Mercury sign-in", e.without_url(), &start_secrets).to_string())?;
     if !response.status().is_success() { return Err(crate::tr_format!("Could not start Mercury sign-in ({}).", "无法启动 Mercury 登录（{}）。", "無法啟動 Mercury 登入（{}）。", response.status())); }
-    let body: Value = response.json().await.map_err(|e| e.to_string())?;
+    let body: Value = response.json().await.map_err(|e| redacted_request_error("Invalid Mercury sign-in start response", e.without_url(), &start_secrets).to_string())?;
     let request = body["request"].as_str().filter(|s| !s.is_empty()).ok_or(tr("Missing sign-in request."))?.to_owned();
     let authorization_url = body["authorization_url"].as_str().ok_or(tr("Missing authorization URL."))?;
     let provider_url = reqwest::Url::parse(authorization_url).map_err(|_| tr("Invalid authorization URL."))?;
@@ -198,9 +200,11 @@ async fn mercury_sign_in_with(root: PathBuf, base: String, local_token: Option<S
     open(authorization_url)?;
     let expected = state.clone();
     let code = tokio::task::spawn_blocking(move || wait_for_code(listener, &expected)).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
+    let mut exchange_secrets = vec![code.as_str(), verifier.as_str()];
+    exchange_secrets.extend(start_secrets);
     let mut exchange = client()?.post(format!("{base}/auth/mercury/token")).json(&json!({"request": request, "code": code, "state": state, "code_verifier": verifier}));
     if let Some(token) = &local_token { exchange = exchange.bearer_auth(token); }
-    let response = exchange.send().await.map_err(|e| e.to_string())?;
+    let response = exchange.send().await.map_err(|e| redacted_request_error("Could not complete Mercury sign-in", e.without_url(), &exchange_secrets).to_string())?;
     if !response.status().is_success() {
         let status=response.status();
         if status.as_u16()==403 && let Ok(body)=response.json::<Value>().await
@@ -209,7 +213,7 @@ async fn mercury_sign_in_with(root: PathBuf, base: String, local_token: Option<S
         }
         return Err(crate::tr_format!("The gateway refused the sign-in code ({status}).", "网关拒绝了登录验证码（{status}）。", "閘道拒絕了登入驗證碼（{status}）。"));
     }
-    let mut tokens = parse(&response.json::<Value>().await.map_err(|e| e.to_string())?)?;
+    let mut tokens = parse(&response.json::<Value>().await.map_err(|e| redacted_request_error("Invalid Mercury token response", e.without_url(), &exchange_secrets).to_string())?)?;
     if tokens["provider"] != "google" || tokens["refresh_token"].as_str().is_none_or(str::is_empty) { return Err(tr("Invalid Mercury token response.").into()); }
     tokens["mercury"] = json!(true);
     Ok(PendingSignIn::new(root, base, previous, tokens))
@@ -224,7 +228,8 @@ pub(super) async fn approve_handoff(root: &Path, base: &str, request: &str) -> R
     }
     let token = access_token(root, &base).await?;
     let response = client()?.post(format!("{base}/auth/mercury/handoff/approve"))
-        .bearer_auth(token).json(&json!({"request": request})).send().await.map_err(|e| e.to_string())?;
+        .bearer_auth(&token).json(&json!({"request": request})).send().await
+        .map_err(|e| redacted_request_error("Could not approve browser sign-in", e.without_url(), &[token.as_str()]).to_string())?;
     if !response.status().is_success() { return Err(crate::tr_format!("Could not approve browser sign-in ({}).", "无法批准浏览器登录（{}）。", "無法核准瀏覽器登入（{}）。", response.status())); }
     Ok(())
 }
@@ -242,9 +247,16 @@ async fn sign_in_with(root: PathBuf, base: String, open: impl Fn(&str) -> Result
     open(authorize.as_str())?;
     let expected = state.clone();
     let code = tokio::task::spawn_blocking(move || wait_for_code(listener, &expected)).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
-    let response = client()?.post(format!("{base}/auth/native/token")).json(&json!({"code": code, "code_verifier": verifier})).send().await.map_err(|e| crate::tr_format!("Could not reach {base}: {e}", "无法连接到 {base}：{e}", "無法連線到 {base}：{e}"))?;
-    if !response.status().is_success() { return Err(crate::tr_format!("{base} refused the sign-in code ({}).", "{base} 拒绝了登录验证码（{}）。", "{base} 拒絕了登入驗證碼（{}）。", response.status())); }
-    let body: Value = response.json().await.map_err(|e| e.to_string())?;
+    let response = client()?.post(format!("{base}/auth/native/token")).json(&json!({"code": code, "code_verifier": verifier})).send().await.map_err(|e| {
+        let error = redacted_request_error("Request failed", e.without_url(), &[code.as_str(), verifier.as_str()]);
+        let base = url.origin().ascii_serialization();
+        crate::tr_format!("Could not reach {base}: {error}", "无法连接到 {base}：{error}", "無法連線到 {base}：{error}")
+    })?;
+    if !response.status().is_success() {
+        let base = url.origin().ascii_serialization();
+        return Err(crate::tr_format!("{base} refused the sign-in code ({}).", "{base} 拒绝了登录验证码（{}）。", "{base} 拒絕了登入驗證碼（{}）。", response.status()));
+    }
+    let body: Value = response.json().await.map_err(|e| redacted_request_error("Invalid gateway token response", e.without_url(), &[code.as_str(), verifier.as_str()]).to_string())?;
     let tokens = parse(&body)?;
     Ok(PendingSignIn::new(root, base, previous, tokens))
 }
@@ -346,13 +358,14 @@ async fn access_token_inner(root: &Path, base: &str, rejected: Option<&str>) -> 
         return get_access(&tokens);
     }
     let refresh = tokens["refresh_token"].as_str().filter(|r| !r.is_empty()).ok_or(EXPIRED)?;
-    let response = client()?.post(format!("{base}/auth/native/refresh")).json(&json!({"refresh_token": refresh, "provider": tokens["provider"]})).send().await.map_err(|e| e.to_string())?;
+    let response = client()?.post(format!("{base}/auth/native/refresh")).json(&json!({"refresh_token": refresh, "provider": tokens["provider"]})).send().await
+        .map_err(|e| redacted_request_error("Could not renew the gateway session", e.without_url(), &[refresh]).to_string())?;
     if response.status().as_u16() == 401 {
         finish_refresh(root, &base, &tokens, None)?;
         return Err(EXPIRED.into());
     }
     if !response.status().is_success() { return Err(crate::tr_format!("Could not renew the gateway session ({}).", "无法续期网关会话（{}）。", "無法續期閘道工作階段（{}）。", response.status())); }
-    let mut fresh = parse(&response.json::<Value>().await.map_err(|e| e.to_string())?)?;
+    let mut fresh = parse(&response.json::<Value>().await.map_err(|e| redacted_request_error("Invalid gateway renewal response", e.without_url(), &[refresh]).to_string())?)?;
     if fresh["refresh_token"].as_str().is_some_and(str::is_empty) { fresh["refresh_token"] = tokens["refresh_token"].clone(); }
     if tokens["mercury"] == true { fresh["mercury"] = json!(true); }
     fresh["view_binding"] = tokens["view_binding"].clone();
@@ -591,5 +604,103 @@ mod tests {
         assert!(finish_refresh(root.path(), &base, &previous, Some(previous.clone())).is_err());
         assert_eq!(status(root.path(), &base), Status::SignedOut);
         assert_eq!(status(root.path(), other), Status::SignedIn);
+    }
+
+    #[tokio::test]
+    async fn gateway_oauth_client_bypasses_environment_proxies_and_redacts_secrets() {
+        if let Some(target) = std::env::var_os("MERCURY_NO_PROXY_TARGET") {
+            let target = target.to_string_lossy().into_owned();
+            let root = tempfile::tempdir().unwrap();
+            write(
+                root.path(),
+                &SignIns::from([(
+                    target.clone(),
+                    json!({
+                        "access_token": "secret-access-token-777",
+                        "expires_at": now() + 3600,
+                        "provider": "google",
+                        "mercury": true
+                    }),
+                )]),
+            )
+            .unwrap();
+            approve_handoff(root.path(), &target, "req-1").await.unwrap();
+
+            let unreachable = format!("http://127.0.0.1:1/secret-access-token-777");
+            write(
+                root.path(),
+                &SignIns::from([(
+                    unreachable.clone(),
+                    json!({
+                        "access_token": "secret-access-token-777",
+                        "expires_at": now() + 3600,
+                        "provider": "google",
+                        "mercury": true
+                    }),
+                )]),
+            )
+            .unwrap();
+            let err = approve_handoff(root.path(), &unreachable, "req-1").await.unwrap_err();
+            assert!(err.contains("Could not approve browser sign-in"), "{err}");
+            assert!(!err.contains("secret-access-token-777"), "{err}");
+            return;
+        }
+
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_clone = direct_hits.clone();
+        let app = Router::new().route(
+            "/auth/mercury/handoff/approve",
+            post(move |headers: axum::http::HeaderMap| {
+                let hits = direct_hits_clone.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer secret-access-token-777");
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_base = format!("http://{}", target_listener.local_addr().unwrap());
+        let target_server = tokio::spawn(async move { axum::serve(target_listener, app).await.unwrap() });
+
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_clone = proxy_hits.clone();
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+        let proxy_server = tokio::spawn(async move {
+            while let Ok((_stream, _)) = proxy_listener.accept().await {
+                proxy_hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gateway_oauth::tests::gateway_oauth_client_bypasses_environment_proxies_and_redacts_secrets",
+            ])
+            .env("MERCURY_NO_PROXY_TARGET", &target_base)
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .await
+            .unwrap();
+
+        target_server.abort();
+        proxy_server.abort();
+
+        assert!(
+            result.status.success(),
+            "child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
     }
 }

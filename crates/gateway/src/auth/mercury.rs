@@ -125,6 +125,7 @@ impl Google {
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(10))
+                .no_proxy()
                 .build()?,
             keys: Mutex::new(None),
         };
@@ -168,7 +169,16 @@ impl Google {
         if let Some(value) = &self.client_secret {
             form.push(("client_secret", value));
         }
-        let token: IdToken = provider_json(self.client.post(&self.token).form(&form)).await?;
+        let mut secrets = vec![proof.code.as_str(), proof.code_verifier.as_str()];
+        if let Some(value) = &self.client_secret {
+            secrets.push(value.as_str());
+        }
+        let token: IdToken = provider_json(
+            self.client.post(&self.token).form(&form),
+            "Google token exchange failed",
+            &secrets,
+        )
+        .await?;
         self.verify(&token.id_token, &challenge.nonce).await
     }
 
@@ -190,7 +200,12 @@ impl Google {
                         && !keys.keys.iter().any(|key| key.kid == header.kid))
             });
             if refresh {
-                let keys: Keys = provider_json(self.client.get(&self.jwks)).await?;
+                let keys: Keys = provider_json(
+                    self.client.get(&self.jwks),
+                    "Google signing key fetch failed",
+                    &[],
+                )
+                .await?;
                 *cache = Some((Instant::now(), keys));
             }
             let mut matches = cache
@@ -240,17 +255,29 @@ impl Google {
 
 async fn provider_json<T: serde::de::DeserializeOwned>(
     request: reqwest::RequestBuilder,
+    context: &str,
+    secrets: &[&str],
 ) -> Result<T> {
-    let mut response = request.send().await?.error_for_status()?;
+    let mut response = request
+        .send()
+        .await
+        .map_err(|error| mercury_engine::redacted_request_error(context, error.without_url(), secrets))?
+        .error_for_status()
+        .map_err(|error| mercury_engine::redacted_request_error(context, error.without_url(), secrets))?;
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| mercury_engine::redacted_request_error(context, error.without_url(), secrets))?
+    {
         ensure!(
             body.len() + chunk.len() <= 128 * 1024,
             "Oversized provider response"
         );
         body.extend_from_slice(&chunk);
     }
-    Ok(serde_json::from_slice(&body)?)
+    // Typed JSON errors can quote a response value that was never in the request.
+    serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("{context}: invalid provider response"))
 }
 
 fn valid_subject(value: &str) -> bool {

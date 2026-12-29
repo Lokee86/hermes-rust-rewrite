@@ -2,6 +2,11 @@
 //! input as dirty, including the nonexistent .git/HEAD of a linked worktree.
 use std::path::{Path, PathBuf};
 
+pub(crate) const SOURCE_REVISION_KEYS: (&str, &str) = (
+    "MERCURY_DESKTOP_SOURCE_REVISION",
+    "HERMES_DESKTOP_SOURCE_REVISION",
+);
+
 pub(crate) fn inputs(root: &Path, git: impl Fn(&[&str]) -> Option<String>) -> Vec<PathBuf> {
     let existing = |name: &str| {
         git(&["rev-parse", "--git-path", name])

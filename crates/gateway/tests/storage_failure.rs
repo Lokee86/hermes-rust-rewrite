@@ -413,3 +413,87 @@ async fn an_owner_whose_rename_lock_cannot_be_taken_names_the_lock_operation() {
     owner.drain(Duration::from_secs(10)).await.unwrap();
     host.shutdown().await.unwrap();
 }
+
+
+#[tokio::test]
+async fn a_full_store_blocks_an_admission_until_the_owner_recovers() {
+    let sandbox = TempDir::new().unwrap();
+    let profiles = Library::open(sandbox.path().join("data")).unwrap();
+    let home = profiles.create_profile("alpha").unwrap().path;
+    let sibling = profiles.create_profile("beta").unwrap().path;
+    let provider = Provider::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let owner = host.start_profile(config(&home, &provider)).await.unwrap();
+    let other = host.start_profile(config(&sibling, &provider)).await.unwrap();
+    let client = connect(&owner).await;
+    let sid = session(&client, "private fixture title").await;
+    let db = database(&home);
+    db.execute_batch(
+        "CREATE TRIGGER full_store BEFORE INSERT ON receipts \
+         BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+    )
+    .unwrap();
+    let refused = client
+        .request("prompt.submit", json!({
+            "session_id":sid, "submission_id":"private-submit", "text":"private prompt"
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason(), Some("disk_full"), "{refused:?}");
+    let reported = format!("{refused:?}");
+    assert!(reported.contains("A prompt could not be saved. Free disk space on the profile volume."), "{reported}");
+    for private in [
+        "database or disk is full", "fixture-key", "private fixture title", "private prompt", "private-submit", &sid,
+    ] {
+        assert!(!reported.contains(private), "{reported}");
+    }
+    let status = owner.readiness().await.unwrap();
+    assert_eq!(status["state"], "degraded", "{status}");
+    assert_eq!(status["accepting_work"], true);
+    let reason = status["reasons"].as_array().unwrap().iter()
+        .find(|r| r["component"] == "storage" && r["code"] == "disk_full")
+        .unwrap_or_else(|| panic!("missing blocked admission in {status}"));
+    assert!(reason["message"].as_str().unwrap().contains("prompt"), "{status}");
+    for private in [
+        "database or disk is full", "fixture-key", "private fixture title", "private prompt", "private-submit", &sid,
+    ] {
+        assert!(!status.to_string().contains(private), "{status}");
+    }
+
+    let second = connect(&other).await;
+    let second_id = session(&second, "unaffected").await;
+    let mut second_events = second.subscribe();
+    second
+        .request("prompt.submit", json!({
+            "session_id":second_id, "submission_id":"sibling", "text":"continue"
+        }))
+        .await
+        .unwrap();
+    let (_, complete) = wait_terminal(&mut second_events).await;
+    assert_eq!(complete["payload"]["status"], "complete", "{complete}");
+    assert_eq!(other.readiness().await.unwrap()["state"], "ready");
+
+    db.execute_batch("DROP TRIGGER full_store;").unwrap();
+    let mut events = client.subscribe();
+    client
+        .request("prompt.submit", json!({
+            "session_id":sid, "submission_id":"after-recovery", "text":"say something"
+        }))
+        .await
+        .unwrap();
+    let (_, terminal) = wait_terminal(&mut events).await;
+    assert_eq!(terminal["payload"]["status"], "complete", "{terminal}");
+    assert_eq!(owner.readiness().await.unwrap()["state"], "ready");
+    assert_eq!(provider.requests(), 2, "the refused admission never reached the model");
+
+    let rebuilt = client.request("session.search.rebuild", json!({})).await.unwrap();
+    assert!(rebuilt["indexed_messages"].as_u64().unwrap() >= 1, "{rebuilt}");
+    let found = client.request("session.search", json!({"query":"say","limit":20})).await.unwrap();
+    assert!(
+        found["hits"].as_array().unwrap().iter().any(|hit| hit["session_id"] == sid.as_str()),
+        "{found}"
+    );
+    second.close();
+    client.close();
+    host.shutdown().await.unwrap();
+}

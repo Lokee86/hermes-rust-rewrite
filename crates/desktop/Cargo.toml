@@ -22,6 +22,7 @@ ui-test = ["windows-sys/Win32_System_ProcessStatus"]
 video-frames = ["dep:mercury-video-plugin"]
 
 [dependencies]
+accesskit = "0.25.2"
 mercury-local-prompt-history-plugin = { path = "../plugins/prompt-history", optional = true }
 global-hotkey = "0.10"
 anyhow.workspace = true
@@ -67,6 +68,7 @@ wry = { version = "0.57.3", default-features = false, features = ["os-webview"] 
 raw-window-handle = "0.6"
 
 [dev-dependencies]
+accesskit_consumer = "0.39.3"
 # `#[cfg_attr(test, mutants::skip)]` marks code the tests can never reach: the clipboard is an OS
 # call, so a mutant of it cannot be told apart from the real thing in CI.
 mutants = "0.0.3"
@@ -82,6 +84,7 @@ axum = "0.8"
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+accesskit_macos = "0.27.2"
 core-foundation = "0.10"
 objc2-speech = { version = "0.3.2", default-features = false, features = ["std", "SFSpeechRecognizer", "SFSpeechRecognitionRequest", "SFSpeechRecognitionResult", "SFSpeechRecognitionTask", "SFTranscription", "block2", "objc2-avf-audio"] }
 objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "AVAudioApplication", "AVAudioBuffer", "AVAudioEngine", "AVAudioFormat", "AVAudioIONode", "AVAudioNode", "AVAudioTime", "AVAudioTypes", "AVSpeechSynthesis", "block2"] }
@@ -101,10 +104,14 @@ version="0.6"
 version="0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+accesskit_windows = "0.35.2"
 windows = { version = "0.101", features = ["Data_Xml_Dom", "UI_Notifications"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_Registry", "Win32_System_Console", "Win32_Security", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+# AT-SPI adapter for AccessKit using the workspace's zbus 6 transport.
+nexaccess-unix = "0.3.11"
 zbus = { version = "6.9", default-features = false, features = ["default-rt", "proxy"] }
 secret-service = { version = "6", features = ["crypto-rust"] }
 

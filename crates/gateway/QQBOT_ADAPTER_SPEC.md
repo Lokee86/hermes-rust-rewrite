@@ -2,6 +2,15 @@
 
 **Installed package migration.** [#321](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/321) supersedes this bundled adapter proposal. For an installed QQ Bot catalog package, preserve settings and binding intent under the [migration rules](ADAPTER_CONTRACT.md#package-migration-and-labs). Before advertising support, verify authorized conversations through the native owner.
 
+## Verifying an installed package
+
+Run `cargo test --locked -p mercury-gateway-core --lib qq_bot_conversation_replay` for the [shared owner fixture](src/messaging/reconnect_tests.rs). It uses a test transport. For [#743](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/743), record the Mercury revision, installed package version, account type and date alongside these separate checks.
+
+1. Import into a disposable profile without the package. Confirm the review reports the unavailable package and no connection starts.
+2. Install and review the package, reconnect a controlled account and verify its intended conversation. Send a message and check the reply through the reviewed destination.
+3. Restart the owner and connection on that profile. Reconnect with the same event ID and check one turn, one outbound receipt and the original target. Send the same text with a fresh event ID and verify a new turn in the same conversation.
+4. Disable the connection and restart. Confirm later input causes no model turn or delivery. Report fixture and live results separately, omitting account identifiers, credentials and message contents.
+
 ## Superseded transport design
 
 The design and acceptance tests below are historical. They do not describe a registered Mercury transport or block the [adapter sequence](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order).

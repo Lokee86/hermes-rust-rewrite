@@ -71,7 +71,7 @@ Each push to `main` cancels older queued or running Build workflows for that bra
 
 - The Build workflow's `rust-only` job runs [the Rust-only check](../scripts/check-rust-only.sh). It fails a change that adds source in another language, another ecosystem's package manifest, or a crate from a different UI or runtime stack. A non-Rust file that is genuinely needed goes in [the allowlist](../.github/rust-only-allow) with why. Run `scripts/check-rust-only.sh origin/main HEAD` to reproduce it. The same job runs [the Rust size check](../scripts/check-rust-size.sh): a change that takes a Rust file past 2,000 lines, or adds one over it, fails. A file that was already over the limit gets a warning when it grows; split it into a module folder when you next work in it. Run `scripts/check-rust-size.sh origin/main HEAD` to reproduce it.
 - A version tag publishes a release when `Build passed` succeeds. That check requires the platform builds, Clippy, Rust-only, and Bot Screen. It allows the expected skip of pull request mutation jobs on `main` and tags.
-- The [prerelease workflow](../.github/workflows/daily-prerelease.yml) targets 9:15 a.m. and 9:15 p.m. Pacific. When GitHub starts a run, it publishes installers from the latest successful push build on `main` if its run number is newer than the last build tag. The `v<version>-main.<run>` tag uses the source build's commit and run number so the app can offer it as an update.
+- The [prerelease workflow](../.github/workflows/daily-prerelease.yml) targets 9:15 a.m. and 9:15 p.m. Pacific. When GitHub starts a run, it publishes installers from the latest successful push build on `main` if its run number is newer than the last build tag. The `v<version>-main.<run>` tag uses the source build's commit and run number. Only builds of main check for these scheduled updates.
 - [Upstream sync](../.github/workflows/upstream-sync.yml) runs manually and opens one draft PR at a time with up to 1,200 upstream mainline commits. In GitHub Actions, choose **Upstream sync**, **Run workflow**, the `main` branch and a batch size. You can also run `gh workflow run upstream-sync.yml --repo itsflownium/mercury-hermes-rust-rewrite -f batch=1200`. If the brief is too long for the PR description, the description links to the full file written by [the brief script](../scripts/upstream-brief.sh). The Rust-only check requires a Rust change or a line in the brief that starts with `Port: none needed` and gives a reason. The separate Hermes Cloud publisher, broker and porting schedule continue independently of this manual audit workflow.
 - Run `cargo test --locked -p mercury-engine --lib bot_desktop` with temporary profiles to check screen control without a display server. The tests delay both Hand back and Hand back (force) until a new takeover. The new lease must survive even if the same viewer regained control. The optional computer-use plugin's tool, viewer scoping and retirement are checked by `cargo test --locked -p mercury-computer-use-plugin --lib`; the core lease epoch and paused-handshake fixtures by `cargo test --locked -p mercury-engine --lib bot_desktop`, and the core plugin-tool admission by `cargo test --locked -p mercury-engine --test turn plugin_tool`.
 - The Build workflow's `bot-screen` job installs TigerVNC and the Xfce core on Linux and runs the bot Screen tests against a real screen: it starts one, takes its thumbnail, hides it while a viewer holds control, and stops it. Run `cargo test --locked -p mercury-engine bot_desktop -- --include-ignored` on a Linux host with those packages to reproduce it.
@@ -128,7 +128,7 @@ Update the workspace version in `Cargo.toml`, the workspace packages in `Cargo.l
 
 Put the release title on the first line of `releases/v<version>.md` as `# <name>` and the release notes below it. A tag without a notes file gets GitHub's generated notes. The [Build workflow](../.github/workflows/build.yml) uses the full Rust diff against the merge commit's first parent. A version-only PR with no Rust changes produces an empty mutation matrix. The platform builds and other required checks still run.
 
-After the version PR merges, tag its merge commit `v<version>` and push the tag to build and publish the packages. The updater orders `v<version>` before that version's `-main.<run>` builds, so tag right after the bump merges.
+After the version PR merges, tag its merge commit `v<version>` and push the tag to build and publish the packages. Stable installs check GitHub’s latest stable release. Builds of main also check scheduled builds and rank `v<version>-main.<run>` after `v<version>`. Tag right after the version bump merges.
 
 ## Measure Desktop startup and a streaming cancellation
 
@@ -139,7 +139,7 @@ cargo test --locked -p mercury-desktop --features ui-test --test desktop_journey
 cargo test --locked -p mercury-desktop --features ui-test --test desktop_journey -- --ignored --nocapture --test-threads=1
 ```
 
-The first command checks the comparison logic without starting Desktop. The second prints one JSON object with the operating system, architecture, debug assertion setting, source revision when available and SHA-256 of the executable it ran. The revision comes from the tested executable. In a linked Git worktree, Desktop tracks that checkout’s HEAD and branch so commits refresh the revision without relinking on every measurement. The default executable is the Cargo test build. For a packaged target, build a test copy of the launcher with the usual package features plus `ui-test`. Set `MERCURY_TEST_DESKTOP_EXE` to the absolute path of the executable inside that copy. A normal release does not contain the probe. Record the commit, executable digest, build mode, renderer, display scale and hardware with each report.
+The first command checks the comparison logic without starting Desktop. The second prints one JSON object with the operating system, architecture, debug assertion setting, source revision when available and SHA-256 of the executable it ran. The revision comes from the tested executable. Run Cargo from inside the checkout so its [Cargo configuration](../.cargo/config.toml) distinguishes linked worktrees sharing one target directory. Desktop tracks the selected checkout’s HEAD and branch. When building from outside the tree with `--manifest-path`, pass the verified commit as `MERCURY_DESKTOP_SOURCE_REVISION`. The default executable is the Cargo test build. For a packaged target, build a test copy of the launcher with the usual package features plus `ui-test`. Set `MERCURY_TEST_DESKTOP_EXE` to the absolute path of the executable inside that copy. A normal release does not contain the probe. Record the commit, executable digest, build mode, renderer, display scale and hardware with each report.
 
 | Field | Measurement |
 | --- | --- |
@@ -148,7 +148,33 @@ The first command checks the comparison logic without starting Desktop. The seco
 | `first_delta_us` | Time from sending the fixed prompt to the first assistant text in Desktop state. This excludes a physical display refresh. |
 | `stop_us` | Time from requesting Stop to observing an interrupted turn with streaming stopped. |
 
-Collect repeated samples on the same idle machine and compare the same build mode. Set `MERCURY_JOURNEY_LIMITS` to a JSON file containing `os`, `arch` and an upper bound for each of the four fields above. Choose the bounds from measured runs for that target. Missing or unknown fields, the wrong platform and regressions beyond a bound fail the check. Without the file the check still requires exactly one model request, a real streamed delta and an interrupted turn.
+Collect repeated samples on the same idle machine and compare the same build mode. Set `MERCURY_JOURNEY_LIMITS` to a JSON file containing `os`, `arch` and an upper bound for each of the four fields above. Choose the bounds from measured runs for that target. Set the optional `debug_assertions` boolean to require the same setting in the executable. Older limits without it still work. Missing required fields, unknown fields, a platform or mode mismatch and regressions beyond a bound fail the check. Current probes report their own OS and architecture. Results marked `"platform_source":"runner"` come from older probes that omit both fields. Use those only with a runner built for the same target. Without the file the check still requires exactly one model request, a real streamed delta and an interrupted turn.
+
+### Windows x64 Desktop reference
+
+Use the [Windows x64 limits](../crates/desktop/tests/desktop_journey/windows-x86_64.json) for comparison runs on similar hardware. These bounds describe one machine and workload. Keep measurements from other platforms and renderers separate.
+
+The reference uses an unsigned, portable Windows test package from [`92555ad0f`](https://github.com/itsflownium/mercury-hermes-rust-rewrite/commit/92555ad0f53ab08ac5f6bcfe70fec0014aff4a01). It includes the release launcher with `embedded-herdr,ui-test`, Herdr 0.1.22 and CPython 3.13.18. The executable SHA-256 is `9c173630f10b56581acc124b43fbc76349c522b750a33e6c190addf3f0f86bd8`. The ZIP SHA-256 is `f50373a4727f42796660ce6c4dfa7f36d90e96edea3c5ab338da660c6605e0b5`.
+
+Windows 11 Home build 26300 ran on a Core i9-11900H with 32 GiB RAM, 150% display scaling and the tiny-skia renderer. The harness reported a 1280 × 820 client area at 144 dpi. Each run used a fresh profile on an isolated inactive desktop, with no reader attached. Each launch followed one second at or below 25% total CPU. After one warmup, the reference uses ten consecutive samples. The harness waits for the main window and chat, samples only the Desktop process two seconds later, then sends after four seconds idle. A loopback model streams one marker and holds the response open until the client stops it.
+
+For each metric, multiply the largest baseline sample by 1.25 and round up to the next 50 ms or 4 MiB. The limits file uses integer microseconds and bytes.
+
+| Metric | Median | Maximum | Limit |
+| --- | ---: | ---: | ---: |
+| Startup | 2,579.17 ms | 2,785.93 ms | 3,500 ms |
+| Idle working set | 73.48 MiB | 73.84 MiB | 96 MiB |
+| First streamed text | 600.79 ms | 683.92 ms | 900 ms |
+| Stop | 346.81 ms | 484.3 ms | 650 ms |
+
+To check one run, start a new PowerShell session at the repository root and point it at an unpacked test build. A new reference needs its own warmup and series. When a run exceeds a limit, compare on the same machine with the original build under similar load and retain both results.
+
+```powershell
+$env:ICED_BACKEND = "tiny-skia"
+$env:MERCURY_TEST_DESKTOP_EXE = "C:\path\to\Mercury\Mercury.exe"
+$env:MERCURY_JOURNEY_LIMITS = (Resolve-Path "crates/desktop/tests/desktop_journey/windows-x86_64.json").Path
+cargo test --locked -p mercury-desktop --features ui-test --test desktop_journey -- --ignored --nocapture --test-threads=1
+```
 
 ## Refresh the desktop guide captures
 
