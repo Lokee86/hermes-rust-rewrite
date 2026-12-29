@@ -93,9 +93,27 @@ plugins:
             "{}",
             row.reason
         );
+        let supported = matches!(key, "feishu" | "weixin" | "qqbot");
+        assert_eq!(row.reason.contains("Package not installed"), supported, "{}", row.reason);
         assert_eq!(
-            row.reason.contains("Package not installed"),
-            !row.reason.contains("Labs")
+            row.reason.contains("Nothing is restored or enabled here."),
+            supported,
+            "{}",
+            row.reason
+        );
+        assert_eq!(
+            row.reason.contains(
+                "reauthorize only when a compatible transport is available. Mercury has no live adapter for it."
+            ),
+            supported,
+            "{}",
+            row.reason
+        );
+        assert_eq!(
+            row.reason.contains("Nothing is restored, enabled or reauthorized for it"),
+            !supported,
+            "{}",
+            row.reason
         );
     }
     for var in [
@@ -107,7 +125,12 @@ plugins:
     ] {
         let secret = rows.iter().find(|r| r.label == var).unwrap();
         assert_eq!(secret.disposition, Disposition::SignIn);
-        assert!(secret.reason.contains("Review"));
+        assert!(secret.reason.contains(
+            "Nothing is restored or enabled here. Review the"
+        ));
+        assert!(secret.reason.contains(
+            "reauthorize only when a compatible transport is available. No value transfers."
+        ));
     }
     for path in [
         ".env",
