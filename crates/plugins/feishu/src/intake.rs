@@ -158,12 +158,7 @@ fn verify_identity(payload: &Value, settings: &Settings, tenant_key: Option<&str
     if header["app_id"].as_str() != Some(settings.app_id.as_str()) {
         return false;
     }
-    if let (Some(expected), Some(actual)) = (tenant_key, header["tenant_key"].as_str())
-        && expected != actual
-    {
-        return false;
-    }
-    true
+    tenant_key.is_none_or(|expected| header["tenant_key"].as_str() == Some(expected))
 }
 
 fn ok_response(event_type: &str) -> Response {

@@ -264,10 +264,22 @@ impl MessagingPackageStatus {
 
     /// This can hash the installed checkout. Call from a worker when rendering a UI.
     pub fn inspect(root: &Path, id: &str) -> Option<Self> {
+        Self::inspect_with_version(root, id).map(|(status, _)| status)
+    }
+
+    /// Return the enabled version from the same index snapshot used for verification.
+    pub fn inspect_with_version(root: &Path, id: &str) -> Option<(Self, Option<String>)> {
         let key = Self::package_key(id)?;
         let catalog = plugins::updates::catalog_for_review(root);
         let installed = plugins::installed(root);
-        Some(package_status(root, key, &catalog, &installed))
+        let status = package_status(root, key, &catalog, &installed);
+        let version = match (&status, installed) {
+            (Self::Enabled, Ok(packages)) => {
+                packages.into_iter().find(|p| p.name == key).map(|p| p.version)
+            }
+            _ => None,
+        };
+        Some((status, version))
     }
 
     fn import_note(self) -> &'static str {

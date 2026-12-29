@@ -8,7 +8,6 @@ mod tests;
 
 use api::Api;
 pub use api::ApiError;
-use mercury_engine::plugins;
 use mercury_gateway_core::messaging::{
     AccessPolicy, Adapter, AdapterFactory, AdapterFuture, CONTRACT_VERSION, Capabilities,
     ConnectionFailure, DeliveryIntent, DeliveryPart, DeliveryResult, Descriptor,
@@ -157,7 +156,7 @@ fn configure(root: &Path, settings: Value) -> anyhow::Result<StockConfiguration>
 }
 
 fn package_version(root: &Path) -> anyhow::Result<String> {
-    let status = MessagingPackageStatus::inspect(root, "feishu")
+    let (status, version) = MessagingPackageStatus::inspect_with_version(root, "feishu")
         .ok_or_else(|| anyhow::anyhow!("Unsupported Feishu/Lark catalog package"))?;
     match status {
         MessagingPackageStatus::Enabled => {}
@@ -169,10 +168,7 @@ fn package_version(root: &Path) -> anyhow::Result<String> {
         }
         other => anyhow::bail!("Feishu/Lark catalog package is unavailable ({other:?})"),
     }
-    plugins::installed(root)?
-        .into_iter()
-        .find(|plugin| plugin.name == "feishu")
-        .map(|plugin| plugin.version)
+    version
         .ok_or_else(|| anyhow::anyhow!("Feishu/Lark catalog package version is unavailable"))
 }
 

@@ -10,7 +10,6 @@ anyhow.workspace = true
 axum = "0.8"
 base64 = "0.22"
 cbc = "0.1"
-mercury-engine = { path = "../../engine" }
 mercury-gateway-core = { path = "../../gateway/core" }
 mercury-library = { path = "../../library" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -22,5 +21,6 @@ tokio = { workspace = true, features = ["net"] }
 tokio-util.workspace = true
 
 [dev-dependencies]
+mercury-engine = { path = "../../engine" }
 mercury-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
 tempfile = "3"

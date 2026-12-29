@@ -619,6 +619,18 @@ async fn feishu_webhook_verifies_challenge_token_signature_and_encryption() {
         .unwrap();
     assert_eq!(stale_response.status(), StatusCode::UNAUTHORIZED);
 
+    // Once bot verification identifies a tenant, a callback must identify that same tenant.
+    for tenant in [None, Some("other-tenant")] {
+        let mut event = chat_event("evt-tenant", "om_tenant", "hello");
+        let header = event["header"].as_object_mut().unwrap();
+        header.remove("tenant_key");
+        if let Some(value) = tenant {
+            header.insert("tenant_key".into(), json!(value));
+        }
+        let response = post_signed(&url, serde_json::to_vec(&event).unwrap(), ENCRYPT_KEY).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
     let encrypted = encrypt_payload(
         &chat_event("evt-encrypted", "om_encrypted", "encrypted hello"),
         ENCRYPT_KEY,
