@@ -367,3 +367,12 @@ async fn a_takeover_hold_refuses_a_plugin_call_before_any_approval() {
     assert!(result.contains("A person holds control of sandbox"), "{result}");
     assert!(calls_for(dir.path()).is_empty());
 }
+
+#[test]
+fn plugins_without_a_standing_grant_are_attended_by_default() {
+    use mercury_engine::plugin_tools::Tool;
+    let profile = tempfile::tempdir().unwrap();
+    let tool = ScreenTap(None);
+    assert!(!tool.unattended(profile.path()));
+    assert!(tool.access(&json!({})).is_none());
+}

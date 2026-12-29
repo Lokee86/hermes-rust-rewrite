@@ -169,6 +169,10 @@ fn read(path: &Path) -> Result<State> {
     }
 }
 
+fn retry_replace(kind: std::io::ErrorKind, windows: bool) -> bool {
+    windows && kind == std::io::ErrorKind::PermissionDenied
+}
+
 fn write(path: &Path, state: &State) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("journal has a folder")?)?;
     file.write_all(&serde_json::to_vec(state)?)?;
@@ -176,11 +180,13 @@ fn write(path: &Path, state: &State) -> Result<()> {
     for _ in 0..40 {
         match file.persist(path) {
             Ok(_) => return Ok(()),
-            Err(error) if error.error.kind() == std::io::ErrorKind::PermissionDenied && cfg!(windows) => {
+            Err(error) => {
+                if !retry_replace(error.error.kind(), cfg!(windows)) {
+                    return Err(error.error.into());
+                }
                 file = error.file;
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            Err(error) => return Err(error.error.into()),
         }
     }
     bail!("The machine permission file stayed locked")

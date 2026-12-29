@@ -377,3 +377,21 @@ fn the_view_lists_decisions_without_viewer_ids() {
     assert_eq!(shown["leases"], 1);
     drop(lease);
 }
+
+#[test]
+fn only_windows_sharing_failures_retry_a_replace() {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    assert!(retry_replace(PermissionDenied, true));
+    assert!(!retry_replace(PermissionDenied, false));
+    assert!(!retry_replace(NotFound, true));
+    assert!(!retry_replace(NotFound, false));
+}
+
+#[test]
+fn an_unreadable_journal_is_not_an_empty_grant_list() {
+    let home = dir();
+    std::fs::create_dir(home.path().join(JOURNAL)).unwrap();
+    let request = scope("sandbox", "chat", Action::Read);
+    let error = allowed(home.path(), &request).unwrap_err();
+    assert!(error.to_string().contains("could not be read"), "{error}");
+}

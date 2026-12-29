@@ -714,7 +714,6 @@ fn stop_all_retires_every_cached_screen_and_leaves_a_held_one() {
     let _ = viewer_closed(profile, "s2");
 }
 
-#[cfg(feature = "browser")]
 mod browser {
     use crate::browser::*;
     use crate::page::{self, Exchange, Session};
@@ -1472,7 +1471,6 @@ mod browser {
     }
 }
 
-#[cfg(feature = "browser")]
 mod page_socket {
     use crate::page::{Cdp, Exchange};
     use serde_json::{Value, json};

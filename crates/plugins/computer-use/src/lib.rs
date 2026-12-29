@@ -544,12 +544,12 @@ fn key(desktop: &Desktop, epoch: u64, args: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "browser")]
+#[cfg(any(test, feature = "browser"))]
 pub(crate) mod page;
-#[cfg(feature = "browser")]
+#[cfg(any(test, feature = "browser"))]
 pub mod vault_fill;
 
-#[cfg(feature = "browser")]
+#[cfg(any(test, feature = "browser"))]
 pub use browser::Browser;
 
 
@@ -567,7 +567,7 @@ pub use browser::Browser;
 /// named. The sandbox is a separate headless process with its own user-data directory under the
 /// profile's `browser-sandbox/` folder; when no browser can be started the target is unavailable
 /// and the operation is refused without touching the host desktop.
-#[cfg(feature = "browser")]
+#[cfg(any(test, feature = "browser"))]
 pub mod browser {
     use anyhow::{Context, Result, ensure};
     use mercury_engine::machine_access::{Action as Permission, Lease, Scope, admit, observe, reconnect, release, revoke};
