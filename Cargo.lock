@@ -5813,6 +5813,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-feishu-plugin"
+version = "0.5.0"
+dependencies = [
+ "aes 0.8.4",
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "cbc 0.1.2",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mercury-library",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "mercury-gateway"
 version = "0.5.0"
 dependencies = [
@@ -5828,6 +5850,7 @@ dependencies = [
  "mercury-computer-use-plugin",
  "mercury-discord-plugin",
  "mercury-engine",
+ "mercury-feishu-plugin",
  "mercury-gateway-core",
  "mercury-handoff-plugin",
  "mercury-image-plugin",
