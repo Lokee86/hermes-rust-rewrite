@@ -574,9 +574,7 @@ fn panel(content: Row, width: usize) -> Row {
     line
 }
 
-pub fn print(info: &Info, profile: &str, session: Option<&str>) {
-    let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
-    let color = stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+fn startup_rows(info: &Info, profile: &str, session: Option<&str>, w: u16, h: u16) -> Vec<Row> {
     let welcome = h >= 24 && w >= 38;
     let tip = h >= 32 && w >= 62;
     let reserved = 6 + u16::from(welcome) + 2 * u16::from(tip);
@@ -587,7 +585,6 @@ pub fn print(info: &Info, profile: &str, session: Option<&str>) {
         width: w.saturating_sub(1) as usize,
         height: h.saturating_sub(reserved) as usize,
     };
-    let mut output = String::new();
     let mut rows = if info.loaded {
         layout.render()
     } else {
@@ -612,7 +609,14 @@ pub fn print(info: &Info, profile: &str, session: Option<&str>) {
             ));
         }
     }
-    for row in rows {
+    rows
+}
+
+pub fn print(info: &Info, profile: &str, session: Option<&str>) {
+    let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+    let color = stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let mut output = String::new();
+    for row in startup_rows(info, profile, session, w, h) {
         for span in row.spans {
             if color && let Some((r, g, b)) = span.color {
                 let weight = if span.content.starts_with("Available ")
@@ -679,6 +683,69 @@ mod tests {
         assert_eq!(info.skills["apple"], ["calendar", "notes"]);
         assert_eq!(info.tools["file"], ["read", "write"]);
         assert_eq!(info.model, "abcdef");
+    }
+
+    #[test]
+    fn profile_details_distinguish_loading_from_setup_and_keep_the_directory() {
+        let mut info = Info::default();
+        let loading = info.details(None, 40);
+        assert_eq!(loading.len(), 1);
+        assert_eq!(loading[0].to_string(), "Loading profile… · Reliquary");
+        info.loaded = true;
+        info.cwd = "project".into();
+        let ready = info.details(Some("chat"), 40);
+        assert_eq!(ready[0].to_string(), "Run mercury setup · Reliquary");
+        assert_eq!(ready[1].to_string(), "project");
+        assert_eq!(ready[2].to_string(), "Session: chat");
+
+        let counts = "0 tools · 0 skills";
+        let with_help = format!("{counts} · /help");
+        assert_eq!(summary(&info, with_help.width() - 1).to_string(), counts);
+        assert_eq!(summary(&info, with_help.width()).to_string(), with_help);
+    }
+
+    #[test]
+    fn wide_banner_centers_the_mark_and_leaves_a_gutter_before_tools() {
+        let info = Info::default();
+        let layout = Layout {
+            info: &info,
+            profile: "default",
+            session: None,
+            width: 80,
+            height: 16,
+        };
+        let rows = layout.render();
+        // Three border cells, a 32-cell left panel and a two-cell gutter.
+        assert!(
+            rows[1]
+                .to_string()
+                .starts_with(&format!("│{}Available Tools", " ".repeat(36)))
+        );
+        let centered = format!("{:^32}", MARK9[0]);
+        assert!(rows[2].to_string().starts_with(&format!("│  {centered}")));
+        let compact = layout.left(32, 11);
+        assert_eq!(compact[0].to_string().trim_start(), MARK9[0]);
+    }
+
+    #[test]
+    fn startup_reserves_room_for_the_greeting_and_tip_only_when_they_fit() {
+        let mut info = Info {
+            loaded: true,
+            ..Default::default()
+        };
+        for i in 0..30 {
+            info.skills.insert(format!("group{i}"), vec!["read".into()]);
+        }
+        let rows = |w, h| startup_rows(&info, "default", None, w, h);
+        let last = |w, h| rows(w, h).last().unwrap().to_string();
+        assert!(!last(37, 24).contains("Welcome"));
+        assert!(!last(38, 23).contains("Welcome"));
+        assert_eq!(last(38, 24), "Welcome to Mercury! Try /help.");
+        assert!(last(61, 32).starts_with("Welcome to Mercury! Type"));
+        assert!(last(62, 31).starts_with("Welcome to Mercury! Type"));
+        let tall = rows(62, 32);
+        assert!(tall.last().unwrap().to_string().starts_with("✦ Tip:"));
+        assert_eq!(tall.len(), 26);
     }
 
     #[test]

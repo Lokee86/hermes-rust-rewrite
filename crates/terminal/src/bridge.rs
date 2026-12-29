@@ -217,6 +217,16 @@ pub fn catalog(manifest: &serde_json::Value) -> Vec<SlashCommand> {
 }
 
 #[test]
+fn only_live_controls_can_run_during_a_turn() {
+    for command in ["/queue next", "/s correction", "  /approve once", "/deny"] {
+        assert!(during_turn(command), "{command}");
+    }
+    for command in ["", "hello", "/new", "/retry", "/queueing", "/approve-all"] {
+        assert!(!during_turn(command), "{command}");
+    }
+}
+
+#[test]
 fn gateway_aliases_and_local_actions_are_safe() {
     let rows = catalog(
         &serde_json::json!({"canon":{"/m":"/model","/quit":"/model","/bad\n":"/model"},"commands":{"/model":{"description":"Model\u{1b}"}}}),

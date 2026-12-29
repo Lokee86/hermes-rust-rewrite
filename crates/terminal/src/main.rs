@@ -49,10 +49,8 @@ fn main() -> std::process::ExitCode {
     let result = builder.enable_all().build().and_then(|runtime| {
         runtime
             .block_on(async {
-                let mut args = std::env::args().skip(1).peekable();
-                if args.peek().is_some_and(|arg| arg == "gateway") {
-                    args.next();
-                    mercury_gateway::owner::serve(args).await
+                if gateway {
+                    mercury_gateway::owner::serve(std::env::args().skip(2)).await
                 } else {
                     #[cfg(windows)]
                     pipes::isolate_pipes()?;
