@@ -73,6 +73,8 @@ When a streamed reply fails to commit, the affected owner reports `degraded` eve
 
 The warning clears after the last affected chat for that cause is durably resolved or deleted. A replacement owner starts with fresh health observations and still reconciles interrupted work from the saved receipts. A delayed catalog update alone leaves the reply saved.
 
+A prompt whose durable admission cannot be saved is refused with the same storage cause and recovery text, without the database message, and degrades the affected owner until a later admission succeeds or the chat is deleted. Another profile on the same listener keeps serving, and `session.search.rebuild` rebuilds the derived search index from the saved transcripts once storage recovers.
+
 Drain fences new work for the selected profile while existing turns, approvals and committed deliveries settle. The grace period defaults to 15 seconds and can be set from 0 to 60 seconds. Repeating the request keeps the first deadline. The command succeeds after that owner releases the profile lock. A supervisor can then start the replacement. Other profiles on a shared listener keep serving.
 
 ### Run a supervised profile
@@ -660,7 +662,7 @@ The optional [channel handoff queue](#channel-handoffs) uses the same routes and
 
 See the [messaging plan](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) for live acceptance and future adapters. [WhatsApp Business Cloud routing and delivery status](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/305) precede Signal. Microsoft Teams messaging is planned separately from [Teams access control](#teams-member-profiles).
 
-[Package migration and Labs](ADAPTER_CONTRACT.md#package-migration-and-labs) covers installed Feishu/Lark, Weixin and QQ Bot packages and unsupported DingTalk, WeCom and Yuanbao entries. None has a bundled messaging adapter.
+[Package migration and Labs](ADAPTER_CONTRACT.md#package-migration-and-labs) covers installed Feishu/Lark, Weixin and QQ Bot packages and unsupported DingTalk, WeCom and Yuanbao entries. The default build has no messaging adapter for them; the optional `feishu` feature registers the [Feishu/Lark plugin](../plugins/feishu/src/lib.rs).
 
 Requests use JSON-RPC 2.0 IDs and object parameters. Unknown methods return `-32601`; malformed JSON returns `-32700`; invalid arguments return `-32602`; state/policy refusals include `error.data.reason` and, for stale fences, current revision/generation. Each listener serves its configured profile. Batch JSON-RPC requests are not supported.
 
@@ -1179,6 +1181,16 @@ To enroll a new Group owner, create the Group Chat and register its scope in Tea
 A member or OAuth owner must have an admitted, verified login and the operation's current policy grants. The gateway hands the verified identity to the local service, which resolves the registered PHY and authorizes each operation. Scoped recall, ranked hints, and first-party Context use the service. The native host keeps sealed Context receipts and confirms consumption only after the receiving model responds. Authenticated `plugins.memory.source_read` accepts `session_id` and `admission_id`; it derives the exact copied range and current source head from the committed transcript, and requires Archive and Echo read access in the destination. Governed `plugins.memory.archive_search` accepts `session_id`, `query`, and optional `include_related`. It checks the REL's Archive search grant before searching and checks current source bindings and authorization before returning excerpts.
 
 Mercury enqueues protected source capture after committing the verified transcript. Migrated captures keep the saved native profile and principal namespace. When a turn can attribute its user row, Mercury supplies that copy principal and Reliquary binds the admitted login's registered PHY. If another chat is using that PHY, the gateway keeps the accepted receipt pending and replays the capture until Reliquary confirms completion. Only then can the next turn extend that source head. Rewind and deletion retain their scoped source records until the service acknowledges the change. A revoked or unavailable publisher leaves its durable work waiting until an authorized login can resume it. Archive preserves accepted knowledge.
+
+## Plugin prompt lifecycle hooks
+
+When an installed, enabled Python plugin registers `pre_prompt_submit`, `prompt.submit` invokes it before admitting ordinary (non-queued, non-interrupting, non-channel) messages unless the caller passes `skip_routing: true`. Profiles with no plugin registering `pre_prompt_submit` skip hook evaluation with no extra overhead.
+
+The hook receives `session_id`, `session_title`, `text`, `has_attachments`, `project_id`, `turn_count`, and up to 50 unarchived same-scope `candidate_sessions` the caller is authorized to use. It may pass through (`None`), block (`{"action":"block","message":"..."}`), redirect to an existing session (`{"session_id":"...","reason":"..."}`), or request a new session (`{"create_session":true,"title":"...","reason":"..."}`). The gateway enforces matching `project_id`, `bot`, and `roster_audience`, scoped `SessionGrant` boundaries, and member permissions (`use_session`, plus `attach_files` when attachments are present). Unauthorized or failing decisions fail safely back to the origin session.
+
+When `prompt.submit` redirects a message, the gateway copies attachment snapshots into the target session, subscribes the caller to that session, records `(origin_session_id, submission_id) -> target_session_id` in a bounded retry map so retries replay idempotently without re-running the hook, and adds `routed_session_id`, `routed_from_session_id`, and optional `routing_reason` alongside `ref.session_id`. Unredirected receipts emit no extra keys.
+
+When an installed, enabled plugin registers `on_turn_complete`, the gateway dispatches a non-blocking observer notification after a completed turn updates the session catalog.
 
 ## Nous free tier
 

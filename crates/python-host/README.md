@@ -57,13 +57,13 @@ The [compatibility module](src/compat.py) provides a small set of helpers for pl
 
 ## Capability contract
 
-The host publishes one versioned contract, `hermes.plugin.sdk` version 1, so an extension author can check what this build takes before writing a registration. The canonical table is one asset, [plugin-sdk-contract.json](../engine/assets/plugin-sdk-contract.json), which the engine parses for the `plugins.list` `contract` field; the host publishes the same rows from its `initialize` reply. `register` reads them as `ctx.contract`, including the collector `memory.open` hands to `register`; each registration gets its own snapshot, so a plugin editing its copy changes neither the published rows nor another registration's view. [The host test](tests/plugin.rs) compares the two payloads. A row changes only with a version bump.
+The host publishes one versioned contract, `hermes.plugin.sdk` version 2, so an extension author can check what this build takes before writing a registration. The canonical table is one asset, [plugin-sdk-contract.json](../engine/assets/plugin-sdk-contract.json), which the engine parses for the `plugins.list` `contract` field; the host publishes the same rows from its `initialize` reply. `register` reads them as `ctx.contract`, including the collector `memory.open` hands to `register`; each registration gets its own snapshot, so a plugin editing its copy changes neither the published rows nor another registration's view. [The host test](tests/plugin.rs) compares the two payloads. A row changes only with a version bump.
 
 | Class | Status | Dispatch | Meaning |
 | --- | --- | --- | --- |
 | `tool` | supported | now | `register_tool`: callable as soon as the activation is current; a chat that already saved its tool list offers it after its next prompt snapshot. |
 | `command` | supported | now | `register_command`: a slash command resolved against the current activation. |
-| `hook` | supported | now | `register_hook`: `pre_tool_call`, `transform_tool_result`, `post_tool_call`, `on_session_end`, `on_session_delete`. |
+| `hook` | supported | now | `register_hook`: `pre_tool_call`, `transform_tool_result`, `post_tool_call`, `pre_prompt_submit`, `on_turn_complete`, `on_session_end`, `on_session_delete`. |
 | `system_prompt_section` | supported | next chat | `register_system_prompt_section`: pinned into a chat's prompt at its next prompt snapshot, not the next turn. |
 | `context_reference` | supported | next chat | `register_context_reference`: an `@prefix:value` expansion admitted at the chat's next prompt snapshot. |
 | `memory_provider` | supported | now | `register_memory_provider`: one fresh provider per session for the selected plugin. |
@@ -108,6 +108,8 @@ Use `register_system_prompt_section(id, content)` to add text at the next native
 Local plugin commands, tools, and tool hooks share the owning chat's session key, ID, and workspace. `gateway.session_context.get_session_env` reads that callback's identity without inheriting another chat's process environment. Use `ctx.state.get(key, default)` and `ctx.state.set(key, value)` for JSON state stored under the profile's `plugin-data/<id>/state.json`. Use the session key to keep settings such as Plan Mode scoped to one chat across host restarts.
 
 A pre-tool hook sees the registered name of its own tool and can return `{"action":"approve","message":"..."}` to require a one-time Mercury confirmation for that invocation, including under the Off approval mode. Mercury supplies the same `task_id` to the hook and the approved handler. A denial or timeout skips the handler. Post-tool hooks receive `status` as `ok` or `error` for tool results.
+
+`pre_prompt_submit` runs before a non-queued, non-interrupting `prompt.submit` admission and receives `session_id`, `session_title`, `text`, `has_attachments`, `project_id`, `turn_count`, and scope-filtered `candidate_sessions`. It can return `None` to continue, `{"action":"block","message":"..."}` to reject the submission, `{"session_id":"...","reason":"..."}` to redirect the message to an existing unarchived session in the same scope, or `{"create_session":true,"title":"...","reason":"..."}` to admit it into a new session. Errors and timeouts fail open. `on_turn_complete` runs asynchronously after a completed turn with `session_id`, `title`, `prompt`, `reply_preview`, `project_id`, and `turn_count`.
 
 ## Related docs
 

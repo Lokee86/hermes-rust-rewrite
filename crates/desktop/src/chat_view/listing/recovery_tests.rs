@@ -310,3 +310,56 @@ async fn missing_workspace_is_resolved_on_the_named_gateway_and_refreshed_after_
     assert!(app.workspace().is_none());
     server.abort();
 }
+
+#[test]
+fn a_workspace_notice_keeps_the_repair_input_focused_without_reading_the_path() {
+    use crate::{accessibility, ui::REPAIR_INPUT};
+    use iced::advanced::{clipboard, input_method, mouse, renderer::Headless, widget::operation::focusable};
+    use iced_runtime::{UserInterface, user_interface::Cache};
+
+    if !in_isolated_profile() {
+        return;
+    }
+    let (mut app, _conn, request) = fixture(false);
+    app.onboarding.open = false;
+    app.screen = crate::Screen::Chat;
+    let rows = listing(&request.sid);
+    let _ = app.recover_workspace(Event::Listed(request.clone(), Ok(rows)));
+    let _ = app.recover_workspace(Event::Path(request.epoch, "private-destination".into()));
+    assert!(app.can_repair(request.epoch));
+    let mut renderer = iced::futures::executor::block_on(
+        iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+    ).unwrap();
+    let size = iced::Size::new(1220., 800.);
+    let id = app.webview.window.unwrap();
+    let mut ui = UserInterface::build(app.view_window(id), size, Cache::new(), &mut renderer);
+    ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(REPAIR_INPUT)));
+    let mut cache = ui.into_cache();
+    let changes: [(&str, fn(&mut Mercury)); 4] = [
+        ("unchanged", |_| {}),
+        ("banner", |app| app.error("Try a different destination")),
+        ("dismiss", |app| app.banner = None),
+        ("no suggestions", |app| app.chat.recovery.as_mut().unwrap().choices.clear()),
+    ];
+    for (step, change) in changes {
+        change(&mut app);
+        let mut ui = UserInterface::build(app.view_window(id), size, cache, &mut renderer);
+        let mut read = accessibility::Read::new(
+            id, 1., iced::Point::ORIGIN, app.reader_fields().into(),
+        );
+        ui.operate(&renderer, &mut read);
+        let tree = read.tree().unwrap();
+        let (_, field) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+        assert_eq!(field.label(), Some(tr("Destination folder on the chat’s machine")), "{step}");
+        assert!(field.value().is_none());
+        assert!(!format!("{tree:?}").contains("private-destination"));
+        let mut messages = Vec::new();
+        let commit = iced::Event::InputMethod(input_method::Event::Commit("中文".into()));
+        let _ = ui.update(&[commit], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+        assert!(messages.iter().any(|message| matches!(message,
+            Message::GatewayListing(super::Event::Workspace(Event::Path(epoch, path)))
+                if *epoch == request.epoch && path.contains("中文")
+        )), "{step}");
+        cache = ui.into_cache();
+    }
+}

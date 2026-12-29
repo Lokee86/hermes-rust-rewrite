@@ -610,7 +610,13 @@ mod keyboard_tests {
             assert!(app.artifacts.portal_lightbox().is_some());
 
             app.onboarding.open = true;
+            let shows_image = |app: &Mercury| {
+                let tree = crate::interaction_tests::accessibility_tests::window(app, crate::COMPOSER_ID);
+                tree.nodes.iter().any(|(_, node)| node.value() == Some(crate::i18n::tr("Open chat")))
+            };
+            assert!(shows_image(&app));
             press_escape(&mut app);
+            assert!(!shows_image(&app));
             assert!(app.artifacts.portal_lightbox().is_none() && app.onboarding.open);
             press_escape(&mut app);
             assert!(!app.onboarding.open);

@@ -1046,3 +1046,103 @@ async fn exercise_admitted_member(disable_teams: bool) {
     restarted.shutdown().await.unwrap();
     provider.abort();
 }
+
+#[tokio::test]
+async fn google_oauth_client_bypasses_environment_proxies_and_redacts_errors() {
+    if let Some(target) = std::env::var_os("MERCURY_NO_PROXY_TARGET") {
+        let target = target.to_string_lossy().into_owned();
+        let provider = Google::load(Some(&target)).unwrap().unwrap();
+        let response = provider
+            .client
+            .get(format!("{target}/check"))
+            .bearer_auth("secret-google-token-12345")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(response.text().await.unwrap(), "direct");
+
+        let err = provider_json::<serde_json::Value>(
+            provider
+                .client
+                .get(format!("{target}/fail?code=secret-auth-code-999")),
+            "Google token exchange failed",
+            &["secret-auth-code-999"],
+        )
+        .await
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("Google token exchange failed"), "{text}");
+        assert!(!text.contains("secret-auth-code-999"), "{text}");
+
+        // A malformed provider reply may echo a value unknown to the client.
+        let err = provider_json::<IdToken>(
+            provider.client.get(format!("{target}/invalid")),
+            "Google token exchange failed",
+            &[],
+        )
+        .await
+        .err()
+        .expect("a string cannot be a token object");
+        let message = format!("{err:#}");
+        assert!(message.contains("Google token exchange failed"));
+        assert!(!message.contains("fixture-private-value"), "response value in parse error");
+        return;
+    }
+
+    use axum::{Router, http::StatusCode, routing::get};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let direct_hits = Arc::new(AtomicUsize::new(0));
+    let direct_hits_clone = direct_hits.clone();
+    let app = Router::new()
+        .route("/check", get(move || {
+            let hits = direct_hits_clone.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                "direct"
+            }
+        }))
+        .route("/invalid", get(|| async { axum::Json("fixture-private-value") }))
+        .route("/fail", get(|| async { StatusCode::BAD_REQUEST }));
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_base = format!("http://{}", target_listener.local_addr().unwrap());
+    let target_server = tokio::spawn(async move { axum::serve(target_listener, app).await.unwrap() });
+
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_clone = proxy_hits.clone();
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+    let proxy_server = tokio::spawn(async move {
+        while let Ok((_stream, _)) = proxy_listener.accept().await {
+            proxy_hits_clone.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "auth::mercury::tests::google_oauth_client_bypasses_environment_proxies_and_redacts_errors"])
+        .env("MERCURY_NO_PROXY_TARGET", &target_base)
+        .env("HTTP_PROXY", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("https_proxy", &proxy_url)
+        .env("all_proxy", &proxy_url)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()
+        .await
+        .unwrap();
+
+    target_server.abort();
+    proxy_server.abort();
+
+    assert!(
+        result.status.success(),
+        "child failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+}

@@ -12,7 +12,9 @@ use std::{
 /// Focus and key events share one subscription to preserve their order.
 #[derive(Clone)]
 pub(super) enum Input {
-    Focus,
+    Focus(bool),
+    Read,
+    Viewport,
     Key(iced::keyboard::Event, iced::event::Status),
 }
 
@@ -63,6 +65,17 @@ pub(super) fn close_key_action(
     CloseKey::CloseTab
 }
 
+/// Keyboard events from Quick Entry, the pet and the wake pill never reach the app's main
+/// window shortcuts; Quick Entry keeps only its own close chord.
+pub(super) fn floating_window_owns_input(
+    window: window::Id,
+    quick_entry: Option<window::Id>,
+    pet: Option<window::Id>,
+    wake: Option<window::Id>,
+) -> bool {
+    quick_entry == Some(window) || pet == Some(window) || wake == Some(window)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +124,22 @@ mod tests {
             CloseKey::Swallow,
             "a chord landing as the HUD gains focus belongs to the previous app"
         );
+    }
+
+    #[test]
+    fn floating_windows_keep_their_keys_away_from_main_shortcuts() {
+        let (main, hud, quick, pet, wake) = (
+            window::Id::unique(), window::Id::unique(), window::Id::unique(),
+            window::Id::unique(), window::Id::unique(),
+        );
+        for (name, window) in [("quick", quick), ("pet", pet), ("wake", wake)] {
+            assert!(floating_window_owns_input(window, Some(quick), Some(pet), Some(wake)), "{name}");
+        }
+        for (name, window) in [("main", main), ("hud", hud)] {
+            assert!(!floating_window_owns_input(window, Some(quick), Some(pet), Some(wake)), "{name}");
+        }
+        assert!(!floating_window_owns_input(quick, None, Some(pet), Some(wake)), "quick closed");
+        assert!(!floating_window_owns_input(pet, Some(quick), None, Some(wake)), "pet closed");
+        assert!(!floating_window_owns_input(wake, Some(quick), Some(pet), None), "wake closed");
     }
 }

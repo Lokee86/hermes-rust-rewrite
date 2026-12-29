@@ -201,7 +201,7 @@ impl DraftFiles {
             }
             list = list.push(
                 row![
-                    text(&file.name).size(12),
+                    iced::widget::container(text(&file.name).size(12)).id(super::accessibility::ATTACHMENT),
                     button(text("×").size(13))
                         .padding([1, 5])
                         .on_press(Action::Remove(index))
@@ -212,7 +212,7 @@ impl DraftFiles {
             );
         }
         if self.pending > 0 {
-            list = list.push(text(tr("Adding attachment…")).size(11));
+            list = list.push(iced::widget::container(text(tr("Adding attachment…")).size(11)).id(super::accessibility::ADDING));
         }
         #[cfg(feature = "video-frames")]
         if let Some((job, _)) = &self.video {

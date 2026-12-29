@@ -10,6 +10,21 @@ use std::{
 
 use super::schedule::Reply;
 
+pub(super) struct Lease {
+    file: File,
+    owner: u32,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // A child between fork and exec may still share this open file description.
+        // Only the acquiring process may release the shared lock.
+        if self.owner == std::process::id() {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
 // Neither the destination nor its credential belongs in diagnostics.
 pub(super) struct Target {
     url: Url,
@@ -73,7 +88,7 @@ impl Target {
         })
     }
 
-    pub(super) fn try_lease(&self, dir: &Path) -> std::io::Result<File> {
+    pub(super) fn try_lease(&self, dir: &Path) -> std::io::Result<Lease> {
         fs::create_dir_all(dir)?;
         let key = blake3::hash(self.url.as_str().as_bytes()).to_hex();
         let file = OpenOptions::new()
@@ -83,7 +98,10 @@ impl Target {
             .write(true)
             .open(dir.join(key.as_str()))?;
         file.try_lock()?;
-        Ok(file)
+        Ok(Lease {
+            file,
+            owner: std::process::id(),
+        })
     }
 
     pub(super) async fn post(&self, client: &Client, body: &[u8], limit: Duration) -> Reply {
@@ -110,4 +128,23 @@ pub(super) fn client() -> reqwest::ClientBuilder {
         .retry(reqwest::retry::never())
         .pool_max_idle_per_host(0)
         .user_agent("mercury-gateway-status-report/1")
+}
+
+#[test]
+fn dropping_the_lease_unlocks_even_with_a_duplicate_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = Target::parse("https://example.test/report?t=fixture").unwrap();
+    let lease = target.try_lease(dir.path()).unwrap();
+    // Model dropping an inherited copy without forking a threaded test process.
+    drop(Lease {
+        file: lease.file.try_clone().unwrap(),
+        owner: lease.owner.wrapping_add(1),
+    });
+    let duplicate = lease.file.try_clone().unwrap();
+    assert!(target.try_lease(dir.path()).is_err());
+    drop(lease);
+    let next = target.try_lease(dir.path()).unwrap();
+    drop(duplicate);
+    assert!(target.try_lease(dir.path()).is_err());
+    drop(next);
 }

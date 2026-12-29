@@ -78,6 +78,7 @@ pub(super) enum Preset {
     GoogleAiStudio,
     MartLlm,
     HaryAi,
+    TrustedRouter,
     OpenCodeGo,
     CommandCode,
     /// An endpoint the user describes from scratch: no name and no address to delete first.
@@ -99,6 +100,7 @@ impl Preset {
             Self::GoogleAiStudio => "Google AI Studio",
             Self::MartLlm => "MartLLM",
             Self::HaryAi => "HaryAI",
+            Self::TrustedRouter => "TrustedRouter",
             Self::OpenCodeGo => "OpenCode Go",
             Self::CommandCode => "Command Code",
             Self::Custom => "",
@@ -115,7 +117,7 @@ impl Preset {
         match self {
             Self::Nous => settings::View::Accounts,
             Self::Custom | Self::Ollama | Self::LmStudio | Self::LlamaCpp | Self::Vllm | Self::CliProxyApi => settings::View::CustomEndpoints,
-            Self::Plugin(_) | Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::GoogleAiStudio | Self::MartLlm | Self::HaryAi | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
+            Self::Plugin(_) | Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::GoogleAiStudio | Self::MartLlm | Self::HaryAi | Self::TrustedRouter | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
         }
     }
     fn kind(self) -> ProviderKind {
@@ -137,6 +139,7 @@ impl Preset {
             Self::GoogleAiStudio => mercury_engine::GOOGLE_AI_STUDIO,
             Self::MartLlm => mercury_engine::MARTLLM,
             Self::HaryAi => mercury_engine::HARYAI,
+            Self::TrustedRouter => mercury_engine::TRUSTEDROUTER,
             Self::OpenCodeGo => OPENCODE_GO,
             Self::CommandCode => mercury_engine::COMMANDCODE,
             Self::Custom => "",
@@ -1997,6 +2000,7 @@ pub(super) fn builtin_api_key_provider(kind: ProviderKind, base_url: &str) -> Op
         "generativelanguage.googleapis.com" => Some("Google AI Studio"),
         "api.martllm.com" => Some("MartLLM"),
         "api.haryai.com" => Some("HaryAI"),
+        "api.trustedrouter.com" => Some("TrustedRouter"),
         _ => None,
     }
 }
@@ -2195,7 +2199,7 @@ fn catalog_groups(app: &Mercury) -> Vec<(Option<&str>, Vec<&Model>)> {
     sections
 }
 
-const SEARCH_INPUT: &str = "models-search";
+pub(super) const SEARCH_INPUT: &str = "models-search";
 const FOCUS_TARGETS: [&str; 11] = [
     super::COMPOSER_ID,
     "mercury-session-search",
@@ -2305,6 +2309,7 @@ mod tests {
         assert_eq!((Preset::GoogleAiStudio.name(), Preset::GoogleAiStudio.base()), ("Google AI Studio", mercury_engine::GOOGLE_AI_STUDIO));
         assert_eq!((Preset::MartLlm.name(), Preset::MartLlm.base()), ("MartLLM", mercury_engine::MARTLLM));
         assert_eq!((Preset::HaryAi.name(), Preset::HaryAi.base()), ("HaryAI", mercury_engine::HARYAI));
+        assert_eq!((Preset::TrustedRouter.name(), Preset::TrustedRouter.base()), ("TrustedRouter", mercury_engine::TRUSTEDROUTER));
         assert_eq!((Preset::OpenCodeGo.name(), Preset::OpenCodeGo.base()), ("OpenCode Go", OPENCODE_GO));
         assert_eq!((Preset::CommandCode.name(), Preset::CommandCode.base()), ("Command Code", mercury_engine::COMMANDCODE));
         assert_eq!((Preset::Custom.name(), Preset::Custom.base()), ("", ""), "a new endpoint starts empty");
@@ -2357,6 +2362,21 @@ mod tests {
             assert_eq!(app.config.base_url, mercury_engine::HARYAI);
             assert_eq!(app.models.endpoint_name, "HaryAI");
             assert_eq!(provider_label(&app), "HaryAI");
+        });
+    }
+
+    #[test]
+    fn trustedrouter_preset_selects_api_keys_view_and_base_url() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.portal_connected = false;
+            app.models.endpoints.clear();
+            let _ = app.update(Message::Models(Action::Preset(Preset::TrustedRouter)));
+            assert_eq!(app.settings_view, settings::View::ApiKeys);
+            assert_eq!(app.config.kind, ProviderKind::Auto);
+            assert_eq!(app.config.base_url, mercury_engine::TRUSTEDROUTER);
+            assert_eq!(app.models.endpoint_name, "TrustedRouter");
+            assert_eq!(provider_label(&app), "TrustedRouter");
         });
     }
 
@@ -2719,6 +2739,7 @@ mod tests {
                 ("https://generativelanguage.googleapis.com/v1beta/openai", "Google AI Studio"),
                 ("https://api.martllm.com/v1", "MartLLM"),
                 ("https://api.haryai.com/v1", "HaryAI"),
+                ("https://api.trustedrouter.com/v1", "TrustedRouter"),
                 ("https://example.test/v1", "Custom endpoint"),
             ] {
                 app.config.base_url = base.into();

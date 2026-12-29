@@ -4,7 +4,6 @@ use super::{
 };
 use crate::{hosted_effects, settings::ProfileSettings};
 use anyhow::{Context, Result, bail, ensure};
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::{Client, Method, RequestBuilder, Response, Url, header::ACCEPT};
 use serde_json::{Value, json};
@@ -191,12 +190,16 @@ impl Http {
             return serde_json::from_slice(&data).context("Invalid MCP JSON response");
         }
 
-        let mut events = response.bytes_stream().eventsource();
+        // Count bytes before framing so a never-terminated event cannot bypass the limit.
         let mut bytes = 0;
-        while let Some(event) = events.next().await {
-            let event = event?;
-            bytes += event.data.len();
+        let chunks = response.bytes_stream().map(move |chunk| -> Result<_> {
+            let chunk = chunk?;
+            bytes += chunk.len();
             ensure!(bytes <= MAX_BYTES, "MCP response too large");
+            Ok(chunk)
+        });
+        let mut events = crate::sse::Events::new(chunks);
+        while let Some(event) = events.next().await? {
             let value: Value = serde_json::from_str(&event.data)?;
             if let Some(reply) = server_reply(&value) {
                 if matches!(

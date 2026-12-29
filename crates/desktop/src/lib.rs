@@ -17,6 +17,7 @@ mod chat_scroll;
 mod sync;
 mod hud_native;
 mod files;
+mod accessibility;
 mod focus_order;
 mod project_folder;
 mod imports;
@@ -713,12 +714,15 @@ impl Mercury {
         // the composer cannot tell the model takes an effort level, so the reasoning control is hidden.
         if app.ready() || app.is_portal() {initial.push(Task::done(Message::Models(models::Action::Refresh)));}
         if !app.secondary { app.quick_entry.register(); initial.push(updates::at_startup(&mut app)); initial.push(capabilities::at_launch(&app)); }
-        let (main_window, open) = iced::window::open(window_settings(app.appearance.preferences.ui_scale as f32 / 100.0));
+        let (main_window, open) = accessibility::open(
+            window_settings(app.appearance.preferences.ui_scale as f32 / 100.0),
+            |id| Message::WindowId(Some(id)), |id| Message::WindowInput(id, window_keys::Input::Read),
+        );
         app.webview.window = Some(main_window);
         // Resolve the OS theme before the first window exists, so the first frame
         // already uses the system light/dark choice instead of repainting after
         // the theme query returns.
-        initial.insert(0, iced::system::theme().map(Message::SystemTheme).chain(open.map(|id| Message::WindowId(Some(id)))));
+        initial.insert(0, iced::system::theme().map(Message::SystemTheme).chain(open));
         #[cfg(feature = "ui-test")]
         if std::env::var_os("MERCURY_OPEN_ARTIFACT").is_some() {
             app.onboarding.open = false;
@@ -1364,8 +1368,11 @@ impl Mercury {
     fn window_input(&mut self, window: iced::window::Id, input: window_keys::Input) -> Task<Message> {
         match input {
             window_keys::Input::Key(event, status) => self.dispatch_keyboard(event, status, window),
-            window_keys::Input::Focus => {
-                self.key_clock.note_focus(window, std::time::Instant::now());
+            window_keys::Input::Read => self.read_surface(window),
+            window_keys::Input::Viewport => Task::none(),
+            window_keys::Input::Focus(focused) => {
+                if focused { self.key_clock.note_focus(window, std::time::Instant::now()); }
+                accessibility::focus(window, focused);
                 Task::none()
             }
         }
@@ -1400,10 +1407,14 @@ impl Mercury {
     }
     fn dispatch_keyboard(&mut self, event: keyboard::Event, status: iced::event::Status, window: iced::window::Id) -> Task<Message> {
         self.modifiers = match &event { keyboard::Event::KeyPressed { modifiers, .. } | keyboard::Event::KeyReleased { modifiers, .. } | keyboard::Event::ModifiersChanged(modifiers) => *modifiers };
+        if window_keys::floating_window_owns_input(window, self.quick_entry.window, self.overlays.pet, self.overlays.wake) {
+            let close = self.shortcuts.bindings().action_for_event(&event, false) == Some(shortcuts::Action::CloseTab);
+            return if close { self.close_tab_key(window, &event) } else { Task::none() };
+        }
         if self.shortcuts.is_capturing() { return self.shortcuts.update(shortcuts::Message::Capture(event)).map(Message::Shortcuts); }
         if self.vault.has_dialog() && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return profiles::with_owner(self, |app| vault::update(app, vault::Message::Cancel)); }
         if onboarding::unobstructed(self) && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return onboarding::escape(self, event); }
-        if (self.voice.recording || self.voice.authorizing || self.voice.finishing) && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) {
+        if self.voice.capture_in_progress() && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) {
             if status == iced::event::Status::Ignored { return self.voice_update(voice::Action::CancelRecord); }
             return Task::none();
         }
@@ -1467,6 +1478,11 @@ impl Mercury {
     }
     /// Every update, then keep the native HTML preview in line with the UI.
     fn update_synced(&mut self, message: Message) -> Task<Message> {
+        if let Message::WindowInput(id, window_keys::Input::Read) = message { return self.read_surface(id); }
+        if let Message::WindowInput(id, window_keys::Input::Viewport) = message {
+            if self.webview.window == Some(id) { accessibility::changed(|id| self.read_surface(id)); }
+            return Task::none();
+        }
         let bounds = matches!(message, Message::WebviewBounds(_) | Message::WindowId(_));
         let now = if let Message::Motion(event) = message { self.reveal.update(event) } else { std::time::Instant::now() };
         let task = self.update(message);
@@ -1479,6 +1495,7 @@ impl Mercury {
             true
         });
         self.reveal.sync(self.floating_surface(), now);
+        accessibility::changed(|id| self.read_surface(id));
         if bounds { return task; }
         let wake = overlays::sync_wake(self);
         Task::batch([task, self.sync_webview(), wake])
@@ -2458,6 +2475,7 @@ impl Mercury {
                 self.project_discovery.stop();
                 if let Some(cancel) = self.portal_cancel.take() { cancel.cancel(); }
                 self.finish_recovery();
+                accessibility::close();
                 return iced::exit();
             }
             Message::SystemTheme(mode) => {
@@ -2749,7 +2767,9 @@ impl Mercury {
 fn window_input_event(event: iced::Event, status: iced::event::Status, window: iced::window::Id) -> Option<Message> {
     let input = match event {
         iced::Event::Keyboard(event) => window_keys::Input::Key(event, status),
-        iced::Event::Window(iced::window::Event::Focused) => window_keys::Input::Focus,
+        iced::Event::Window(iced::window::Event::Focused) => window_keys::Input::Focus(true),
+        iced::Event::Window(iced::window::Event::Unfocused) => window_keys::Input::Focus(false),
+        other if accessibility::viewport_changed(&other, status) => window_keys::Input::Viewport,
         _ => return None,
     };
     Some(Message::WindowInput(window, input))

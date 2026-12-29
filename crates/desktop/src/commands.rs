@@ -17,7 +17,7 @@ use iced::{
 };
 use std::fmt;
 
-const INPUT_ID: &str = "mercury-command-palette-input";
+pub(super) const INPUT_ID: &str = "mercury-command-palette-input";
 const LIST_ID: &str = "mercury-command-palette-list";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -502,7 +502,7 @@ impl crate::Mercury {
 pub struct Commands {
     review: Option<PendingReview>,
     open: bool,
-    query: String,
+    pub(super) query: String,
     selected: usize,
     context: Context,
     bindings: Vec<(Command, Vec<String>)>,
@@ -540,6 +540,10 @@ impl Commands {
         self.selected = selected
             .and_then(|command| items.iter().position(|item| item.command == command))
             .unwrap_or(0);
+    }
+    pub(super) fn selected_label(&self, portal: bool) -> Option<&'static str> {
+        if !self.is_open() { return None; }
+        self.visible().get(self.selected).map(|item| item.display_label(portal))
     }
     pub fn selected_command(&self) -> Option<Command> {
         self.visible().get(self.selected).map(|item| item.command)

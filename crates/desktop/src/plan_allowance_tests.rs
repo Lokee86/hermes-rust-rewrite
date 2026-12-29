@@ -188,6 +188,37 @@ fn a_remote_chat_never_shows_this_computers_plan() {
 }
 
 #[test]
+fn a_cached_quota_warning_survives_a_rejected_usage_check_until_recovery() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+        app.config.api_key.clear();
+        let id = saved_plan_account();
+        app.chat.generation = 3;
+        let _ = app.gateway_update(refusal(&id, 3));
+        assert!(app.statusbar.allowance.limited(), "the turn refusal is cached");
+        let check = app.statusbar.allowance.begin(Some(&id)).unwrap();
+        let rejected = Message::Statusbar(statusbar::Action::Allowance(Action::Checked(
+            check, Err("The plan allowance check returned HTTP 401".into()),
+        )));
+        let _ = app.update(rejected);
+        let shown = popup(&app);
+        assert!(shown.iter().any(|line| line.starts_with("ChatGPT limited a request")), "{shown:?}");
+        assert!(shown.iter().any(|line| line.contains("HTTP 401")), "{shown:?}");
+        assert!(!shown.iter().any(|line| line.contains("% used")), "{shown:?}");
+
+        let recovery = app.statusbar.allowance.begin(Some(&id)).unwrap();
+        let recovered = Message::Statusbar(statusbar::Action::Allowance(Action::Checked(
+            recovery, Ok(reading(&id, 4.0, false)),
+        )));
+        let _ = app.update(recovered);
+        let shown = popup(&app);
+        assert!(shown.iter().any(|line| line.contains("4% used")), "{shown:?}");
+        assert!(!app.statusbar.allowance.limited() && !shown.contains(&"Review fallback models".into()));
+    });
+}
+
+#[test]
 fn compact_needs_idle_history_and_only_opening_resources_samples_the_gpu() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();

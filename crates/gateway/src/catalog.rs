@@ -131,7 +131,7 @@ impl Shared {
     /// What follows the catalog commit of a deletion: file cleanup, the memory
     /// fence and the memory source.
     async fn finish_session_deletion(self: &Arc<Self>, id: &str, cleanup: Result<()>) -> RpcResult {
-        self.readiness.settled_reply(id);
+        self.readiness.forget_chat(id);
         cleanup.map_err(RpcError::internal)?;
         self.fence_python_source(id, python_memory::TerminalReason::Delete).await.map_err(RpcError::internal)?;
         self.memory.wake.notify_one();

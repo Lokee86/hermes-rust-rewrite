@@ -119,23 +119,43 @@ fn render(input: &str, mut failure_log: impl FnMut(&str) -> String) -> String {
     out
 }
 
+fn main_report(input: &str, failure_log: impl FnMut(&str) -> String) -> String {
+    let mut jobs = input
+        .lines()
+        .filter_map(Job::parse)
+        .filter(|job| !job.summary_check());
+    let runner_only = jobs.clone().any(|job| job.unassigned) && jobs.all(|job| job.unassigned);
+    let note = if runner_only {
+        "The affected jobs were cancelled before GitHub assigned a runner. Retry the failed jobs when runners are available."
+    } else {
+        "Check the job details below before attributing a pull request failure to main."
+    };
+    format!(
+        "{note} This issue closes when main's Build passes.\n{}",
+        render(input, failure_log)
+    )
+}
+
 fn main() -> io::Result<()> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
     let mut args = env::args().skip(1);
     let reader = args.next().expect("failure reader");
     let repo = args.next().expect("repository");
-    let report = render(&input, |id| {
-        match Command::new(&reader)
-            .args([repo.as_str(), id, "25"])
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                String::from_utf8_lossy(&output.stdout).into_owned()
-            }
-            _ => "(log not available)".to_string(),
+    let read_log = |id: &str| match Command::new(&reader)
+        .args([repo.as_str(), id, "25"])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).into_owned()
         }
-    });
+        _ => "(log not available)".to_string(),
+    };
+    let report = if args.next().as_deref() == Some("--main") {
+        main_report(&input, read_log)
+    } else {
+        render(&input, read_log)
+    };
     print!("{report}");
     Ok(())
 }
@@ -143,6 +163,34 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_distinguishes_a_missing_runner_from_a_failed_build_step() {
+        let jobs = "Build\tmacOS build\tcompleted\tcancelled\turl\t1\t0\t0\t-\n\
+            Build\tbuild (macos-15)\tcompleted\tfailure\turl\t2\t42\t1\tCheck\n\
+            Build\tBuild passed\tcompleted\tfailure\turl\t3\t42\t1\tCheck";
+        let report = main_report(jobs, |id| {
+            assert_ne!(id, "1");
+            "gate failed".into()
+        });
+        assert!(report.contains("before GitHub assigned a runner"));
+        assert_eq!(report.matches("Summary check").count(), 2);
+        assert!(report.contains("<details>") && !report.contains("<details open>"));
+        for extra in [
+            "Build\tLinux\tcompleted\tfailure\turl\t4\t42\t3\tRun tests",
+            "Build\tWindows\tcompleted\tcancelled\turl\t5\t-\t-\t-",
+            "Build\tLinux\tcompleted\tcancelled\turl\t6\t42\t1\t-",
+        ] {
+            let mixed = main_report(&format!("{jobs}\n{extra}"), |_| "log".into());
+            assert!(!mixed.contains("before GitHub assigned a runner"));
+        }
+        let gate = main_report(
+            "Build\tBuild passed\tcompleted\tfailure\turl\t3\t42\t1\t-",
+            |_| "gate failed".into(),
+        );
+        assert!(gate.contains("<details open>") && gate.contains("gate failed"));
+        assert!(!gate.contains("before GitHub assigned a runner"));
+    }
 
     #[test]
     fn runner_assignment_and_step_history_must_both_be_explicit() {

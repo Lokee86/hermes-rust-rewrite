@@ -5,8 +5,11 @@ use super::*;
 use crate::appearance::text;
 use mercury_engine::Status;
 use super::chat_scroll::Direction;
+use super::accessibility::Reply;
 use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
     widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
+
+pub(super) const REPAIR_INPUT: &str = "mercury-workspace-destination";
 
 mod remote_inbox {
     use super::{Element, Fill, button, column, container, row, scrollable, text, tr};
@@ -210,6 +213,45 @@ impl Mercury {
             .style(move |_| container::Style { background: Some(p.background.into()), ..Default::default() }))
             .push(text(tr("This page runs without network access or access to your chats and files.")).size(11).color(p.muted)).into()
     }
+
+    pub(super) fn read_surface<M: Send + 'static>(&self, id: iced::window::Id) -> Task<M> {
+        if self.webview.window != Some(id) || !accessibility::active(id) { return Task::none(); }
+        accessibility::read(id)
+    }
+
+    pub(super) fn reader_fields(&self) -> accessibility::Fields {
+        use super::settings;
+        use accessibility::Field;
+        let revision = accessibility::revision();
+        // Only these three plain-text inputs expose values. Other controls carry labels only.
+        let mut composer = Field::named(super::COMPOSER_ID, tr("Give Mercury a task"));
+        composer.role = accesskit::Role::MultilineTextInput;
+        composer.value = Some(self.composer.text());
+        if self.current.is_some() {
+            let status = if self.chat.ready { tr("Ready") } else { tr("Unavailable") };
+            composer.description = Some(format!("{} · {status}", tr("Gateway")));
+        }
+        let mut palette = Field::named(commands::INPUT_ID, tr("Search sessions, views, and actions"));
+        palette.value = Some(self.commands.query.clone());
+        palette.description = self.commands.selected_label(self.artwork.is_some()).map(str::to_owned);
+        let mut models = Field::named(models::SEARCH_INPUT, tr("Search models…"));
+        models.value = Some(self.models.query.clone());
+        let mut key = Field::named(settings::PROVIDER_API_KEY_INPUT, tr("API key"));
+        key.role = accesskit::Role::PasswordInput;
+        accessibility::Fields {
+            revision,
+            entries: vec![
+                composer, palette, models,
+                Field::named(settings::PROVIDER_ENDPOINT_NAME_INPUT, tr("Endpoint name")),
+                Field::named(settings::PROVIDER_BASE_URL_INPUT, tr("Base URL")),
+                key,
+                Field::named(settings::PROVIDER_MODEL_INPUT, tr("Model ID")),
+                Field::named(models::MODEL_ID_INPUT, tr("Custom model ID")),
+                Field::named(REPAIR_INPUT, tr("Destination folder on the chat’s machine")),
+            ],
+        }
+    }
+
     pub(super) fn view_window(&self, window: iced::window::Id) -> Element<'_, Message> {
         if self.overlays.pet == Some(window) { return super::overlays::pet_view(self); }
         if self.overlays.wake == Some(window) { return super::overlays::wake_view(self); }
@@ -218,7 +260,11 @@ impl Mercury {
         let p = palette(self.dark);
         let page = if self.quick_entry.window == Some(window) { super::quick_entry::view(self) }
             else if self.hud.window == Some(window) { self.hud_view() } else { self.view() };
-        container(page).width(Fill).height(Fill).style(move |_| container::Style { background: Some(p.background.into()), ..Default::default() }).into()
+        let page = if self.webview.window == Some(window) {
+            accessibility::fields(page, || (self.appearance.preferences.ui_scale as f32 / 100.0, self.reader_fields()))
+        } else { page };
+        let frame = container(page).width(Fill).height(Fill).style(move |_| container::background(p.background));
+        if self.webview.window == Some(window) { frame.id(accessibility::MAIN).into() } else { frame.into() }
     }
     pub(super) fn has_local_jobs(&self) -> bool {
         !self.remote_routines() && !self.scheduled.jobs().is_empty()
@@ -334,11 +380,10 @@ impl Mercury {
         if self.flipped && self.sidebar_open { panes = panes.push(hairline(p)).push(self.sidebar()); }
         }
         // Above the panes of every screen, so a window that opens on a settings page shows it too.
-        let mut parts: Vec<Element<'_, Message>> = self.recovery_notice.as_deref()
-            .map(|notice| self.recovery_notice_view(notice)).into_iter().collect();
-        parts.push(panes.into());
-        if !portal { parts.push(self.statusbar()); }
-        let base = container(iced::widget::Column::with_children(parts)).width(Fill).height(Fill)
+        let recovery = column![].extend(self.recovery_notice.as_deref().map(|notice| self.recovery_notice_view(notice)));
+        let mut parts = column![recovery, panes];
+        if !portal { parts = parts.push(self.statusbar()); }
+        let base = container(parts).width(Fill).height(Fill)
             .style(move |_| container::Style { background: (!portal).then(|| p.background.into()), text_color: Some(p.foreground), ..Default::default() });
         let mut layers = stack![];
         if portal && let Some(artwork) = self.artwork { layers = layers.push(shell_art::layer(shell_art::for_mode(artwork, dark), dark)); }
@@ -351,9 +396,9 @@ impl Mercury {
                 Screen::Workspaces => self.workspaces(), _ => self.about(),
             };
             let scrim = self.reveal.scrim(0.22);
-            layers = layers.push(container(Space::new().width(Fill).height(Fill)).style(move |_| container::Style {
-                background: Some(Color { a: scrim, ..Color::BLACK }.into()), ..Default::default()
-            })).push(container(self.reveal.surface(card, p.background, 8.0)).width(Fill).height(Fill)
+            layers = layers.push(container(Space::new().width(Fill).height(Fill))
+                .style(move |_| container::background(Color::BLACK.scale_alpha(scrim))))
+                .push(container(self.reveal.surface(card, p.background, 8.0)).id(accessibility::FRONT).width(Fill).height(Fill)
                 .padding(Padding { top: 32.0 + self.reveal.rise(), right: 46.0, bottom: 46.0 - self.reveal.rise(), left: 46.0 }));
         } else if self.layout_menu {
             let menu = container(column![text(tr("Layout")).size(12).font(medium()),
@@ -363,28 +408,29 @@ impl Mercury {
                 menu_action("terminal", tr("Terminal"), Message::Navigate(Screen::Terminal), p),
                 menu_action("arrow-swap", tr("Flip panes"), Message::FlipPanes, p),
             ].spacing(4)).padding(8).width(200).style(move |_| panel(p.background, 6.0, Some(p.border)));
-            layers = layers.push(container(self.reveal.surface(menu.into(), p.background, 6.0)).width(Fill).height(Fill).align_right(Fill)
+            layers = layers.push(container(self.reveal.surface(menu.into(), p.background, 6.0)).id(accessibility::FRONT).width(Fill).height(Fill).align_right(Fill)
                 .padding(Padding { top: 34.0 + self.reveal.rise(), right: 14.0, bottom: 0.0, left: 0.0 }));
         }
         if !overlay && let Some(menu) = self.statusbar.menu {
-            layers = layers.push(mouse_area(container(self.reveal.surface(self.statusbar_popup(menu), p.background, 6.0)).width(Fill).height(Fill).align_right(Fill).align_bottom(Fill)
+            layers = layers.push(mouse_area(container(self.reveal.surface(self.statusbar_popup(menu), p.background, 6.0)).id(accessibility::FRONT).width(Fill).height(Fill).align_right(Fill).align_bottom(Fill)
                 .padding(Padding { top: 0.0, right: 6.0, bottom: 22.0 - self.reveal.rise(), left: 6.0 })).on_press(Message::Statusbar(statusbar::Action::Close)));
         }
-        if self.onboarding.open { layers = layers.push(onboarding::view(self)); }
-        if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark, portal).map(Message::Commands)); }
+        if self.onboarding.open { layers = layers.push(accessibility::foreground(onboarding::view(self))); }
+        if self.commands.is_open() { layers = layers.push(accessibility::foreground(self.commands.view(self.dark, portal).map(Message::Commands))); }
         if self.models.picker {
             let scrim = self.reveal.scrim(0.22);
-            layers=layers.push(container(Space::new().width(Fill).height(Fill)).style(move |_|container::Style {background:Some(Color {a:scrim,..Color::BLACK}.into()),..Default::default()}))
-                .push(container(self.reveal.surface(models::picker(self), p.background, 8.0)).width(Fill).height(Fill).center_x(Fill).center_y(Fill)
+            layers = layers.push(container(Space::new().width(Fill).height(Fill))
+                .style(move |_| container::background(Color::BLACK.scale_alpha(scrim))))
+                .push(container(self.reveal.surface(models::picker(self), p.background, 8.0)).id(accessibility::FRONT).width(Fill).height(Fill).center_x(Fill).center_y(Fill)
                     .padding(Padding { top: 24.0 + 2.0 * self.reveal.rise(), right: 24.0, bottom: 24.0, left: 24.0 }));
         }
-        if let Some(anchor)=self.reasoning.anchor && self.screen==Screen::Chat {layers=layers.push(reasoning::overlay(self,anchor,false));}
-        if portal && let Some(tray) = { let (left, bottom) = Self::tray_anchor(); super::tray::popover(self, left, bottom) } { layers = layers.push(tray); }
-        if let Some(dialog) = super::usage_stats::dialog(self) { layers = layers.push(dialog); }
-        if let Some(pane) = super::bot_screen::pane(self) { layers = layers.push(pane); }
+        if let Some(anchor)=self.reasoning.anchor && self.screen==Screen::Chat {layers=layers.push(accessibility::foreground(reasoning::overlay(self,anchor,false)));}
+        if portal && let Some(tray) = { let (left, bottom) = Self::tray_anchor(); super::tray::popover(self, left, bottom) } { layers = layers.push(accessibility::foreground(tray)); }
+        if let Some(dialog) = super::usage_stats::dialog(self) { layers = layers.push(accessibility::foreground(dialog)); }
+        if let Some(pane) = super::bot_screen::pane(self) { layers = layers.push(accessibility::foreground(pane)); }
         // The Library's full-window image view covers the whole window, rails included.
-        if portal && self.screen == Screen::Artifacts && let Some(lightbox) = self.artifacts.portal_lightbox() { layers = layers.push(lightbox.map(Message::Artifacts)); }
-        if self.tls_prompt.is_some() { layers = layers.push(super::tls_prompt::view(self)); }
+        if portal && self.screen == Screen::Artifacts && let Some(lightbox) = self.artifacts.portal_lightbox() { layers = layers.push(accessibility::foreground(lightbox.map(Message::Artifacts))); }
+        if self.tls_prompt.is_some() { layers = layers.push(accessibility::foreground(super::tls_prompt::view(self))); }
         if super::window_frame::INTEGRATED { layers = layers.push(self.window_frame.layer(self.dark, portal)); }
         layers.width(Fill).height(Fill).into()
     }
@@ -622,7 +668,7 @@ impl Mercury {
         let mut tab_menu_target: Option<(String, usize)> = None;
         let title:Element<'_,Message>=if self.screen==Screen::Tools {Space::new().width(Fill).into()}
         else if let Some(rename)=&self.rename {
-            row![text_input(tr("Session title"),rename).on_input(Message::RenameChanged).on_submit(Message::RenameSave).width(180),button(tr("Save")).on_press(Message::RenameSave)].into()
+            row![crate::wayland::ime_input(text_input(tr("Session title"),rename).on_input(Message::RenameChanged).on_submit(Message::RenameSave).width(180)),button(tr("Save")).on_press(Message::RenameSave)].into()
         }else{
             let mut strip=row![].align_y(Alignment::Center);
             for tab in &self.tabs.entries {
@@ -973,7 +1019,7 @@ impl Mercury {
             body = body.push(container(scrollable(choices)).max_height(96));
         }
         let mut path = text_input(tr("Destination folder on the chat’s machine"), &state.path)
-            .size(13).padding(8).style(field_input);
+            .id(REPAIR_INPUT).size(13).padding(8).style(field_input);
         if enabled { path = path.on_input(move |value| workspace(Event::Path(epoch, value))); }
         let mut actions = row![path].spacing(6).align_y(Alignment::Center);
         if !remote {
@@ -982,23 +1028,26 @@ impl Mercury {
         }
         let apply = button(text(tr("Move chat")).size(12)).style(primary_button)
             .on_press_maybe((enabled && !state.path.trim().is_empty()).then(|| workspace(Event::Move(epoch))));
-        let content = body.push(actions.push(apply));
+        // Refreshing the suggested folders must not replace the editable path.
+        let content = column![body, actions.push(apply)].spacing(6);
         Some(container(content).padding(12).width(Fill)
             .style(move |_| panel(p.card, 8.0, Some(p.border))).into())
     }
 
     fn chat(&self) -> Element<'_, Message> {
-        let mut content = column![].height(Fill);
-        if let Some(banner) = &self.banner { content = content.push(self.banner_view(banner)); }
-        content = content.extend(self.workspace_repair_bar());
+        // Iced keeps focus and input method state by child position. Give notices and
+        // controls stable slots so inserting a row never replaces the editor or transcript.
+        let banner = column![].extend(self.banner.as_ref().map(|banner| self.banner_view(banner)));
+        let notices = column![banner].extend(self.workspace_repair_bar());
         #[cfg(feature = "onboarding-guide")]
-        // Keep the editor at the same child index when a delayed guide reply arrives.
-        { content = content.push(column![].extend(onboarding::guide_panel(self))); }
+        let notices = notices.extend(onboarding::guide_panel(self));
+        let mut stage = column![notices].height(Fill);
         let portal = self.artwork.is_some();
         // The redesign's new chat is the composer alone, centred on the artwork.
         let fresh = self.history.turns.is_empty() && !self.running;
-        if !(portal && fresh) { content = content.push(if self.history.turns.is_empty() { welcome::view(self) } else { self.transcript(false) }); }
-        else { content = content.push(Space::new().height(Fill)); }
+        if !(portal && fresh) { stage = stage.push(if self.history.turns.is_empty() { welcome::view(self) } else { self.transcript(false) }); }
+        else { stage = stage.push(Space::new().height(Fill)); }
+        let mut content = column![];
         if self.attach_menu {
             let p = palette(self.dark);
             content = content.push(container(column![
@@ -1037,16 +1086,16 @@ impl Mercury {
                     // drawing the welcome screen over it.
                     None if self.current.is_some() && !self.fresh_draft && !self.chat.ready =>
                         content = content.push(container(text(tr("Opening conversation…")).size(13)
-                            .color(palette(self.dark).muted)).center_x(Fill)),
+                            .color(palette(self.dark).muted)).id(accessibility::OPENING).center_x(Fill)),
                     None => {}
                 }
             }
-            content = content.push(container(container(self.composer_view()).max_width(width + 32.0)).center_x(Fill));
-            if fresh && let Some(ideas) = super::starter::ideas_view(self) { content = content.push(ideas); }
-            if fresh { content = content.push(Space::new().height(iced::Length::FillPortion(1))); }
-            return content.into();
+            stage = stage.push(content).push(container(container(self.composer_view()).max_width(width + 32.0)).center_x(Fill));
+            if fresh && let Some(ideas) = super::starter::ideas_view(self) { stage = stage.push(ideas); }
+            if fresh { stage = stage.push(Space::new().height(iced::Length::FillPortion(1))); }
+            return stage.into();
         }
-        content.push(self.composer_view()).into()
+        stage.push(content).push(self.composer_view()).into()
     }
 
     pub(super) fn banner_view<'a>(&self, banner: &'a Banner) -> Element<'a, Message> {
@@ -1057,7 +1106,7 @@ impl Mercury {
                 .on_press(Message::UndoArchive(undo.token.clone())).style(quiet_button));
         }
         container(actions.push(icon_button("close", tr("Dismiss"), Message::Dismiss, p))
-            .spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
+            .spacing(10).align_y(Alignment::Center)).id(accessibility::STATUS).padding([8, 20]).width(Fill)
             .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
     }
 
@@ -1067,7 +1116,7 @@ impl Mercury {
         let p = palette(self.dark);
         container(row![text(notice).size(12).color(p.notice_ink(false)).width(Fill),
             icon_button("close", tr("Dismiss"), Message::DismissRecovery, p)]
-            .spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
+            .spacing(10).align_y(Alignment::Center)).id(accessibility::RECOVERY).padding([8, 20]).width(Fill)
             .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
     }
 
@@ -1084,9 +1133,8 @@ impl Mercury {
                 p,
             )]
             .spacing(6).align_y(Alignment::Center)).padding([0, 8]).height(30).width(Fill)).on_press(Message::Hud(super::hud::Action::Drag));
-        let mut band = column![strip].spacing(4);
-        if let Some(banner) = &self.banner { band = band.push(self.banner_view(banner)); }
-        band = band.push(container(self.composer_view()).padding([0, 10]));
+        let top = column![strip].spacing(4).extend(self.banner.as_ref().map(|banner| self.banner_view(banner)));
+        let mut band = column![top, container(self.composer_view()).padding([0, 10])].spacing(4);
         // The composer's + menu opens under it, as the main window's opens above it.
         if self.attach_menu {
             band = band.push(container(container(column![
@@ -1194,7 +1242,8 @@ impl Mercury {
                         if body.is_empty() && calls.is_empty() {
                             assistant = assistant.push(text(if turn.status == Status::Running { tr("Thinking…") } else { tr("No text response.") }).size(12).color(p.muted));
                         } else if let Some(Some(content)) = self.rendered.get(turn_index - visible_turns.start).and_then(|r| r.get(entry_index)) {
-                            assistant = assistant.push(markdown::view_with(content.items(), settings, &Reply));
+                            let reply = Reply::new(self.current.as_ref().map(|chat| chat.id.as_str()), turn_index, entry_index);
+                            assistant = assistant.push(markdown::view_with(content.items(), settings, &reply));
                         }
                         // Completed calls are represented by the result group. Keep unanswered
                         // declarations visible while we wait for their own results.
@@ -1282,7 +1331,7 @@ impl Mercury {
             scrollable(text(args).size(11).font(Font::MONOSPACE)).height(130),
             row![Space::new().width(Fill), button(text(tr("Deny")).size(12)).on_press(Message::Approve(approval.call.id.clone(), approval.generation, false)).padding([6, 12]).style(outline_button),
                 button(text(tr("Allow once")).size(12)).on_press(Message::Approve(approval.call.id.clone(), approval.generation, true)).padding([6, 12]).style(primary_button)].spacing(8),
-        ].spacing(10)).padding(14).width(Fill).style(move |_| panel(p.background, 8.0, Some(p.border))).into()
+        ].spacing(10)).id(accessibility::APPROVAL).padding(14).width(Fill).style(move |_| panel(p.background, 8.0, Some(p.border))).into()
     }
 
     /// The dictation row: what the recorder is doing, how loud its input is and the words
@@ -1496,8 +1545,8 @@ impl Mercury {
         for (index, project) in self.projects.iter().enumerate() {
             if let Some((id, name)) = &self.workspace_rename && id == &project.id {
                 list = list.push(row![
-                    text_input(tr("Project name"), name).size(13).padding(9).style(field_input)
-                        .on_input(Message::WorkspaceName).on_submit(Message::SaveWorkspaceName),
+                    crate::wayland::ime_input(text_input(tr("Project name"), name).size(13).padding(9).style(field_input)
+                        .on_input(Message::WorkspaceName).on_submit(Message::SaveWorkspaceName)),
                     button(text(tr("Save")).size(12)).style(primary_button).on_press(Message::SaveWorkspaceName),
                     button(text(tr("Cancel")).size(12)).style(quiet_button).on_press(Message::CancelWorkspaceRename),
                 ].spacing(8).align_y(Alignment::Center));
@@ -1515,6 +1564,7 @@ impl Mercury {
         let mut browse = button(text(tr("Browse…")).size(12)).padding([8, 12]).style(outline_button);
         let mut add = button(text(tr("Add project")).size(12)).padding([8, 12]).style(primary_button);
         if !self.running { path = path.on_input(Message::WorkspacePath).on_submit(Message::AddWorkspace); browse = browse.on_press(Message::BrowseWorkspace); if !self.workspace_path.trim().is_empty() { add = add.on_press(Message::AddWorkspace); } }
+        let path = crate::wayland::ime_input(path);
         let content = container(scrollable(column![row![text(tr("Projects")).size(18).font(medium()), Space::new().width(Fill), icon_button("close", tr("Close"), Message::Navigate(Screen::Chat), p)].align_y(Alignment::Center),
             list, text(tr("Project folder")).size(12), path, row![browse, Space::new().width(Fill), add].spacing(8),
             super::project_discovery::suggestions(self),
@@ -1735,11 +1785,13 @@ fn user_bubble<'a>(content: Element<'a, Message>, portal: bool, p: Palette) -> E
 
 const CONVERSATION_BUBBLE: f32 = 560.0;
 
+fn rendered_text(text: &markdown::Text, settings: markdown::Settings) -> String {
+    text.spans(settings.style).iter().map(|span| span.text.as_ref()).collect()
+}
+
 /// Replies in the bundled faces. iced draws **strong** at `Weight::Bold`, which Mona Sans does not
 /// ship (Regular, Medium, SemiBold), and cosmic-text's fallback then takes another family's bold:
 /// a monospace face mid-sentence. Strong spans take SemiBold, the heaviest face Mercury bundles.
-struct Reply;
-
 impl<'a> markdown::Viewer<'a, Message> for Reply {
     fn on_link_click(url: markdown::Uri) -> Message { Message::Link(url) }
 
@@ -1748,7 +1800,24 @@ impl<'a> markdown::Viewer<'a, Message> for Reply {
             if let Some(font) = span.font.as_mut() && font.weight == iced::font::Weight::Bold { font.weight = iced::font::Weight::Semibold; }
             span
         }).collect();
-        widget::rich_text(spans).size(settings.text_size).on_link_click(Message::Link).into()
+        let content = widget::rich_text(spans).size(settings.text_size).on_link_click(Message::Link);
+        self.caption(content.into(), None, || rendered_text(text, settings))
+    }
+
+    fn heading(&self, settings: markdown::Settings, level: &'a markdown::HeadingLevel, text: &'a markdown::Text, index: usize) -> Element<'a, Message> {
+        let heading = markdown::heading(settings, level, text, index, Message::Link);
+        self.caption(heading, Some(accessibility::HEADING), || rendered_text(text, settings))
+    }
+
+    fn code_block(&self, settings: markdown::Settings, _: Option<&'a str>, _: &'a str, lines: &'a [markdown::Text]) -> Element<'a, Message> {
+        let block = markdown::code_block(settings, lines, Message::Link);
+        self.caption(block, None, || lines.iter().map(|line| rendered_text(line, settings)).collect::<Vec<_>>().join("\n"))
+    }
+
+    fn image(&self, settings: markdown::Settings, _: &'a markdown::Uri, _: &'a str, alt: &markdown::Text) -> Element<'a, Message> {
+        let image = container(widget::rich_text(alt.spans(settings.style)).on_link_click(Message::Link))
+            .padding(settings.spacing.0).class(<Theme as markdown::Catalog>::code_block());
+        self.caption(image.into(), Some(accessibility::IMAGE), || rendered_text(alt, settings))
     }
 }
 

@@ -864,6 +864,7 @@ mod intake {
             json!({"message":" \n","attachments":[]}),
             json!({"quote":{"id":10,"authorUuid":PEER,"text":"earlier"}}),
             json!({"message":"hello"}),
+            json!({"groupInfo":{"type":"UPDATE","groupId":"team"},"message":"changed","attachments":[{"id":"avatar"}]}),
         ].into_iter().enumerate() {
             let data = json!({"account":NUMBER,"envelope":{
                 "sourceUuid":PEER,"timestamp":index + 1,"dataMessage":message
@@ -871,7 +872,7 @@ mod intake {
             let frame = format!("id: 50-{}\nevent: receive\ndata: {data}\n\n", index + 1);
             daemon.streams.lock().unwrap().last().unwrap().send(Bytes::from(frame)).unwrap();
         }
-        daemon.say("id: 50-7\nevent: receive\ndata: [\n\n");
+        daemon.say("id: 50-8\nevent: receive\ndata: [\n\n");
         let ordinary = AtomicUsize::new(0);
         let error = timeout(Duration::from_secs(20), incoming.run_matching(None, |_| {
             ordinary.fetch_add(1, Ordering::SeqCst);
@@ -881,7 +882,7 @@ mod intake {
         })).await.unwrap().unwrap_err();
         assert!(error.to_string().contains("Malformed Signal event"));
         assert_eq!(ordinary.load(Ordering::SeqCst), 1);
-        assert_eq!(ingress.checkpoint(stream).await.unwrap().as_deref(), Some("50-6"));
+        assert_eq!(ingress.checkpoint(stream).await.unwrap().as_deref(), Some("50-7"));
         timeout(Duration::from_secs(10), async {
             while model.requests().is_empty() {
                 sleep(Duration::from_millis(10)).await;

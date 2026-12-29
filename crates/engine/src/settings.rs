@@ -1435,4 +1435,36 @@ mod mcp_tool_filter_tests {
         assert!(!filter(Some(vec![]), vec![]).allows("read_file"));
         assert!(filter(None, vec![]).allows("read_file"));
     }
+
+    #[test]
+    fn concurrent_mcp_server_filters_keep_both_choices() {
+        let root = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let workers: Vec<_> = [
+            ("https://alpha.example/mcp", vec!["write_file"]),
+            ("https://beta.example/mcp", vec!["delete_file"]),
+        ]
+        .into_iter()
+        .map(|(url, exclude)| {
+            let root = root.path().to_owned();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let filter = McpToolFilter {
+                    include: None,
+                    exclude: exclude.into_iter().map(str::to_owned).collect(),
+                };
+                for _ in 0..8 {
+                    ProfileSettings::set_mcp_server_tools(&root, url, filter.clone()).unwrap();
+                }
+            })
+        })
+        .collect();
+        for worker in workers { worker.join().unwrap(); }
+        let saved = ProfileSettings::load(root.path()).unwrap();
+        assert_eq!(saved.mcp_server_settings["https://alpha.example/mcp"].tools.exclude, ["write_file"]);
+        assert_eq!(saved.mcp_server_settings["https://beta.example/mcp"].tools.exclude, ["delete_file"]);
+        assert!(saved.mcp_server_settings["https://alpha.example/mcp"].tools.allows("delete_file"));
+        assert!(saved.mcp_server_settings["https://beta.example/mcp"].tools.allows("write_file"));
+    }
 }
