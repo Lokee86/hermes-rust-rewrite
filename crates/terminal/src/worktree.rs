@@ -83,8 +83,9 @@ fn audit(args: WorktreeArgs) -> Result<(Value, bool)> {
         .filter_map(|tree| tree.branch.clone())
         .collect();
     let mut rows = Vec::new();
+    let now = SystemTime::now();
     for (index, tree) in trees.iter().enumerate() {
-        rows.push(audit_tree(tree, &primary, index == 0, args.older_than));
+        rows.push(audit_tree(tree, &primary, index == 0, args.older_than, now));
     }
     let branches = audit_branches(&root, &checked_out)?;
     let (pruning, trees_only, branches_only) = match args.action {
@@ -292,7 +293,13 @@ fn dirty(path: &Path) -> Result<bool> {
     Ok(!output.stdout.is_empty())
 }
 
-fn audit_tree(tree: &Tree, primary: &Path, first: bool, older_than: Option<f64>) -> Value {
+fn audit_tree(
+    tree: &Tree,
+    primary: &Path,
+    first: bool,
+    older_than: Option<f64>,
+    now: SystemTime,
+) -> Value {
     let is_managed = managed(&tree.path, primary);
     let metadata = fs::symlink_metadata(&tree.path);
     let missing = metadata
@@ -302,7 +309,7 @@ fn audit_tree(tree: &Tree, primary: &Path, first: bool, older_than: Option<f64>)
         .as_ref()
         .ok()
         .and_then(|meta| meta.modified().ok())
-        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .and_then(|modified| now.duration_since(modified).ok())
         .map(|age| age.as_secs_f64() / 86400.0);
     let symlink = metadata
         .as_ref()
@@ -643,7 +650,11 @@ mod tests {
             bare: true,
             ..Default::default()
         };
-        assert!(audit_tree(&bare, root, false, None)["dirty"].is_null());
+        let modified = fs::symlink_metadata(&bare.path)?.modified()?;
+        let later = modified + std::time::Duration::from_secs(36 * 3600);
+        let report = audit_tree(&bare, root, false, None, later);
+        assert!(report["dirty"].is_null());
+        assert_eq!(report["directory_age_days"], 1.5);
         fs::rename(root.join(".worktrees/temporary"), root.join("moved"))?;
         let plan: Value = serde_json::from_str(&inspect(root, "/worktree prune --dry-run")?)?;
         assert_eq!(plan["actions"].as_array().unwrap().len(), 2, "{plan}");
