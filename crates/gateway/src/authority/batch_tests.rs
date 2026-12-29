@@ -52,6 +52,7 @@ mod tests {
             session_workspace: false,
             internal_background: false,
             submitter: None,
+            routing: None,
         }
     }
 

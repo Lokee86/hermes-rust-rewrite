@@ -40,6 +40,9 @@ fn legacy_receipt_retry_identity_survives_edits() {
     original.actor = Some(origin.actor());
     assert!(receipt.matches_submission(&original, &origin));
     let mut changed = original.clone();
+    changed.routing = Some(prompt_hooks::RouteMetadata { from_session_id: "source".into(), reason: None });
+    assert!(!receipt.matches_submission(&changed, &origin));
+    changed = original.clone();
     changed.text = "other".into();
     assert!(!receipt.matches_submission(&changed, &origin));
     changed = original.clone();
@@ -235,6 +238,15 @@ async fn selected_model_admission_is_fenced_and_retryable() {
         "expected_revision":before["revision"],"expected_generation":before["execution_generation"],
         "payload":{"model":"second","generation_options":{"temperature":0.4,"reasoning_effort":"high"}}}), &peer, true)
         .await.unwrap_or_else(|e| panic!("{}", e.message));
+    // A changed delivery option must not let a retry create a second turn in the origin.
+    gateway.shared.routed_submissions.lock().await.insert(
+        sid.into(), "previously-routed".into(), "missing-target".into(),
+        prompt_hooks::RouteMetadata { from_session_id: sid.into(), reason: None },
+    );
+    let replay = json!({"session_id":sid, "text":"Already sent", "submission_id":"previously-routed", "skip_routing":true});
+    let rejected = gateway.shared.submit(&replay, &peer).await.err().unwrap();
+    assert_eq!(rejected.data["reason"], "permission_denied");
+    assert!(lock(&session.view).authority.receipts.is_empty());
     let mut prompt = json!({"session_id":sid,"text":"Use the selected settings.","submission_id":"selected-once",
         "expected_instance_id":gateway.shared.instance_id,"expected_revision":before["revision"],
         "expected_generation":before["execution_generation"]});

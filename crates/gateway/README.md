@@ -1182,6 +1182,16 @@ A member or OAuth owner must have an admitted, verified login and the operation'
 
 Mercury enqueues protected source capture after committing the verified transcript. Migrated captures keep the saved native profile and principal namespace. When a turn can attribute its user row, Mercury supplies that copy principal and Reliquary binds the admitted login's registered PHY. If another chat is using that PHY, the gateway keeps the accepted receipt pending and replays the capture until Reliquary confirms completion. Only then can the next turn extend that source head. Rewind and deletion retain their scoped source records until the service acknowledges the change. A revoked or unavailable publisher leaves its durable work waiting until an authorized login can resume it. Archive preserves accepted knowledge.
 
+## Plugin prompt lifecycle hooks
+
+When an installed, enabled Python plugin registers `pre_prompt_submit`, `prompt.submit` invokes it before admitting ordinary (non-queued, non-interrupting, non-channel) messages unless the caller passes `skip_routing: true`. Profiles with no plugin registering `pre_prompt_submit` skip hook evaluation with no extra overhead.
+
+The hook receives `session_id`, `session_title`, `text`, `has_attachments`, `project_id`, `turn_count`, and up to 50 unarchived same-scope `candidate_sessions` the caller is authorized to use. It may pass through (`None`), block (`{"action":"block","message":"..."}`), redirect to an existing session (`{"session_id":"...","reason":"..."}`), or request a new session (`{"create_session":true,"title":"...","reason":"..."}`). The gateway enforces matching `project_id`, `bot`, and `roster_audience`, scoped `SessionGrant` boundaries, and member permissions (`use_session`, plus `attach_files` when attachments are present). Unauthorized or failing decisions fail safely back to the origin session.
+
+When `prompt.submit` redirects a message, the gateway copies attachment snapshots into the target session, subscribes the caller to that session, records `(origin_session_id, submission_id) -> target_session_id` in a bounded retry map so retries replay idempotently without re-running the hook, and adds `routed_session_id`, `routed_from_session_id`, and optional `routing_reason` alongside `ref.session_id`. Unredirected receipts emit no extra keys.
+
+When an installed, enabled plugin registers `on_turn_complete`, the gateway dispatches a non-blocking observer notification after a completed turn updates the session catalog.
+
 ## Nous free tier
 
 A native client with profile-wide access can read `free_tier.status`. The private profile client can also receive an active browser challenge, provision the free tier, acknowledge its notice, and report the challenge result. [Free-tier dispatch](src/methods.rs)

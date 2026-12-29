@@ -673,6 +673,7 @@ impl Gateway {
             worker_plugin: config.worker_plugin,
             forward: adapter.forward,
             prompt_history: config.prompt_history,
+            routed_submissions: Mutex::new(authority::RoutedSubmissions::default()),
             messaging_plugin: config.messaging_plugin,
             document_plugin: config.document_plugin,
             image_plugin: config.image_plugin,
@@ -915,6 +916,7 @@ struct Shared {
     plugin_tools: Vec<Arc<dyn mercury_engine::plugin_tools::Tool>>,
     worker_plugin: Option<stock_plugins::WorkerPlugin>,
     prompt_history: Option<stock_plugins::PromptHistoryPlugin>,
+    routed_submissions: Mutex<authority::RoutedSubmissions>,
     messaging_plugin: Option<stock_plugins::MessagingPlugin>,
     document_plugin: Option<stock_plugins::DocumentPlugin>,
     image_plugin: Option<mercury_engine::media_tools::ImagePlugin>,
@@ -2202,7 +2204,7 @@ impl Shared {
 
     async fn submit(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let scope = client_scope(Some(peer), params, params["submission_id"].as_str())?;
-        self.submit_chat(params, Some(peer), peer.verified_identity.clone(), scope).await
+        Box::pin(self.submit_chat(params, Some(peer), peer.verified_identity.clone(), scope)).await
     }
 
     fn check_rpc_profile(&self, method: &str, params: &Value) -> Result<(), RpcError> {
@@ -4556,6 +4558,7 @@ impl Shared {
                 }), EventScope::Session);
             }
         }
+        self.notify_turn_complete(&session, status, &admission.text, &text);
         self.emit(&session, "session.info", self.info(&session));
         true
     }
