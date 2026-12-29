@@ -181,7 +181,15 @@ async fn human_worktree_plans_show_the_repository_and_read_only_guarantee() -> R
 async fn help_and_version_are_available_offline() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (licenses, _) = invoke(Command::new(EXE).arg("--licenses"), None).await?;
-    ensure!(licenses.contains("Reliquary"));
+    let expected = [
+        include_str!("../../../LICENSE"),
+        include_str!("../../../LICENSE-UPSTREAM-AGENT"),
+        include_str!("../../../RELIQUARY-NOTICE"),
+    ];
+    ensure!(
+        licenses.starts_with(&format!("{}\n", expected.join("\n"))),
+        "incomplete license output"
+    );
     for arg in ["--help", "--version", "version"] {
         let (text, _) = invoke(binary(root.path(), "http://127.0.0.1:1/v1").arg(arg), None).await?;
         ensure!(text.to_lowercase().contains("mercury"), "{text}");

@@ -34,6 +34,27 @@ mod worktree;
 mod pipes;
 
 fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Mercury: {}", cli::terminal_text(&error.to_string()));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> std::io::Result<()> {
+    // The shared dispatcher prints dependency notices and exits before CLI parsing.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--licenses")
+    {
+        output_line!(
+            "{}\n{}",
+            include_str!("../../../LICENSE"),
+            include_str!("../../../LICENSE-UPSTREAM-AGENT")
+        );
+    }
     if let Some(code) = mercury_gateway::owner::dispatch_role() {
         std::process::exit(code);
     }
@@ -46,7 +67,7 @@ fn main() -> std::process::ExitCode {
     } else {
         tokio::runtime::Builder::new_current_thread()
     };
-    let result = builder.enable_all().build().and_then(|runtime| {
+    builder.enable_all().build().and_then(|runtime| {
         runtime
             .block_on(async {
                 if gateway {
@@ -58,12 +79,5 @@ fn main() -> std::process::ExitCode {
                 }
             })
             .map_err(std::io::Error::other)
-    });
-    match result {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("Mercury: {}", cli::terminal_text(&error.to_string()));
-            std::process::ExitCode::FAILURE
-        }
-    }
+    })
 }

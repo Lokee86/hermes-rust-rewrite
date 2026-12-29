@@ -163,23 +163,7 @@ async fn profile_root(options: &Options) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn licenses() -> Result<()> {
-    output_line!(
-        "{}\n{}\n{}",
-        include_str!("../../../LICENSE"),
-        include_str!("../../../LICENSE-UPSTREAM-AGENT"),
-        include_str!("../../../RELIQUARY-NOTICE")
-    );
-    Ok(())
-}
-
 pub async fn run() -> Result<()> {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|v| v == "--licenses")
-    {
-        return licenses();
-    }
     let mut options = Options::parse();
 
     if options.oneshot.is_some() {
