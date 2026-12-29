@@ -194,13 +194,21 @@ impl Api {
             response = request.send() => response.map_err(|_| ApiError::Network)?,
         };
         let status = response.status();
+        if status.is_server_error() {
+            return Err(ApiError::Uncertain);
+        }
         let retry_after = retry_after(&response);
         let text = tokio::select! {
             _ = cancel.cancelled() => return Err(ApiError::Cancelled),
             text = response.text() => text.map_err(|_| ApiError::Network)?,
         };
-        let value: Value =
-            serde_json::from_str(&text).map_err(|_| http_failure(status, retry_after))?;
+        let value: Value = serde_json::from_str(&text).map_err(|_| {
+            if status.is_success() {
+                ApiError::Uncertain
+            } else {
+                http_failure(status, retry_after)
+            }
+        })?;
         if let Some(code) = value["code"].as_i64().filter(|code| *code != 0) {
             return Err(code_failure(code, &value, retry_after));
         }
