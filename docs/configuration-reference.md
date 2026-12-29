@@ -439,6 +439,8 @@ Saved API keys and sign-in tokens are encrypted with a key kept in the macOS Key
 
 The Accounts page shows a borrowed upstream CLI sign-in only while its token is current. A saved Mercury account takes precedence. If its sign-in is unavailable, select **Sign in again** or **Remove** in Accounts. Removing the saved sign-in leaves CLI accounts untouched and reveals a current CLI sign-in for the same provider. If the local store cannot be read, recover that account before using this route. If the account changes while a request waits for renewal, confirm the new sign-in and retry the request.
 
+A failed token renewal is not the same as an ended sign-in. Mercury asks for a new sign-in only when the provider ends the grant: an authorization refusal, or a token error such as `invalid_grant`, `invalid_token`, `token_revoked`, `token_invalidated`, `unauthorized_client` or `refresh_token_reused`. A rate limit, a provider outage or a request the provider calls invalid leaves the saved grant in place and reports that the sign-in is unchanged, so a temporary failure never costs a device flow.
+
 Qwen uses the Qwen CLI’s own credentials. Mercury checks their availability without contacting a provider. During renewal, Mercury clients coordinate through `.mercury-qwen-refresh.lock` beside the credentials. If a sign-out or a different login is detected while renewal is pending, Mercury discards the late response. Confirm the account before retrying.
 
 ## Not done yet

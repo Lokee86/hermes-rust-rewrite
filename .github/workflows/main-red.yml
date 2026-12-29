@@ -37,6 +37,7 @@ jobs:
           sparse-checkout: |
             scripts/main-red-tracker.sh
             scripts/ci-failures.sh
+            scripts/ci-review-jobs.rs
           sparse-checkout-cone-mode: false
       - env:
           GH_TOKEN: ${{ github.token }}

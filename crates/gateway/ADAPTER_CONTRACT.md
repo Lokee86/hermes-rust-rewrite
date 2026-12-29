@@ -178,7 +178,7 @@ Match the exact route and delivery ID even after the receipt leaves the recent s
 
 Use the [library's messaging report](../library/README.md#review-messaging-connections) to review a profile. A catalog pin, installed plugin or saved Desktop setting cannot by itself receive or send a message.
 
-[#321](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/321) covers existing installations separately from the stock adapter sequence. Mercury has no bundled transport for these platforms.
+[#321](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/321) covers existing installations separately from the stock adapter sequence. The default gateway build has no bundled transport for these platforms; optional plugin features can provide a native transport.
 
 - For installed catalog packages, import representative [Feishu/Lark](FEISHU_ADAPTER_SPEC.md), [Weixin](WEIXIN_ADAPTER_SPEC.md) and [QQ Bot](QQBOT_ADAPTER_SPEC.md) settings. Keep credentials scoped to the owning profile and account. Preserve intended bindings for review. Require explicit review before connecting or delivering.
 - Before advertising an integration, exercise controlled Feishu/Lark chats and cards, Weixin peer conversations and media, or authorized QQ Bot conversations as applicable. Verify replay, delivery and revocation through the native owner.

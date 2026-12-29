@@ -333,6 +333,47 @@ gateway:
 }
 
 #[test]
+fn messaging_review_compares_access_policies_without_disclosing_members() {
+    let source = tempfile::tempdir().unwrap();
+    let root = source.path();
+    fs::write(root.join("gateway.json"), r#"{"platforms":{
+        "feishu":{"allowed_users":["private-a","private-b"],"dm_policy":"allowlist"},
+        "weixin":{"group_allowed_users":["private-group"],"group_policy":"disabled"},
+        "qqbot":{"allowed_users":["private-a","private-b"],"group_policy":"pairing"}
+    }}"#).unwrap();
+    fs::write(root.join("config.yaml"), r#"
+gateway:
+  platforms:
+    lark:
+      extra: {allowed_users: [private-a, private-c], dm_policy: open}
+    weixin: {group_allowed_users: [], group_policy: open}
+    qqbot: {allowed_users: [private-b, private-a, private-a], group_policy: pairing}
+"#).unwrap();
+
+    let preview = preview_upstream_profile(root).unwrap();
+    let (_dir, target) = library();
+    let report = target.import_upstream_profile(root, &preview).unwrap();
+    for items in [&preview.items, &report.pending] {
+        assert!(!serde_json::to_string(items).unwrap().contains("private-"));
+        for (key, fields) in [
+            ("feishu", Some("(dm_policy, allowed_users)")),
+            ("weixin", Some("(group_policy, group_allowed_users)")),
+            ("qqbot", None),
+        ] {
+            let origin = format!("upstream:platform:{key}");
+            let row = items.iter().find(|row| row.origin == origin).unwrap();
+            assert_eq!(row.reason.contains("conflicting"), fields.is_some(), "{}", row.reason);
+            if let Some(fields) = fields {
+                assert!(row.reason.contains(fields), "{}", row.reason);
+            }
+            assert_eq!(row.disposition, Disposition::Skip);
+            assert!(row.destination.is_none());
+        }
+    }
+    assert!(!target.root().join("messaging-platforms.json").exists());
+}
+
+#[test]
 fn messaging_review_reports_invalid_gateway_shapes_and_ignores_unrelated_plugins() {
     let source = tempfile::tempdir().unwrap();
     let root = source.path();
@@ -434,6 +475,7 @@ fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() 
     fs::write(checkout.join("plugin.json"), r#"{"name":"feishu"}"#).unwrap();
     let mut plugin = Installed {
         name: row.name,
+        version: "2.0.1".into(),
         sha: pin.commit.clone(),
         provenance: Some(PluginProvenance::capture(pin, &checkout, &[], None).unwrap()),
         ..Installed::default()
@@ -446,6 +488,10 @@ fn messaging_review_uses_only_this_profiles_catalog_and_verified_installation() 
         let status = if enabled { Package::Enabled } else { Package::Disabled };
         assert_eq!(Package::inspect(root, "feishu"), Some(status));
         assert_eq!(Package::inspect(root, "lark"), Some(status));
+        assert_eq!(
+            Package::inspect_with_version(root, "lark"),
+            Some((status, enabled.then(|| plugin.version.clone())))
+        );
         assert_eq!(fs::read(&index).unwrap(), bytes);
     }
     // A trusted first entry cannot resolve conflicting installation records.
