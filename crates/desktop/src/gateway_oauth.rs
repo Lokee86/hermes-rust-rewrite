@@ -703,4 +703,31 @@ mod tests {
         assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
     }
+
+    #[test]
+    fn an_older_refresh_cannot_replace_a_newer_gateway_login() {
+        let root = tempfile::tempdir().unwrap();
+        let base = "https://gateway.example";
+        let previous = json!({
+            "access_token": "before-relogin",
+            "refresh_token": "old-refresh",
+            "expires_at": now() - 10
+        });
+        let current = json!({
+            "access_token": "after-relogin",
+            "refresh_token": "new-refresh",
+            "expires_at": now() + 3600
+        });
+        write(root.path(), &SignIns::from([(key(base), previous.clone())])).unwrap();
+        write(root.path(), &SignIns::from([(key(base), current.clone())])).unwrap();
+        let error = finish_refresh(root.path(), &key(base), &previous, Some(previous.clone())).unwrap_err();
+        assert!(error.contains("changed while refreshing"), "{error}");
+        assert_eq!(read(root.path()).map_err(ReadError::message).unwrap()[&key(base)], current);
+        assert_eq!(access_token_blocking_for_test(root.path(), base), "after-relogin");
+    }
+
+    fn access_token_blocking_for_test(root: &Path, base: &str) -> String {
+        let tokens = stored_tokens(root, &key(base)).unwrap();
+        get_access(&tokens).unwrap()
+    }
 }

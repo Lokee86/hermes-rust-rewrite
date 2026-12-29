@@ -1660,7 +1660,7 @@ mod tests {
 
 
     #[tokio::test]
-    async fn one_shared_connector_account_can_be_disabled_for_one_profile_only() {
+    async fn one_shared_connector_tool_can_be_disabled_for_one_profile_only() {
         let (url, calls) = scoped_tools().await;
         let profile_a = tempfile::tempdir().unwrap();
         let profile_b = tempfile::tempdir().unwrap();
@@ -1688,6 +1688,37 @@ mod tests {
         let mut b = connected_one(profile_b.path()).await;
         assert!(b.contains("files__write_file"));
         b.call("files__write_file", &serde_json::json!({})).await.unwrap();
+        assert_eq!(calls.lock().unwrap().last().cloned(), Some(("shared-write".into(), "write_file".into())));
+        b.close().await;
+    }
+
+
+    #[tokio::test]
+    async fn one_shared_account_can_be_turned_off_for_one_profile_only() {
+        let (url, calls) = scoped_tools().await;
+        let profile_a = tempfile::tempdir().unwrap();
+        let profile_b = tempfile::tempdir().unwrap();
+        for root in [profile_a.path(), profile_b.path()] {
+            save(root, &url, "shared-write", false).unwrap();
+        }
+        let disabled = serde_json::json!({"mcp_tools": false});
+        crate::settings::ProfileSettings::update(profile_a.path(), disabled.as_object().unwrap()).unwrap();
+        let a_settings = crate::settings::ProfileSettings::load(profile_a.path()).unwrap();
+        assert!(!a_settings.connect_profile_mcp(), "the connector is off in profile A");
+        let (mut servers, failed) = connect_all(profile_a.path()).await.unwrap();
+        assert!(!failed && servers.len() == 1);
+        let mut a = servers.remove(0);
+        assert!(!a.current(profile_a.path(), &a_settings), "the disabled connector is unauthorized in profile A");
+        a.close().await;
+
+        let b_settings = crate::settings::ProfileSettings::load(profile_b.path()).unwrap();
+        assert!(b_settings.connect_profile_mcp());
+        let (mut servers, failed) = connect_all(profile_b.path()).await.unwrap();
+        assert!(!failed && servers.len() == 1);
+        let mut b = servers.remove(0);
+        assert!(b.current(profile_b.path(), &b_settings));
+        assert!(b.contains("mcp__read_file") && b.contains("mcp__write_file"));
+        b.call("mcp__write_file", &serde_json::json!({})).await.unwrap();
         assert_eq!(calls.lock().unwrap().last().cloned(), Some(("shared-write".into(), "write_file".into())));
         b.close().await;
     }
