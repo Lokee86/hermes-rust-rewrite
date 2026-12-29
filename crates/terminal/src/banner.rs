@@ -689,6 +689,7 @@ mod tests {
         let rows = group_rows(&data.skills, 40, 1, true, "categories");
         assert_eq!(rows[0].to_string(), "(and 2 more categories...)");
         assert_eq!(packed(&vec!["a".into(); 4], 9), "+4 more");
+        assert_eq!(packed(&vec!["a".into(); 10], 13), "a, a, +8 more");
         assert_eq!(packed(&vec!["a".into(); 10], 10), "a, +9 more");
     }
 
@@ -715,6 +716,9 @@ mod tests {
             format!(" Mercury v{} ", env!("CARGO_PKG_VERSION"))
         );
         assert_eq!(rows[0].width(), 32);
+        let left = rows[0].spans[0].content.width();
+        let right = rows[0].spans[2].content.width();
+        assert!(left <= right && right - left <= 1);
         assert!(rows[0].spans[0].content.starts_with("╭──"));
         assert!(layout.logo().is_empty());
     }
@@ -792,6 +796,97 @@ mod tests {
         let with_help = format!("{counts} · /help");
         assert_eq!(summary(&info, with_help.width() - 1).to_string(), counts);
         assert_eq!(summary(&info, with_help.width()).to_string(), with_help);
+    }
+
+    #[test]
+    fn a_tight_panel_reserves_a_profile_row_and_shares_space_with_skills() {
+        let mut info = Info {
+            loaded: true,
+            ..Default::default()
+        };
+        for index in 0..6 {
+            info.tools
+                .insert(format!("tool{index}"), vec!["run".into()]);
+            info.skills
+                .insert(format!("skill{index}"), vec!["read".into()]);
+        }
+        let layout = Layout {
+            info: &info,
+            profile: "work",
+            session: None,
+            width: 80,
+            height: 14,
+        };
+        let labels = |rows: Vec<Row>| {
+            rows.into_iter()
+                .map(|row| row.to_string())
+                .collect::<Vec<_>>()
+        };
+        // Four rows remain after the two headings, profile and summary.
+        let named = labels(layout.right(40, 8, true));
+        assert_eq!(named.len(), 8);
+        assert_eq!(named[1], "tool0: run");
+        assert_eq!(named[2], "(and 5 more toolsets...)");
+        assert_eq!(named[4], "skill0: read");
+        assert_eq!(named[5], "(and 5 more categories...)");
+        assert_eq!(named[6], "Profile: work");
+
+        let default = Layout {
+            profile: "default",
+            ..layout
+        };
+        let rows = labels(default.right(40, 8, true));
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[2], "tool1: run");
+        assert!(!rows.iter().any(|line| line.starts_with("Profile:")));
+    }
+
+    #[test]
+    fn an_exact_fit_keeps_all_categories_before_inserting_blank_rows() {
+        let info = Info {
+            loaded: true,
+            tools: Groups::from([
+                ("first".into(), vec!["a".into()]),
+                ("second".into(), vec!["b".into()]),
+            ]),
+            skills: Groups::from([("last".into(), vec!["c".into()])]),
+            ..Default::default()
+        };
+        let panel = Layout {
+            info: &info,
+            profile: "default",
+            session: None,
+            width: 80,
+            height: 16,
+        };
+        let rows = panel.right(40, 6, true);
+        assert_eq!(rows[2].to_string(), "second: b");
+        assert_eq!(rows[4].to_string(), "last: c");
+    }
+
+    #[test]
+    fn wide_panel_requires_room_for_the_session_row() {
+        let info = Info {
+            loaded: true,
+            cwd: "project".into(),
+            ..Default::default()
+        };
+        let has_mark = |height, session| {
+            Layout {
+                info: &info,
+                profile: "default",
+                session,
+                width: 70,
+                height,
+            }
+            .render()
+            .iter()
+            .any(|row| row.to_string().contains(MARK9[0]))
+        };
+        assert!(!has_mark(14, None));
+        assert!(has_mark(15, None));
+        assert!(!has_mark(15, Some("chat")));
+        assert!(has_mark(16, Some("chat")));
     }
 
     #[test]

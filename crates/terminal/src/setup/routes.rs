@@ -106,6 +106,12 @@ fn add_defaults(models: &mut Vec<String>, prior: Option<&str>, id: &str) {
     }
 }
 
+fn initial_selection<'a>(mut ids: impl Iterator<Item = &'a str>, saved: Option<&str>) -> usize {
+    saved
+        .and_then(|id| ids.position(|value| value == id))
+        .unwrap_or(0)
+}
+
 async fn model(config: &Route, prior: Option<&str>, id: &str) -> Result<Option<String>> {
     loop {
         let mut models = discover(config).await;
@@ -114,10 +120,7 @@ async fn model(config: &Route, prior: Option<&str>, id: &str) -> Result<Option<S
             eprintln!("  No models returned. Check your sign-in, API key or server.");
         }
         add_defaults(&mut models, prior, id);
-        let initial = models
-            .iter()
-            .position(|m| Some(m.as_str()) == prior)
-            .unwrap_or(0);
+        let initial = initial_selection(models.iter().map(String::as_str), prior);
         let mut items = models
             .iter()
             .map(|s| (s.as_str(), "", s.as_str()))
@@ -185,6 +188,13 @@ fn custom() -> Result<(Route, bool)> {
     ))
 }
 
+fn missing_key(id: &str, read: impl FnOnce(&str) -> Option<String>) -> Option<&'static str> {
+    let key = PRESETS.iter().find(|preset| preset.id == id)?.key?;
+    read(key)
+        .is_none_or(|value| value.trim().is_empty())
+        .then_some(key)
+}
+
 async fn connect(root: &Path, id: &str, title: &str) -> Result<(Route, bool)> {
     if auth::sign_in_route(id).is_some() {
         auth::login(root, id, title).await?;
@@ -192,10 +202,7 @@ async fn connect(root: &Path, id: &str, title: &str) -> Result<(Route, bool)> {
     if id == "custom" {
         return custom();
     }
-    let key = PRESETS.iter().find(|p| p.id == id).and_then(|p| p.key);
-    if let Some(key) = key
-        && !std::env::var(key).is_ok_and(|v| !v.trim().is_empty())
-    {
+    if let Some(key) = missing_key(id, |name| std::env::var(name).ok()) {
         eprintln!("  {title} uses {key}. Enter it here or set it in your shell.");
         eprintln!("  Entered keys are stored only after you confirm. Esc cancels.");
         let value = picker::secret("API key")?;
@@ -226,13 +233,18 @@ fn prior_model<'a>(saved: Option<&'a (String, String)>, id: &str) -> Option<&'a 
         .map(|(_, m)| m.as_str())
 }
 
-fn billing_notice(id: &str) -> Option<&'static str> {
+#[derive(Debug, PartialEq)]
+enum Billing {
+    Local,
+    Claude,
+    Api,
+}
+
+fn billing(id: &str) -> Billing {
     match id {
-        "ollama" | "lmstudio" | "llamacpp" | "vllm" => None,
-        "anthropic" => Some(
-            "Claude API billing is separate from Pro and Max. API usage may incur charges. Setup sends no prompts.",
-        ),
-        _ => Some("API usage may incur charges. Setup sends no prompts."),
+        "ollama" | "lmstudio" | "llamacpp" | "vllm" => Billing::Local,
+        "anthropic" => Billing::Claude,
+        _ => Billing::Api,
     }
 }
 
@@ -254,17 +266,22 @@ pub(super) async fn choose(
             .iter()
             .map(|(name, id)| (name.as_str(), "Saved endpoint", id.as_str())),
     );
-    let initial = saved
-        .and_then(|(name, _)| items.iter().position(|item| item.2 == name))
-        .unwrap_or(0);
+    let initial = initial_selection(
+        items.iter().map(|item| item.2),
+        saved.map(|(name, _)| name.as_str()),
+    );
     loop {
         let index = picker::choose("01   Provider", &items, initial)?;
         if index == 0 {
             return Ok(None);
         }
         let (title, _, id) = items[index];
-        if let Some(notice) = billing_notice(id) {
-            eprintln!("  {notice}");
+        match billing(id) {
+            Billing::Local => {}
+            Billing::Claude => eprintln!(
+                "  Claude API billing is separate from Pro and Max. API usage may incur charges. Setup sends no prompts."
+            ),
+            Billing::Api => eprintln!("  API usage may incur charges. Setup sends no prompts."),
         }
         let (mut config, persist) = connect(root, id, title).await?;
         config.model = "catalog-discovery".to_string();
@@ -291,6 +308,30 @@ pub(super) async fn choose(
 mod tests {
     use super::*;
     #[test]
+    fn setup_highlights_saved_values_and_prompts_only_for_missing_keys() {
+        let ids = ["gateway", "openai", "custom"];
+        assert_eq!(initial_selection(ids.into_iter(), Some("custom")), 2);
+        assert_eq!(initial_selection(ids.into_iter(), Some("gone")), 0);
+        assert_eq!(initial_selection(ids.into_iter(), None), 0);
+        for value in [None, Some("   ".into())] {
+            assert_eq!(missing_key("openai", |_| value), Some("OPENAI_API_KEY"));
+        }
+        assert_eq!(
+            missing_key("anthropic", |key| {
+                assert_eq!(key, "ANTHROPIC_API_KEY");
+                Some("fixture".into())
+            }),
+            None
+        );
+        for id in ["ollama", "custom", "saved:local"] {
+            assert_eq!(
+                missing_key(id, |_| panic!("unexpected credential lookup")),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn retry_and_back_do_not_prompt_for_a_manual_id() {
         assert_eq!(model_action("retry"), ModelAction::Retry);
         assert_eq!(model_action("back"), ModelAction::Back);
@@ -299,9 +340,9 @@ mod tests {
             manual(Some("model"), |_| Ok(String::new())).unwrap(),
             "model"
         );
-        assert!(billing_notice("ollama").is_none());
-        assert!(billing_notice("anthropic").unwrap().contains("Pro and Max"));
-        assert!(billing_notice("openai").unwrap().contains("charges"));
+        assert_eq!(billing("ollama"), Billing::Local);
+        assert_eq!(billing("anthropic"), Billing::Claude);
+        assert_eq!(billing("openai"), Billing::Api);
     }
 
     #[test]

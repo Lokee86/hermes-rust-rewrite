@@ -120,6 +120,13 @@ pub fn titles(rows: &[Value]) -> String {
         .join("\n")
 }
 
+// Stage beside the destination so the final rename stays on one filesystem.
+fn export_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 pub async fn export(
     connection: &Connection,
     sid: &str,
@@ -146,11 +153,7 @@ pub async fn export(
     let Some(path) = output else {
         return Ok(text.into());
     };
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(export_directory(path))?;
     std::io::Write::write_all(&mut file, text.as_bytes())?;
     file.as_file().sync_all()?;
     file.persist_noclobber(path)
@@ -252,15 +255,28 @@ fn html_document(content: &str) -> String {
 }
 
 #[test]
+fn exports_stage_in_the_destination_directory() {
+    assert_eq!(export_directory(Path::new("chat.md")), Path::new("."));
+    let folder = Path::new("exports").join("today");
+    assert_eq!(export_directory(&folder.join("chat.md")), folder);
+}
+
+#[test]
 fn export_escapes_untrusted_markup() {
     let page = html_document("</pre><script>x</script>&");
     assert!(!page.contains("<script>"));
     assert!(page.contains("&lt;/pre&gt;&lt;script&gt;x&lt;/script&gt;&amp;"));
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Prompt {
+    Draft(String),
+    Retry(String),
+}
+
 pub enum Edit {
     Preview(String),
-    Applied(Option<String>),
+    Applied(Option<Prompt>),
 }
 
 pub fn instruction(text: &str) -> Result<Option<String>> {
@@ -306,7 +322,7 @@ fn turn_prompt(rows: &[Value], index: u64) -> Result<&str> {
 #[derive(Debug, PartialEq)]
 enum Plan {
     Preview(String),
-    Rewind(u64, Option<String>),
+    Rewind(u64, Option<Prompt>),
 }
 
 fn plan_edit(rows: &[Value], total: u64, name: &str, arg: &str) -> Result<Plan> {
@@ -344,10 +360,11 @@ fn plan_edit(rows: &[Value], total: u64, name: &str, arg: &str) -> Result<Plan> 
     } else {
         total - count
     };
-    let prompt = if name == "/undo" {
-        None
-    } else {
-        Some(turn_prompt(rows, keep)?.to_owned())
+    let prompt = match name {
+        "/undo" => None,
+        "/retry" => Some(Prompt::Retry(turn_prompt(rows, keep)?.to_owned())),
+        "/rewind" => Some(Prompt::Draft(turn_prompt(rows, keep)?.to_owned())),
+        _ => bail!("Unknown history command"),
     };
     Ok(Plan::Rewind(keep, prompt))
 }
@@ -382,6 +399,18 @@ pub async fn edit(c: &Connection, sid: &str, name: &str, arg: &str) -> Result<Ed
         "expected_authority_epoch":preview["authority_epoch"],"payload":{"keep_turns":keep}
     })).await?;
     Ok(Edit::Applied(prompt))
+}
+
+#[test]
+fn session_titles_preserve_the_separator_and_strip_terminal_controls() {
+    assert_eq!(titles(&[]), "No Mercury sessions yet.");
+    let rows = [
+        json!({"session_id":"alpha","title":"a\u{1b}\nb"}),
+        json!({"session_id":"beta"}),
+    ];
+    assert_eq!(titles(&rows), "alpha\tab\nbeta\tUntitled");
+    assert_eq!(lookup(&rows, "alp").unwrap(), "alpha");
+    assert!(lookup(&rows, "missing").is_err());
 }
 
 #[test]
@@ -440,11 +469,11 @@ fn rewind_is_one_based_and_only_lists_visible_prompts() {
     );
     assert_eq!(
         plan_edit(&rows, 2, "/rewind", "1").unwrap(),
-        Plan::Rewind(0, Some("first".into()))
+        Plan::Rewind(0, Some(Prompt::Draft("first".into())))
     );
     assert_eq!(
         plan_edit(&rows, 2, "/retry", "").unwrap(),
-        Plan::Rewind(1, Some("next".into()))
+        Plan::Rewind(1, Some(Prompt::Retry("next".into())))
     );
     assert_eq!(
         plan_edit(&rows, 2, "/undo", "2").unwrap(),

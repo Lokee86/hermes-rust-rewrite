@@ -38,9 +38,15 @@ fn short_link(exe: &Path, path: &std::ffi::OsStr) -> Result<bool> {
 }
 
 pub fn link() -> &'static str {
-    if let Ok(exe) = env::current_exe().and_then(fs::canonicalize)
-        && (installed_root(&exe).is_some() || crate::release::managed(&exe))
-        && short_link(&exe, &env::var_os("PATH").unwrap_or_default()).unwrap_or(false)
+    let Ok(exe) = env::current_exe().and_then(fs::canonicalize) else {
+        return "mercury-cli";
+    };
+    link_for(&exe, &env::var_os("PATH").unwrap_or_default())
+}
+
+fn link_for(exe: &Path, path: &std::ffi::OsStr) -> &'static str {
+    if (installed_root(exe).is_some() || crate::release::managed(exe))
+        && short_link(exe, path).unwrap_or(false)
     {
         return "mercury";
     }
@@ -145,6 +151,36 @@ mod tests {
 #[cfg(test)]
 mod installation_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cargo_installation_can_reuse_its_own_alias() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let bin = root.join("bin");
+        fs::create_dir(&bin)?;
+        let exe = bin.join("mercury-cli");
+        fs::write(&exe, "fixture")?;
+        let other = root.join("elsewhere");
+        assert_eq!(link_for(&exe, other.as_os_str()), "mercury-cli");
+        assert!(!bin.join("mercury").exists());
+        fs::write(root.join(".crates2.json"), "{}")?;
+        assert_eq!(link_for(&exe, other.as_os_str()), "mercury");
+        assert_eq!(link_for(&exe, other.as_os_str()), "mercury");
+        assert_eq!(bin.join("mercury").canonicalize()?, exe);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cargo_record_requires_the_package_and_its_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let records = serde_json::json!({"installs":{
+            "mercury-cli 0.5.0": {"bins":["other"]},
+            "other 0.5.0": {"bins":[executable("mercury-cli")]}
+        }});
+        fs::write(root.path().join(".crates2.json"), records.to_string()).unwrap();
+        assert!(channel(root.path()).is_err());
+    }
 
     #[test]
     fn source_updates_follow_main_after_the_preview_branch_is_retired() {

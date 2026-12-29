@@ -109,6 +109,15 @@ pub(crate) fn timestamp(seconds: u64) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn listing_skins_preserves_the_active_theme() {
+        let mut display = Display::default();
+        display.setting("/skin", "mint");
+        let options = display.setting("/skin", "list").unwrap();
+        assert_eq!(options, "Available skins: default, light, mint, blue");
+        assert_eq!(display.skin, "mint");
+    }
+
+    #[test]
     fn display_preferences_and_aliases() {
         let mut prefs = Display::default();
         prefs.setting("/skin", "mint");

@@ -278,9 +278,13 @@ async fn refresh_requests(
         snapshot["session_id"].as_str() == Some(&session.id),
         "Gateway returned a different session"
     );
-    emit(backend, Event::Requests(requests(&snapshot)));
-    emit(backend, Event::Busy(snapshot["running"] == true));
+    publish_requests(backend, &snapshot);
     Ok(())
+}
+
+fn publish_requests(backend: &Backend, snapshot: &Value) {
+    emit(backend, Event::Requests(requests(snapshot)));
+    emit(backend, Event::Busy(snapshot["running"] == true));
 }
 
 struct Session {
@@ -821,13 +825,13 @@ async fn edit_history(
         }
         crate::sessions::Edit::Applied(prompt) => {
             *session = Some(open_chat(connection, Some(&sid), backend, true).await?);
-            if let Some(text) = prompt {
-                if name == "/retry" {
+            match prompt {
+                Some(crate::sessions::Prompt::Retry(text)) => {
                     emit(backend, Event::user_history(&text));
                     submit_text(connection, session, backend, text).await?;
-                } else {
-                    emit(backend, Event::Draft(text));
                 }
+                Some(crate::sessions::Prompt::Draft(text)) => emit(backend, Event::Draft(text)),
+                None => {}
             }
         }
     }
@@ -1377,6 +1381,7 @@ mod tests {
         for cmd in [
             "/history",
             "/copy",
+            "/save invalid",
             "/copy 1",
             "/reload skills",
             "/agents",
@@ -1410,6 +1415,24 @@ mod tests {
                     .to_string()
                     .contains("Usage")
             );
+        }
+        assert!(
+            !ancillary(&c, &mut session, &b, "/queue later")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !ancillary(&c, &mut Some(active()), &b, "/help")
+                .await
+                .unwrap()
+        );
+        assert!(
+            ancillary(&c, &mut Some(active()), &b, "/queue later")
+                .await
+                .is_err()
+        );
+        for cmd in ["/diff session", "/rollback list"] {
+            assert!(crate::recovery::slash(&c, None, cmd).await.is_err());
         }
         assert!(!ancillary(&c, &mut session, &b, "/help").await.unwrap());
         assert!(
@@ -1481,6 +1504,62 @@ mod tests {
         assert!(!chat.running);
     }
 
+    #[tokio::test]
+    async fn the_next_frame_is_delivered_once_and_only_gaps_require_a_snapshot() {
+        let c = disconnected();
+        let (mut ui, b) = bridge::pair("default".into(), None);
+        let mut chat = active();
+        let frame = json!({"session_id":"chat-1","replay_epoch":"epoch-1","seq":11,
+            "admission_id":"current","type":"message.delta","payload":{"text":"hello","offset":0}});
+        for _ in 0..2 {
+            received(
+                Ok(ClientMessage::Event(frame.clone())),
+                &c,
+                Some(&mut chat),
+                &b,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(chat.sequence, 11);
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Delta("hello".into()));
+        assert!(ui.events.try_recv().is_err());
+        let gap = ClientMessage::Event(json!({"session_id":"chat-1","type":"session.replay_gap"}));
+        for message in [Ok(gap), Err(RecvError::Lagged(2))] {
+            assert!(received(message, &c, Some(&mut chat), &b).await.is_err());
+        }
+        assert_eq!(chat.sequence, 11);
+        assert!(ui.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn refreshing_requests_reports_the_current_busy_state() {
+        let (mut ui, b) = bridge::pair("default".into(), None);
+        for running in [true, false] {
+            publish_requests(&b, &json!({"running":running}));
+            assert_eq!(ui.events.try_recv().unwrap(), Event::Requests(vec![]));
+            assert_eq!(ui.events.try_recv().unwrap(), Event::Busy(running));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_active_sessions_refresh_their_receipt() {
+        let c = disconnected();
+        let (_, b) = bridge::pair("default".into(), None);
+        let mut chat = active();
+        for kind in ["request.open", "session.info"] {
+            assert!(
+                session_status(kind, &Value::Null, &c, &mut chat, &b)
+                    .await
+                    .is_err()
+            );
+        }
+        chat.running = false;
+        session_status("session.info", &Value::Null, &c, &mut chat, &b)
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn snapshot_notices_work_for_either_kind_of_pending_request() {
         for pending in [json!({"pending_approval":{}}), json!({"prompts":[{}]})] {
@@ -1548,13 +1627,22 @@ mod tests {
                 .contains("Usage")
         );
         assert!(crate::reports::slash(&c, "/worktree prune").await.is_err());
-        assert!(
-            run_slash(&c, &mut None, &b, "/help")
-                .await
-                .unwrap_err()
-                .downcast_ref::<mercury_gateway::client::ClientError>()
-                .is_some()
-        );
+        for (mut session, command, creates) in [
+            (None, "/help", false),
+            (None, "/model", true),
+            (Some(active()), "/model", false),
+        ] {
+            let err = run_slash(&c, &mut session, &b, command).await.unwrap_err();
+            assert!(
+                err.downcast_ref::<mercury_gateway::client::ClientError>()
+                    .is_some()
+            );
+            assert_eq!(
+                err.to_string() == "Could not create a session",
+                creates,
+                "{command}: {err}"
+            );
+        }
     }
 
     fn active() -> Session {

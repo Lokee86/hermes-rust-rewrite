@@ -306,6 +306,10 @@ mod tests {
             assert_eq!(destination()?, exe);
             assert_eq!(env::var_os("PATH"), Some(root.clone().into_os_string()));
             assert!(!managed(&exe));
+            fs::create_dir_all(exe.parent().unwrap())?;
+            fs::write(&exe, "unmanaged")?;
+            assert!(!managed(&exe));
+            fs::remove_file(&exe)?;
             assert_eq!(install()?, exe);
             assert!(managed(&exe));
             assert_eq!(fs::read(&exe)?, fs::read(root.join("mercury-cli"))?);
@@ -372,6 +376,45 @@ exit 1
             assert!(digest(invalid).is_err());
         }
     }
+    #[cfg(unix)]
+    #[test]
+    fn a_valid_receipt_does_not_authorize_symlinks() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let exe = root.path().join("mercury-cli");
+        let record = root.path().join(RECORD);
+        fs::write(&exe, "binary")?;
+        fs::create_dir(&record)?;
+        let hash = "a7".repeat(32);
+        fs::write(
+            record.join("receipt"),
+            format!("{hash}\n{}", checksum(&exe)?),
+        )?;
+        assert!(!managed(&exe));
+        let linked_record = root.path().join("linked-record");
+        let linked_binary = root.path().join("linked-binary");
+        symlink(&record, &linked_record)?;
+        symlink(&exe, &linked_binary)?;
+        assert!(installed_hash(&exe, &linked_record).is_err());
+        assert!(installed_hash(&linked_binary, &record).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_only_makes_a_backup_when_requested_and_possible() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let exe = root.path().join("current");
+        let incoming = root.path().join("new");
+        fs::write(&incoming, "first")?;
+        replace(&incoming, &exe, true)?;
+        assert_eq!(fs::read_to_string(&exe)?, "first");
+        fs::write(&incoming, "second")?;
+        replace(&incoming, &exe, false)?;
+        assert_eq!(fs::read_to_string(&exe)?, "second");
+        assert!(!incoming.with_extension("previous").exists());
+        Ok(())
+    }
+
     #[test]
     fn refuse_unmanaged_or_modified_installs() {
         let tmp = tempfile::tempdir().unwrap();

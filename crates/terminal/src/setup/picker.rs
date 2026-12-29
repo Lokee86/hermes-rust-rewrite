@@ -203,8 +203,12 @@ fn selection(answer: &str, count: usize) -> Option<usize> {
     (1..=count).contains(&n).then(|| n - 1)
 }
 
+fn numbered_menu(term: Option<&str>) -> bool {
+    term == Some("dumb")
+}
+
 pub(super) fn choose(title: &str, items: &[Item<'_>], initial: usize) -> Result<usize> {
-    if std::env::var("TERM").is_ok_and(|v| v == "dumb") {
+    if numbered_menu(std::env::var("TERM").ok().as_deref()) {
         eprintln!("  {title}");
         for (i, (name, hint, _)) in items.iter().enumerate() {
             eprintln!("  {:2}  {name}  {hint}", i + 1);
@@ -378,6 +382,13 @@ mod tests {
             erase(&mut out, rows).unwrap();
             assert_eq!(out, expected.as_bytes());
         }
+        assert_eq!(
+            lines[3].contains("\x1b["),
+            std::env::var_os("NO_COLOR").is_none()
+        );
+        assert!(numbered_menu(Some("dumb")));
+        assert!(!numbered_menu(None));
+        assert!(!numbered_menu(Some("xterm-256color")));
         assert_eq!(selection("2", 2), Some(1));
         assert_eq!(selection("0", 2), None);
         assert_eq!(selection("3", 2), None);

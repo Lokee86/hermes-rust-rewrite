@@ -51,6 +51,7 @@ async fn model(Json(request): Json<Value>) -> ([(header::HeaderName, &'static st
         }
         _ if last["role"] == "tool" && last["tool_call_id"] == "clock_call" => "clock",
         "from pipe" => "pipe",
+        "from\npipe" => "joined",
         "from terminal" => "terminal",
         _ if text.contains("fixture objective") => "goal result",
         "follow up"
@@ -148,6 +149,32 @@ async fn invoke(cmd: &mut Command, input: Option<&str>) -> Result<(String, Strin
         output.status
     );
     Ok((String::from_utf8(output.stdout)?, stderr))
+}
+
+#[tokio::test]
+async fn human_worktree_plans_show_the_repository_and_read_only_guarantee() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    ensure!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["init", "--quiet"])
+            .status()
+            .await?
+            .success()
+    );
+    let (text, _) = invoke(
+        binary(root, "http://127.0.0.1:1/v1").args(["worktree", "prune", "--dry-run"]),
+        None,
+    )
+    .await?;
+    ensure!(
+        text.contains("Repository: ")
+            && text.contains("Read-only prune plan")
+            && text.contains("No reclaim candidates verified."),
+        "{text}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -303,6 +330,8 @@ async fn a_piped_turn_can_be_listed_and_continued_by_a_new_process() -> Result<(
     let url = fixture().await?;
     let root = home.path();
     let result = async {
+        let (joined, _) = invoke(binary(root, &url).args(["chat", "from"]), Some("pipe")).await?;
+        ensure!(joined.trim() == "Hello joined", "{joined}");
         let (answer, diagnostic) =
             invoke(binary(root, &url).arg("chat"), Some("from pipe")).await?;
         ensure!(
@@ -383,6 +412,45 @@ async fn session_title_resumes_and_export_never_clobbers() -> Result<()> {
             session_id(&log)? == sid && answer.trim() == "Hello continued",
             "{log:?} {answer:?}"
         );
+        let (list, _) = invoke(
+            binary(root, &url).args(["sessions", "list", "--json"]),
+            None,
+        )
+        .await?;
+        let sessions: Value = serde_json::from_str(&list)?;
+        ensure!(
+            sessions[0]["session_id"] == sid || sessions[0]["id"] == sid,
+            "{list}"
+        );
+        let (html, _) = invoke(
+            binary(root, &url).args([
+                "sessions",
+                "export",
+                "--session-id",
+                sid,
+                "--format",
+                "html",
+            ]),
+            None,
+        )
+        .await?;
+        ensure!(
+            html.contains("<pre>") && html.contains("Hello continued"),
+            "{html}"
+        );
+        let (pending, _) =
+            invoke(binary(root, &url).args(["--session", sid, "pending"]), None).await?;
+        ensure!(
+            pending.trim() == "No pending Mercury requests.",
+            "{pending}"
+        );
+        let (saved, _) = invoke(
+            binary(root, &url).args(["sessions", "export", "--session-id", sid, "relative.md"]),
+            None,
+        )
+        .await?;
+        ensure!(saved.contains("Saved relative.md"), "{saved}");
+        ensure!(std::fs::read_to_string(root.join("relative.md"))?.contains("Hello continued"));
         let path = root.join("session.md");
         let args = [
             "sessions",
@@ -567,6 +635,11 @@ async fn bare_command_accepts_pipes_with_legacy_preferences() -> Result<()> {
 async fn setup_and_update_fail_safely_outside_their_expected_environment() -> Result<()> {
     let home = tempfile::tempdir()?;
     let root = home.path();
+    let (status, _) = invoke(binary(root, "http://127.0.0.1:1/v1").arg("status"), None).await?;
+    ensure!(
+        status.contains("Mercury gateway: stopped") && !status.contains("null"),
+        "{status}"
+    );
     for cmd in ["setup", "update"] {
         let output = binary(root, "http://127.0.0.1:1/v1")
             .arg(cmd)
@@ -597,6 +670,7 @@ fn setup_pty(root: &Path, save: bool) -> Result<()> {
     for (key, value) in fixture_env(root) {
         cmd.env(key, value);
     }
+    cmd.env("TERM", "xterm-256color");
     cmd.env("ANTHROPIC_API_KEY", "fixture-private-key");
     cmd.arg("--data-dir");
     cmd.arg(root);
@@ -666,6 +740,16 @@ async fn normal_commands_use_the_selected_profile_without_inference() -> Result<
             let (json, _) = invoke(binary(root, url).args([name, "list", "--json"]), None).await?;
             ensure!(serde_json::from_str::<Value>(&json)?.is_array(), "{name}");
         }
+        let (status, _) = invoke(binary(root, url).arg("status"), None).await?;
+        ensure!(
+            status.contains("Mercury gateway: running") && status.contains('{'),
+            "{status}"
+        );
+        let (model, _) = invoke(binary(root, url).arg("model"), None).await?;
+        ensure!(
+            model.contains("Model  ") && !model.contains("Provider configured"),
+            "{model}"
+        );
         for name in ["cron", "config"] {
             let (plain, _) = invoke(binary(root, url).arg(name), None).await?;
             serde_json::from_str::<Value>(&plain)?;
@@ -690,6 +774,15 @@ async fn normal_commands_use_the_selected_profile_without_inference() -> Result<
                 "Expected structured {name} response"
             );
         }
+        let (resumed, _) = invoke(
+            binary(root, url).args(["curator", "resume", "--json"]),
+            None,
+        )
+        .await?;
+        ensure!(
+            serde_json::from_str::<Value>(&resumed)?.is_object(),
+            "{resumed}"
+        );
         let (json, _) = invoke(binary(root, url).args(["commands", "--json"]), None).await?;
         let commands = serde_json::from_str::<Value>(&json)?;
         for name in [

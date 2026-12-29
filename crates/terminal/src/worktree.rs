@@ -635,6 +635,15 @@ mod tests {
         assert_eq!(row["dirty"], false);
         assert_eq!(listing["external_trees"][0]["managed"], false);
         assert!(row["directory_age_days"].as_f64().unwrap() < 0.01);
+        let plan: Value = serde_json::from_str(&inspect(root, "/worktree prune --dry-run")?)?;
+        assert_eq!(plan["actions"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["actions"][0]["branch"], "done");
+        let bare = Tree {
+            path: root.into(),
+            bare: true,
+            ..Default::default()
+        };
+        assert!(audit_tree(&bare, root, false, None)["dirty"].is_null());
         fs::rename(root.join(".worktrees/temporary"), root.join("moved"))?;
         let plan: Value = serde_json::from_str(&inspect(root, "/worktree prune --dry-run")?)?;
         assert_eq!(plan["actions"].as_array().unwrap().len(), 2, "{plan}");

@@ -224,10 +224,14 @@ pub async fn run() -> Result<()> {
     launch(options, root, explicit).await
 }
 
+fn setup_needs_child(root: &std::path::Path, data_dir: Option<&std::ffi::OsStr>) -> bool {
+    data_dir != Some(root.as_os_str())
+}
+
 /// Device sign-in and token refresh use the process profile, just like a gateway owner.
 /// Scope that environment to a child rather than changing it on a live Tokio runtime.
 async fn setup_profile(root: &std::path::Path, profile: &str) -> Result<()> {
-    if std::env::var_os("MERCURY_DATA_DIR").as_deref() != Some(root.as_os_str()) {
+    if setup_needs_child(root, std::env::var_os("MERCURY_DATA_DIR").as_deref()) {
         let base = if profile == "default" {
             root
         } else {
@@ -1041,6 +1045,11 @@ mod tests {
             Command::Slash("/btw ask".into())
         );
         busy = false;
+        for text in ["/session", "/redraw"] {
+            assert!(!handle_line(&mut ui, &mut busy, text.into()).unwrap());
+            assert!(!busy);
+            assert!(back.commands.try_recv().is_err());
+        }
         for text in ["\u{3}", "/exit"] {
             assert!(handle_line(&mut ui, &mut busy, text.into()).unwrap());
         }
@@ -1055,6 +1064,43 @@ mod tests {
     }
 
     #[test]
+    fn only_clear_resets_the_screen_and_only_prompts_echo_the_assistant_label() {
+        const CHILD: &str = "MERCURY_TEST_CHAT_OUTPUT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--nocapture", "only_clear_resets_the_screen"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(text.matches("\x1b[2J\x1b[H").count(), 1);
+            assert!(
+                text.contains("New conversation\n\x1b[2J\x1b[HNew conversation\n"),
+                "{text:?}"
+            );
+            assert!(text.contains("☿ Mercury › end of prompt\n"), "{text:?}");
+            assert_eq!(text.matches("☿ Mercury › ").count(), 1);
+            return;
+        }
+        let (mut ui, _back) = bridge::pair("default".into(), None);
+        for line in ["/new", "/clear", "hello"] {
+            handle_line(&mut ui, &mut false, line.into()).unwrap();
+        }
+        crate::line_input::write("end of prompt\n").unwrap();
+        handle_line(&mut ui, &mut false, "/queue".into()).unwrap();
+    }
+
+    #[test]
+    fn setup_reuses_a_process_only_in_the_selected_profile() {
+        let base = std::path::Path::new("data");
+        let profile = base.join("profiles").join("work");
+        assert!(setup_needs_child(&profile, None));
+        assert!(setup_needs_child(&profile, Some(base.as_os_str())));
+        assert!(!setup_needs_child(&profile, Some(profile.as_os_str())));
+    }
+
+    #[test]
     fn non_chat_commands_ignore_invalid_preferences_and_reject_latest() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("terminal-preferences.json"), "broken").unwrap();
@@ -1066,6 +1112,16 @@ mod tests {
         status.session = None;
         status.latest = true;
         assert!(normalize(&mut status).is_err());
+    }
+
+    #[test]
+    fn a_query_sets_the_chat_prompt_and_cannot_replace_positional_input() {
+        let mut query = Options::try_parse_from(["mercury-cli", "-q", "hello"]).unwrap();
+        normalize(&mut query).unwrap();
+        assert!(matches!(query.command, Some(Action::Chat { prompt, .. }) if prompt == ["hello"]));
+        let mut both =
+            Options::try_parse_from(["mercury-cli", "chat", "one", "-q", "two"]).unwrap();
+        assert!(normalize(&mut both).is_err());
     }
 
     #[test]

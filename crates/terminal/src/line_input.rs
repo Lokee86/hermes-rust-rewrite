@@ -155,13 +155,17 @@ pub async fn read(lines: UnboundedSender<String>) -> io::Result<()> {
                 None => return Ok(()),
             }
         };
-        if let Some(line) = accept(event)? {
-            let quit = line == "/quit";
-            if lines.send(line).is_err() || quit {
-                return Ok(());
-            }
+        if let Some(line) = accept(event)?
+            && !forward_line(&lines, line)
+        {
+            return Ok(());
         }
     }
+}
+
+fn forward_line(lines: &UnboundedSender<String>, line: String) -> bool {
+    let quit = line == "/quit";
+    lines.send(line).is_ok() && !quit
 }
 
 struct Restore;
@@ -490,10 +494,7 @@ impl Editor {
         // Terminals report pasted line breaks as CR, LF or CRLF; a dropped CR
         // would run pasted lines together, so keep every break as a newline.
         let mut input = clean(&input.replace("\r\n", "\n").replace('\r', "\n"));
-        let mut end = input.len().min(LIMIT.saturating_sub(self.text.len()));
-        while !input.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = input.floor_char_boundary(LIMIT.saturating_sub(self.text.len()));
         input.truncate(end);
         self.text.insert_str(self.cursor, &input);
         self.cursor += input.len();
@@ -520,37 +521,20 @@ impl Editor {
     }
 
     fn left_word(&mut self) {
-        while self.text[..self.cursor]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_whitespace)
-        {
-            self.cursor = self.previous();
-        }
-        while self.text[..self.cursor]
-            .chars()
-            .next_back()
-            .is_some_and(|c| !c.is_whitespace())
-        {
-            self.cursor = self.previous();
-        }
+        self.cursor = self.text[..self.cursor]
+            .grapheme_indices(true)
+            .rev()
+            .skip_while(|(_, g)| g.ends_with(char::is_whitespace))
+            .find(|(_, g)| g.ends_with(char::is_whitespace))
+            .map_or(0, |(index, g)| index + g.len());
     }
 
     fn right_word(&mut self) {
-        while self.text[self.cursor..]
-            .chars()
-            .next()
-            .is_some_and(char::is_whitespace)
-        {
-            self.cursor = self.next();
-        }
-        while self.text[self.cursor..]
-            .chars()
-            .next()
-            .is_some_and(|c| !c.is_whitespace())
-        {
-            self.cursor = self.next();
-        }
+        self.cursor = self.text[self.cursor..]
+            .grapheme_indices(true)
+            .skip_while(|(_, g)| g.starts_with(char::is_whitespace))
+            .find(|(_, g)| g.starts_with(char::is_whitespace))
+            .map_or(self.text.len(), |(index, _)| self.cursor + index);
     }
 
     fn history(&mut self, down: bool) {
@@ -909,9 +893,9 @@ mod tests {
     #[test]
     fn history_and_paste_limits_preserve_the_last_complete_entry() {
         let mut editor = Editor::default();
-        editor.insert(&"x".repeat(LIMIT - 2));
+        editor.insert(&"x".repeat(128 * 1024 - 2));
         editor.insert("a界");
-        assert_eq!(editor.text.len(), LIMIT - 1);
+        assert_eq!(editor.text.len(), 128 * 1024 - 1);
         assert!(editor.text.ends_with('a'));
         editor.insert("b");
         assert_eq!(editor.cursor, LIMIT);
@@ -1104,15 +1088,6 @@ mod tests {
         editor.submit();
         editor.key(key(KeyCode::Down));
         assert!(editor.text.is_empty());
-        for (skin, rgb) in [("mint", "100;210;150"), ("blue", "100;170;255")] {
-            let mut d = Display::default();
-            d.prefs.skin = skin.into();
-            let mut out = Vec::new();
-            d.draw_prompt(&mut out, 32, false).unwrap();
-            if std::env::var_os("NO_COLOR").is_none() {
-                assert!(String::from_utf8(out).unwrap().contains(rgb));
-            }
-        }
     }
 
     #[test]
@@ -1147,12 +1122,84 @@ mod tests {
     }
 
     #[test]
+    fn input_stops_after_delivering_quit_or_losing_the_receiver() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(forward_line(&tx, "hello".into()));
+        assert_eq!(rx.try_recv().unwrap(), "hello");
+        assert!(!forward_line(&tx, "/quit".into()));
+        assert_eq!(rx.try_recv().unwrap(), "/quit");
+        drop(rx);
+        assert!(!forward_line(&tx, "detached".into()));
+    }
+
+    #[test]
+    fn word_jumps_stop_at_the_edges_of_unicode_words() {
+        let mut e = Editor::default();
+        e.insert("  a界  e\u{301} 👩‍🚀 ");
+        for prefix in ["  a界  e\u{301} ", "  a界  ", "  ", "", ""] {
+            e.left_word();
+            assert_eq!(&e.text[..e.cursor], prefix);
+        }
+        for prefix in [
+            "  a界",
+            "  a界  e\u{301}",
+            "  a界  e\u{301} 👩‍🚀",
+            "  a界  e\u{301} 👩‍🚀 ",
+        ] {
+            e.right_word();
+            assert_eq!(&e.text[..e.cursor], prefix);
+        }
+        e.right_word();
+        assert_eq!(e.cursor, e.text.len());
+    }
+
+    #[test]
+    fn full_cells_do_not_wrap_or_shift_until_the_next_cluster() {
+        let mut e = Editor::default();
+        e.insert("e\u{301}界");
+        assert_eq!(e.viewport(3), (e.text.clone(), 3));
+        assert_eq!(e.viewport(2), ("界".into(), 2));
+        let mut pending = "a界".to_owned();
+        let mut output = Vec::new();
+        assert_eq!(flush_wrapped(&mut pending, 3, &mut output).unwrap(), "a界");
+        assert!(output.is_empty());
+        assert_eq!(pending, "a界");
+        let mut wide = "界".to_owned();
+        assert_eq!(flush_wrapped(&mut wide, 1, &mut output).unwrap(), "界");
+        assert!(
+            output.is_empty(),
+            "no blank row before an oversized cluster"
+        );
+        let mut d = Display {
+            size: Some((60, 9)),
+            ..Default::default()
+        };
+        d.draw(&mut output).unwrap();
+        assert!(String::from_utf8_lossy(&output).contains("Ctrl+P for the palette"));
+        output.clear();
+        d.size = Some((60, 8));
+        d.draw(&mut output).unwrap();
+        assert!(!String::from_utf8_lossy(&output).contains("Type /"));
+        d.editor.insert("界abc");
+        output.clear();
+        assert_eq!(d.draw_prompt(&mut output, 60, true).unwrap(), (5, 7));
+        assert!(String::from_utf8_lossy(&output).ends_with("界abc"));
+        d.rows = vec![7];
+        d.prompt_row = 0;
+        output.clear();
+        d.clear(&mut output).unwrap();
+        assert_eq!(output, b"\r\x1b[2K");
+    }
+
+    #[test]
     fn overlays_follow_exact_size_thresholds() {
         let mut d = Display::default();
         d.editor.commands = vec!["/a".into(), "/b".into()];
         d.editor.insert("/");
         assert_eq!(d.editor.hints(8).as_deref(), Some("/a  /b"));
         assert_eq!(d.editor.hints(7).as_deref(), Some("/a …"));
+        d.editor.commands = vec!["/alpha".into(), "/beta".into()];
+        assert_eq!(d.editor.hints(15).as_deref(), Some("/alpha  /beta"));
         for (cols, height, rows) in [(21, 9, 1), (22, 8, 1), (22, 9, 3), (22, 10, 4)] {
             d.size = Some((cols, height));
             d.draw(&mut Vec::new()).unwrap();
@@ -1173,7 +1220,6 @@ mod tests {
         assert!(d.footer(width).contains("Tab complete"));
         assert_eq!(display_width(&d.footer(width)), width);
         assert_eq!(display_width("\x1b[90m界\x1b[0m"), 2);
-        d.prefs.skin = "light".into();
         for (w, hint) in [
             (22, "/ for commands"),
             (29, "Type / to browse commands"),
@@ -1183,9 +1229,6 @@ mod tests {
             d.draw_prompt(&mut out, w, true).unwrap();
             let text = String::from_utf8(out).unwrap();
             assert!(text.contains(hint), "{text}");
-            if std::env::var_os("NO_COLOR").is_none() {
-                assert!(text.contains("125;80;0"));
-            }
         }
         let mut out = Vec::new();
         d.draw_prompt(&mut out, 10, true).unwrap();
@@ -1238,6 +1281,10 @@ mod tests {
                 String::from_utf8_lossy(&result.stdout)
             );
             let errors = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                errors.contains("☿  Mercury") && errors.contains("Setup"),
+                "{errors}"
+            );
             assert!(errors.contains("Mercury v"), "{errors}");
             assert!(!errors.contains("\x1b["), "{errors}");
             let text = String::from_utf8_lossy(&result.stdout);
@@ -1257,6 +1304,25 @@ mod tests {
         };
         accept(Event::Key(released)).unwrap();
         assert!(lock().editor.text.is_empty());
+        assert!(command("/redraw").unwrap());
+        draft("d").unwrap();
+        assert_eq!(lock().editor.text, "d");
+        accept(Event::Key(key(KeyCode::Char('o')))).unwrap();
+        assert_eq!(
+            accept(Event::Key(key(KeyCode::Enter))).unwrap().as_deref(),
+            Some("do")
+        );
+        for (skin, rgb) in [
+            ("light", "125;80;0"),
+            ("mint", "100;210;150"),
+            ("blue", "100;170;255"),
+        ] {
+            let mut screen = Display::default();
+            screen.prefs.skin = skin.into();
+            let mut out = Vec::new();
+            screen.draw_prompt(&mut out, 32, false).unwrap();
+            assert!(String::from_utf8(out).unwrap().contains(rgb));
+        }
         context("model", "profile");
         assert_eq!(lock().context, "profile · model");
         set_commands(vec![SlashCommand {
@@ -1282,6 +1348,8 @@ mod tests {
         accept(Event::Resize(64, 12)).unwrap();
         assert!(!lock().rows.is_empty());
         write("partial").unwrap();
+        crate::cli::display_requests(Vec::new()).unwrap();
+        assert_eq!(lock().pending, "partial");
         ensure_line().unwrap();
         assert!(lock().pending.is_empty());
         crate::cli::display_requests(vec![crate::bridge::PendingRequest {

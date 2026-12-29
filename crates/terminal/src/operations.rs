@@ -92,20 +92,19 @@ fn transcript(rows: &[Value]) -> String {
     lines.join("\n")
 }
 
+fn shell_request(name: &str) -> Option<(&'static str, Value)> {
+    match name {
+        "doctor" => Some(("setup.status", json!({}))),
+        "model" => Some(("setup.runtime_check", json!({}))),
+        "config" => Some(("config.show", json!({}))),
+        "cron" => Some(("cron.manage", json!({"action":"list"}))),
+        _ => None,
+    }
+}
+
 pub async fn shell(root: &std::path::Path, name: &str, json_output: bool) -> Result<()> {
     let connection = Connection::open(root).await?;
-    if let Some(method) = match name {
-        "doctor" => Some("setup.status"),
-        "model" => Some("setup.runtime_check"),
-        "config" => Some("config.show"),
-        "cron" => Some("cron.manage"),
-        _ => None,
-    } {
-        let params = if name == "cron" {
-            json!({"action":"list"})
-        } else {
-            json!({})
-        };
+    if let Some((method, params)) = shell_request(name) {
         let result = connection.client.request(method, params).await?;
         if json_output || name == "config" || name == "cron" {
             output_line!("{}", serde_json::to_string_pretty(&result)?);
@@ -208,4 +207,20 @@ fn inventory_rows_include_state_and_description() {
     );
     assert_eq!(format_rows(&json!([])).unwrap(), "No entries.");
     assert!(format_rows(&Value::Null).is_err());
+}
+
+#[test]
+fn only_cron_requests_a_list_action() {
+    assert_eq!(
+        shell_request("cron"),
+        Some(("cron.manage", json!({"action":"list"})))
+    );
+    for (name, method) in [
+        ("doctor", "setup.status"),
+        ("config", "config.show"),
+        ("model", "setup.runtime_check"),
+    ] {
+        assert_eq!(shell_request(name), Some((method, json!({}))));
+    }
+    assert_eq!(shell_request("unknown"), None);
 }

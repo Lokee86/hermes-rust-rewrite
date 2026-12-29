@@ -191,7 +191,18 @@ fn exercise_picker(root: &Path, url: &str) -> Result<()> {
             input.write_all(reply.as_bytes())?;
             input.flush()?;
         }
-        ensure!(screen.contains("Save this endpoint") && screen.contains("credential"));
+        ensure!(
+            screen.contains("Save this endpoint") && screen.contains("reconfigure this profile")
+        );
+        ensure!(
+            screen.contains("system credential store")
+                || screen.contains("owner-only credential files")
+        );
+        ensure!(!screen.contains("\x1b[1;38;2;255;215;0m"));
+        ensure!(
+            screen.contains("\x1b[?25h"),
+            "setup did not restore the cursor"
+        );
         ensure!(screen.contains("API usage may incur charges"));
         ensure!(screen.contains("Short command unavailable"));
         Ok(())

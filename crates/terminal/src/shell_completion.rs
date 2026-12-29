@@ -54,3 +54,19 @@ pub fn render(cmd: &Command, shell: &str) -> String {
         }
     }
 }
+
+#[test]
+fn completions_omit_hidden_commands_and_arguments_for_both_names() {
+    let cmd = Command::new("mercury-cli")
+        .subcommand(Command::new("chat"))
+        .subcommand(Command::new("internal").hide(true))
+        .arg(clap::Arg::new("profile").short('p').long("profile"))
+        .arg(clap::Arg::new("hidden").long("private").hide(true));
+    assert_eq!(names(&cmd), ["--profile", "-p", "chat"]);
+    let fish = render(&cmd, "fish");
+    assert!(fish.contains("complete -c mercury-cli -l profile"));
+    assert!(fish.contains("complete -c mercury -s p"));
+    assert!(!fish.contains("internal") && !fish.contains("private"));
+    assert!(render(&cmd, "zsh").starts_with("#compdef mercury mercury-cli"));
+    assert!(render(&cmd, "bash").contains("complete -F _mercury mercury mercury-cli"));
+}

@@ -137,6 +137,7 @@ mod tests {
     #[test]
     fn silent_failures_replay_bounded_diagnostics() {
         let mut log = Diagnostics::default();
+        assert_eq!(stage("Installing another-package v1"), None);
         assert_eq!(stage("Finished release"), Some("Installing Mercury"));
         assert_eq!(
             log.consume("Blocking waiting for file lock".into()),
