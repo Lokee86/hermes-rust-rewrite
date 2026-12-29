@@ -122,17 +122,23 @@ fn read(path: &Path) -> Result<State> {
     }
 }
 
+fn retry_replace(kind: std::io::ErrorKind, windows: bool) -> bool {
+    windows && kind == std::io::ErrorKind::PermissionDenied
+}
+
 fn write(path: &Path, state: &State) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("login store has a folder")?)?;
     file.write_all(&serde_json::to_vec(state)?)?;
     for _ in 0..40 {
         match file.persist(path) {
             Ok(_) => return Ok(()),
-            Err(error) if error.error.kind() == std::io::ErrorKind::PermissionDenied && cfg!(windows) => {
+            Err(error) => {
+                if !retry_replace(error.error.kind(), cfg!(windows)) {
+                    return Err(error.error.into());
+                }
                 file = error.file;
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            Err(error) => return Err(error.error.into()),
         }
     }
     bail!("The saved logins file stayed locked")
@@ -253,7 +259,7 @@ fn base32_decode(seed: &str) -> Result<Vec<u8>> {
             c @ '2'..='7' => c as u32 - '2' as u32 + 26,
             other => bail!("The authenticator seed has an invalid character: {other:?}"),
         };
-        buffer = (buffer << 5) | value;
+        buffer = (buffer << 5) + value;
         bits += 5;
         if bits >= 8 {
             bits -= 8;

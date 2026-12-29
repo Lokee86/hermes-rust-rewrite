@@ -830,6 +830,7 @@ mod browser {
         assert!(two.starts_with("chat_one-"), "{two}");
         assert_ne!(one, two, "two session names that sanitize alike keep separate browser profiles");
         assert_eq!(sandbox_name("chat/one"), one);
+        assert_eq!(sandbox_name("hello"), "hello-a430d84680aabd0b");
         assert_eq!(sandbox_name(""), "-cbf29ce484222325");
         let long = sandbox_name(&"x".repeat(80));
         assert!(long.starts_with("xxxxxxxxxxxxxxxxxxxxxxxx-"), "{long}");
@@ -1139,6 +1140,26 @@ mod browser {
     }
 
     #[test]
+    fn the_profile_browser_takes_precedence_over_the_machine_setting() {
+        let exe = std::env::current_exe().unwrap();
+        if std::env::var_os("MERCURY_TEST_BROWSER_CHILD").is_some() {
+            let home = dir();
+            let profile = home.path();
+            assert_eq!(page::executable(profile), Some(exe));
+            std::fs::write(profile.join("config.yaml"), "browser:\n  executable: /nonexistent/fixture-browser\n").unwrap();
+            assert!(page::executable(profile).is_none());
+            return;
+        }
+        let child = std::process::Command::new(&exe)
+            .arg("the_profile_browser_takes_precedence_over_the_machine_setting")
+            .env("MERCURY_TEST_BROWSER_CHILD", "1")
+            .env("MERCURY_BROWSER", &exe)
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+    }
+
+    #[test]
     fn the_browser_is_chosen_from_a_named_file_or_an_installed_one() {
         let home = dir();
         let present = home.path().join("fixture-browser");
@@ -1369,8 +1390,17 @@ mod browser {
         machine_access::allow_session(profile, &scope).unwrap();
         assert!(machine_access::allowed(profile, &scope).unwrap());
         assert!(tool.viewer_detached(profile, "chat-1", false).is_none(), "a temporary disconnect is not a final close");
+        assert!(tool.invoke(&json!({"action":"browse"}), profile, None).is_err());
+        let driver = Driver::default();
+        install(profile, "chat-1", &driver);
+        install(profile, "chat-2", &driver);
         let close = tool.viewer_detached(profile, "chat-1", true).expect("a final close returns cleanup");
         close();
+        {
+            let active = sessions().lock().unwrap();
+            assert!(!active.contains_key(&(profile.to_owned(), "chat-1".to_owned())));
+            assert!(active.contains_key(&(profile.to_owned(), "chat-2".to_owned())));
+        }
         assert!(!machine_access::allowed(profile, &scope).unwrap(), "the final close reconnects the session and drops its grant");
         let untouched = Scope::new(MACHINE, "chat-2", Permission::Drive);
         machine_access::allow_session(profile, &untouched).unwrap();
@@ -1392,7 +1422,7 @@ mod browser {
         sessions().lock().unwrap().clear();
         sessions().lock().unwrap().insert((profile.clone(), "chat-1".to_owned()), Session::over(driver.exchange(), &profile));
         assert_eq!(sessions().lock().unwrap().len(), 1);
-        stop_all();
+        Browser.shutdown();
         assert!(sessions().lock().unwrap().is_empty(), "every sandbox is stopped");
         assert!(!machine_access::allowed(&profile, &scope).unwrap(), "the sandbox machine's decisions close at teardown");
         assert!(machine_access::allowed(&profile, &screen).unwrap(), "another machine keeps its decisions");
@@ -1483,13 +1513,16 @@ mod page_socket {
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
             let mut socket = accept(stream).unwrap();
             let first: Value = serde_json::from_str(socket.read().unwrap().into_text().unwrap().as_str()).unwrap();
             socket.send(Message::Text(r#"{"method":"Page.loadEventFired","params":{}}"#.into())).unwrap();
             socket.send(Message::Text(r#"{"id":999,"result":{"stale":true}}"#.into())).unwrap();
             let frame = format!(r#"{{"id":{},"result":{{"frameId":"1"}}}}"#, first["id"]);
             socket.send(Message::Text(frame.into())).unwrap();
+            assert_eq!(first["id"], 1);
             let second: Value = serde_json::from_str(socket.read().unwrap().into_text().unwrap().as_str()).unwrap();
+            assert_eq!(second["id"], 2);
             socket.send(Message::Ping(vec![1, 2, 3].into())).unwrap();
             assert_eq!(socket.read().unwrap(), Message::Pong(vec![1, 2, 3].into()), "a ping is answered with a pong");
             let frame = format!(r#"{{"id":{},"error":{{"message":"nope"}}}}"#, second["id"]);
@@ -1535,6 +1568,7 @@ mod page_socket {
             std::io::Write::write_all(&mut http, body.as_bytes()).unwrap();
             drop(http);
             let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
             let mut socket = accept(stream).unwrap();
             for (method, result) in [
                 ("Page.navigate", json!({"frameId":"1"})),
@@ -1548,6 +1582,22 @@ mod page_socket {
             let _ = socket.close(None);
         });
         (port, server)
+    }
+
+    #[test]
+    fn a_complete_target_without_a_length_survives_timeout_but_not_a_broken_socket() {
+        use std::io::{self, ErrorKind, Read};
+        struct Fail(ErrorKind);
+        impl Read for Fail {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        let reply = b"HTTP/1.1 200 OK\r\n\r\n[{\"type\":\"page\",\"webSocketDebuggerUrl\":\"ws://test\"}]";
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            assert_eq!(crate::page::read_target(reply.as_slice().chain(Fail(kind))).unwrap(), "ws://test");
+        }
+        assert!(crate::page::read_target(reply.as_slice().chain(Fail(ErrorKind::ConnectionReset))).is_err());
     }
 
     #[test]
@@ -1573,7 +1623,7 @@ mod page_socket {
         let profile = home.path();
         let exe = home.path().join("fixture-browser");
         let script = format!(
-            "#!/bin/sh\nfor flag in --headless=new --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-gpu --disable-extensions --disable-background-networking --disable-sync --mute-audio --disable-popup-blocking; do\n  case \" $* \" in *\" $flag \"*) ;; *) exit 3 ;; esac\ndone\ncase \" $* \" in *\" --user-data-dir=\"*) ;; *) exit 4 ;; esac\nfor last; do :; done\n[ \"$last\" = \"about:blank\" ] || exit 5\ndata=\"\"\nfor arg; do case \"$arg\" in --user-data-dir=*) data=\"${{arg#--user-data-dir=}}\" ;; esac; done\nprintf '%s\\n/devtools/browser/fixture\\n' {port} > \"$data/DevToolsActivePort\"\nwhile :; do sleep 1; done\n"
+            "#!/bin/sh\nfor flag in --headless=new --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-gpu --disable-extensions --disable-background-networking --disable-sync --mute-audio --disable-popup-blocking; do\n  case \" $* \" in *\" $flag \"*) ;; *) exit 3 ;; esac\ndone\ncase \" $* \" in *\" --user-data-dir=\"*) ;; *) exit 4 ;; esac\nfor last; do :; done\n[ \"$last\" = \"about:blank\" ] || exit 5\ndata=\"\"\nfor arg; do case \"$arg\" in --user-data-dir=*) data=\"${{arg#--user-data-dir=}}\" ;; esac; done\necho $$ > \"$data/pid\"\nprintf '%s\\n/devtools/browser/fixture\\n' {port} > \"$data/DevToolsActivePort\"\nexec sleep 30\n"
         );
         std::fs::write(&exe, script).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1584,7 +1634,16 @@ mod page_socket {
         assert_eq!(info.title, "Sign in");
         assert_eq!(session.origin(), "https://example.test");
         assert!(root.join("profile").is_dir(), "the browser gets its own user-data directory");
+        #[cfg(target_os = "linux")]
+        let process = {
+            let pid = std::fs::read_to_string(root.join("profile/pid")).unwrap();
+            std::path::Path::new("/proc").join(pid.trim())
+        };
+        #[cfg(target_os = "linux")]
+        assert!(process.exists());
         drop(session);
+        #[cfg(target_os = "linux")]
+        assert!(!process.exists(), "dropping a session must reap its browser");
         server.join().unwrap();
     }
 }

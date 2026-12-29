@@ -234,3 +234,30 @@ fn a_corrupt_store_and_a_missing_one_are_distinct_for_reads() {
     assert!(remove_login(profile, "https://host").is_err());
     assert!(save_login(profile, "https://host", "id", "secret", None).is_err());
 }
+
+#[test]
+fn standard_base32_vectors_include_high_digits() {
+    assert_eq!(base32_decode("MZXW6YTBOI======").unwrap(), b"foobar");
+    assert_eq!(base32_decode("77777777").unwrap(), [255; 5]);
+}
+
+#[test]
+fn only_windows_sharing_failures_are_retried() {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    assert!(retry_replace(PermissionDenied, true));
+    assert!(!retry_replace(PermissionDenied, false));
+    assert!(!retry_replace(NotFound, true));
+    let home = tempfile::tempdir().unwrap();
+    assert!(read(home.path()).is_err(), "an unreadable store must not look empty");
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_directory_reports_the_underlying_error() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("store");
+    std::fs::create_dir(&target).unwrap();
+    let error = write(&target, &State::default()).unwrap_err();
+    assert!(error.downcast_ref::<std::io::Error>().is_some(), "{error}");
+    assert!(target.is_dir());
+}

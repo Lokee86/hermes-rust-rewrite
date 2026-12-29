@@ -395,3 +395,14 @@ fn an_unreadable_journal_is_not_an_empty_grant_list() {
     let error = allowed(home.path(), &request).unwrap_err();
     assert!(error.to_string().contains("could not be read"), "{error}");
 }
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_directory_reports_the_underlying_error() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("store");
+    std::fs::create_dir(&target).unwrap();
+    let error = write(&target, &State::default()).unwrap_err();
+    assert!(error.downcast_ref::<std::io::Error>().is_some(), "{error}");
+    assert!(target.is_dir());
+}

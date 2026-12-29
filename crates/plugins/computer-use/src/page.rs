@@ -284,14 +284,12 @@ pub fn resolve(named: Option<String>, installed: impl FnOnce() -> Option<PathBuf
     }
 }
 
-fn env_browser() -> Option<String> {
-    std::env::var_os("MERCURY_BROWSER").map(|value| value.to_string_lossy().into_owned())
-}
-
 /// The browser for this profile's sandbox target: `browser.executable` from the profile's
 /// `config.yaml`, else `MERCURY_BROWSER`, else an installed Chromium-family browser.
 pub fn executable(profile: &Path) -> Option<PathBuf> {
-    resolve(setting(profile, "executable").or_else(env_browser), || {
+    let configured = setting(profile, "executable")
+        .or_else(|| std::env::var_os("MERCURY_BROWSER").map(|value| value.to_string_lossy().into_owned()));
+    resolve(configured, || {
         find_installed(&INSTALLED).or_else(|| std::env::var_os("PATH").and_then(|paths| find_on_path(&paths, cfg!(windows))))
     })
 }
@@ -334,6 +332,10 @@ pub fn page_websocket(port: u16) -> Result<String> {
         .with_context(|| format!("could not reach the sandboxed browser on port {port}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     write!(stream, "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")?;
+    read_target(stream)
+}
+
+pub(crate) fn read_target(mut stream: impl Read) -> Result<String> {
     let mut reply = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {

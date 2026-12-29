@@ -578,7 +578,7 @@ pub mod browser {
         collections::BTreeMap,
         path::{Path, PathBuf},
         sync::{Mutex, OnceLock},
-        time::{Duration, SystemTime, UNIX_EPOCH},
+        time::Duration,
     };
 
     /// How long one download may take before the call gives up on it.
@@ -755,10 +755,6 @@ pub mod browser {
         }
     }
 
-    fn now_seconds() -> i64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64)
-    }
-
     fn url_arg(args: &Value) -> Result<&str> {
         args.get("url")
             .and_then(Value::as_str)
@@ -806,7 +802,7 @@ pub mod browser {
                         None => browser.origin().to_owned(),
                     };
                     ensure!(!origin.is_empty(), "fill_login needs an origin before the first navigation");
-                    let fill = fill(profile, &origin, now_seconds())?;
+                    let fill = fill(profile, &origin, crate::system_seconds() as i64)?;
                     let script = crate::page::fill_script(fill.identifier(), fill.secret(), fill.otp());
                     // The page write is the input: it runs inside the admission, so a revocation
                     // or takeover claimed meanwhile leaves the page untouched.
