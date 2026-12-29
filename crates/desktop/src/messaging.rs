@@ -830,11 +830,11 @@ impl Messaging {
         for (index, value) in self.allowed.iter().enumerate() {
             allow = allow.push(
                 row![
-                    text_input(tr("Enter an ID"), value)
+                    crate::wayland::ime_input(text_input(tr("Enter an ID"), value)
                         .on_input(move |value| Message::Allowed(index, value))
                         .on_submit(Message::AddAllowed)
                         .padding(9)
-                        .size(13),
+                        .size(13)),
                     button(super::ui::icon("close", 14, p.muted))
                         .on_press_maybe((!self.saving).then_some(Message::RemoveAllowed(index)))
                         .padding(7)
@@ -937,11 +937,11 @@ impl Messaging {
                 );
                 detail = detail.push(
                     row![
-                        text_input(tr("Reply…"), &self.reply)
+                        crate::wayland::ime_input(text_input(tr("Reply…"), &self.reply)
                             .on_input(Message::Reply)
                             .on_submit(Message::Send)
                             .padding(9)
-                            .size(13),
+                            .size(13)),
                         button(
                             text(if self.sending {
                                 tr("Sending…")
