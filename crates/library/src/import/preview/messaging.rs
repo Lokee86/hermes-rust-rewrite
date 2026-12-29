@@ -74,14 +74,28 @@ fn setting<'a>(block: &'a Yaml, field: &str) -> Option<&'a Yaml> {
     block.get(field).or_else(|| block["extra"].get(field))
 }
 
+// An allowlist describes membership. Order and repeated IDs do not change who can send.
+fn same_setting(field: &str, left: &Yaml, right: &Yaml) -> bool {
+    use std::collections::HashSet;
+    match (field, left, right) {
+        ("allowed_users" | "group_allowed_users", Yaml::Sequence(a), Yaml::Sequence(b)) => {
+            a.iter().collect::<HashSet<_>>() == b.iter().collect::<HashSet<_>>()
+        }
+        _ => left == right,
+    }
+}
+
 // Compare only settings for this package. Name disagreements without copying their values.
 fn routing_warning(label: &str, blocks: &[&Yaml]) -> String {
     let mut differing = vec![];
-    for field in ["account_id", "app_id", "domain", "home_channel"] {
+    for field in [
+        "account_id", "app_id", "domain", "home_channel",
+        "dm_policy", "group_policy", "allowed_users", "group_allowed_users",
+    ] {
         let mut values = blocks.iter()
             .filter_map(|block| setting(block, field))
             .filter(|value| !value.is_null() && !value.as_str().is_some_and(|s| s.trim().is_empty()));
-        if let Some(first) = values.next() && values.any(|value| value != first) {
+        if let Some(first) = values.next() && values.any(|value| !same_setting(field, first, value)) {
             differing.push(field);
         }
     }
@@ -264,10 +278,22 @@ impl MessagingPackageStatus {
 
     /// This can hash the installed checkout. Call from a worker when rendering a UI.
     pub fn inspect(root: &Path, id: &str) -> Option<Self> {
+        Self::inspect_with_version(root, id).map(|(status, _)| status)
+    }
+
+    /// Return the enabled version from the same index snapshot used for verification.
+    pub fn inspect_with_version(root: &Path, id: &str) -> Option<(Self, Option<String>)> {
         let key = Self::package_key(id)?;
         let catalog = plugins::updates::catalog_for_review(root);
         let installed = plugins::installed(root);
-        Some(package_status(root, key, &catalog, &installed))
+        let status = package_status(root, key, &catalog, &installed);
+        let version = match (&status, installed) {
+            (Self::Enabled, Ok(packages)) => {
+                packages.into_iter().find(|p| p.name == key).map(|p| p.version)
+            }
+            _ => None,
+        };
+        Some((status, version))
     }
 
     fn import_note(self) -> &'static str {

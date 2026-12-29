@@ -64,6 +64,10 @@ mod tests {
     #[test]
     fn an_error_is_classified_by_its_io_kind_first() {
         assert_eq!(cause(&io(ErrorKind::StorageFull)), Cause::DiskFull);
+        let quota = anyhow::Error::new(Error::new(ErrorKind::QuotaExceeded, "opaque failure"));
+        let warning = unsaved_warning(cause(&quota));
+        assert!(warning.starts_with("This reply was not saved"));
+        assert!(warning.ends_with(Cause::DiskFull.action()));
         assert_eq!(cause(&io(ErrorKind::PermissionDenied)), Cause::ReadOnly);
         assert_eq!(cause(&io(ErrorKind::ReadOnlyFilesystem)), Cause::ReadOnly);
         assert_eq!(cause(&io(ErrorKind::WouldBlock)), Cause::Locked);

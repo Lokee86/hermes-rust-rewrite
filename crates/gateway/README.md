@@ -73,6 +73,8 @@ When a streamed reply fails to commit, the affected owner reports `degraded` eve
 
 The warning clears after the last affected chat for that cause is durably resolved or deleted. A replacement owner starts with fresh health observations and still reconciles interrupted work from the saved receipts. A delayed catalog update alone leaves the reply saved.
 
+A prompt whose durable admission cannot be saved is refused with the same storage cause and recovery text, without the database message, and degrades the affected owner until a later admission succeeds or the chat is deleted. Another profile on the same listener keeps serving, and `session.search.rebuild` rebuilds the derived search index from the saved transcripts once storage recovers.
+
 Drain fences new work for the selected profile while existing turns, approvals and committed deliveries settle. The grace period defaults to 15 seconds and can be set from 0 to 60 seconds. Repeating the request keeps the first deadline. The command succeeds after that owner releases the profile lock. A supervisor can then start the replacement. Other profiles on a shared listener keep serving.
 
 ### Run a supervised profile
@@ -660,7 +662,7 @@ The optional [channel handoff queue](#channel-handoffs) uses the same routes and
 
 See the [messaging plan](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) for live acceptance and future adapters. [WhatsApp Business Cloud routing and delivery status](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/305) precede Signal. Microsoft Teams messaging is planned separately from [Teams access control](#teams-member-profiles).
 
-[Package migration and Labs](ADAPTER_CONTRACT.md#package-migration-and-labs) covers installed Feishu/Lark, Weixin and QQ Bot packages and unsupported DingTalk, WeCom and Yuanbao entries. None has a bundled messaging adapter.
+[Package migration and Labs](ADAPTER_CONTRACT.md#package-migration-and-labs) covers installed Feishu/Lark, Weixin and QQ Bot packages and unsupported DingTalk, WeCom and Yuanbao entries. The default build has no messaging adapter for them; the optional `feishu` feature registers the [Feishu/Lark plugin](../plugins/feishu/src/lib.rs).
 
 Requests use JSON-RPC 2.0 IDs and object parameters. Unknown methods return `-32601`; malformed JSON returns `-32700`; invalid arguments return `-32602`; state/policy refusals include `error.data.reason` and, for stale fences, current revision/generation. Each listener serves its configured profile. Batch JSON-RPC requests are not supported.
 
