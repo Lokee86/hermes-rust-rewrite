@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) use super::prompt_hooks::RouteMetadata;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Receipt {
@@ -85,4 +86,7 @@ pub(crate) struct Receipt {
     /// Only the session's own workspace travels with a restored profile.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) session_workspace: bool,
+    /// Redirect provenance when a `pre_prompt_submit` plugin hook chose another session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) routing: Option<RouteMetadata>,
 }

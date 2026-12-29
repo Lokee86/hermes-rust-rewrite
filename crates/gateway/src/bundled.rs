@@ -31,6 +31,8 @@ const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
     mercury_signal_plugin::STOCK_ADAPTER,
     #[cfg(feature = "feishu")]
     mercury_feishu_plugin::STOCK_ADAPTER,
+    #[cfg(feature = "qqbot")]
+    mercury_qqbot_plugin::STOCK_ADAPTER,
 ];
 
 fn configure_optional_plugins(config: &mut GatewayConfig) {

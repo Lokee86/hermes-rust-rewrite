@@ -292,7 +292,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let hatch = &state.hatchery;
     let busy = hatch.busy.is_some();
     let mut make = column![text(tr("GENERATE A PET")).size(10).font(ui::medium()).color(p.muted),
-        row![text_input(tr("Describe your pet — e.g. a sleepy fox astronaut with a red scarf"), &hatch.concept).on_input(|v| Message::Pet(Action::GenConcept(v))).on_submit_maybe((!busy).then_some(Message::Pet(Action::GenDraft))).size(13).padding([7, 10]).width(Fill),
+        row![crate::wayland::ime_input(text_input(tr("Describe your pet — e.g. a sleepy fox astronaut with a red scarf"), &hatch.concept).on_input(|v| Message::Pet(Action::GenConcept(v))).on_submit_maybe((!busy).then_some(Message::Pet(Action::GenDraft))).size(13).padding([7, 10]).width(Fill)),
             iced::widget::pick_list(mercury_engine::petgen::STYLES.map(str::to_owned).to_vec(), Some(if hatch.style.is_empty() { "auto".to_owned() } else { hatch.style.clone() }), |v| Message::Pet(Action::GenStyle(v))).text_size(12).padding([6, 8]),
             button(text(tr("Draw looks")).size(12)).padding([7, 12]).on_press_maybe((!busy).then_some(Message::Pet(Action::GenDraft)))].spacing(8).align_y(Alignment::Center),
     ].spacing(8);

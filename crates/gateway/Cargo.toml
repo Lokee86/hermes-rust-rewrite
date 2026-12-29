@@ -23,6 +23,7 @@ signal-delivery = ["dep:mercury-signal-plugin"]
 relay = ["dep:mercury-relay-plugin"]
 signal = ["signal-delivery"]
 feishu = ["dep:mercury-feishu-plugin"]
+qqbot = ["dep:mercury-qqbot-plugin"]
 warlock = ["mercury-gateway-core/warlock"]
 default = ["reliquary", "optimization", "kanban-github", "document", "image-generation"]
 computer-use = ["dep:mercury-computer-use-plugin"]
@@ -54,6 +55,7 @@ mercury-discord-plugin = { path = "../plugins/discord" }
 mercury-telegram-plugin = { path = "../plugins/telegram" }
 mercury-signal-plugin = { path = "../plugins/signal", optional = true }
 mercury-feishu-plugin = { path = "../plugins/feishu", optional = true }
+mercury-qqbot-plugin = { path = "../plugins/qqbot", optional = true }
 mercury-relay-plugin = { path = "../plugins/relay", optional = true }
 mercury-slack-plugin = { path = "../plugins/slack" }
 mercury-teams-plugin = { path = "../plugins/teams" }

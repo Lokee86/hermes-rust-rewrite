@@ -852,3 +852,43 @@ async fn policy_revision_refuses_a_replaced_default_connector() {
     assert!(ProfileSettings::load(root).unwrap().mcp_server_settings.is_empty());
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn per_profile_tool_switch_keeps_the_same_connected_account_enabled_elsewhere() {
+    let url = fixture_mcp_server().await;
+    let profile_a = tempfile::tempdir().unwrap();
+    let profile_b = tempfile::tempdir().unwrap();
+    for profile in [&profile_a, &profile_b] {
+        mercury_engine::connector::save(profile.path(), &url, "shared-account-token", false).unwrap();
+    }
+    let gateway_a = start_gateway(profile_a.path()).await;
+    let gateway_b = start_gateway(profile_b.path()).await;
+    let local = peer(true);
+    let call_a = async |method: &str, params: Value| gateway_a.shared.dispatch(method, &params, &local).await;
+    let call_b = async |method: &str, params: Value| gateway_b.shared.dispatch(method, &params, &local).await;
+    let names = |tools: &Value| -> Vec<String> {
+        tools["tools"].as_array().unwrap().iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let policy_a = call_a("connectors.policy.get", json!({})).await.unwrap();
+    let policy_b = call_b("connectors.policy.get", json!({})).await.unwrap();
+    let disabled = call_a("connectors.policy.set", json!({
+        "expected_revision": policy_a["effective"]["revision"],
+        "change": {"type": "tools", "connector": "mcp", "disabled_tools": ["write_file"]},
+    })).await.unwrap();
+    assert_eq!(disabled["effective"]["tools"]["mcp"], json!(["write_file"]));
+    assert_eq!(names(&call_a("connectors.tools", json!({"slug": "mcp"})).await.unwrap()), ["read_file"]);
+    assert_eq!(names(&call_b("connectors.tools", json!({"slug": "mcp"})).await.unwrap()), ["read_file", "write_file"]);
+    let after_b = call_b("connectors.policy.get", json!({})).await.unwrap();
+    assert_eq!(after_b["effective"]["mode"], "unrestricted");
+    assert_eq!(after_b["effective"]["revision"], policy_b["effective"]["revision"]);
+    let row_a = &call_a("connectors.list", json!({})).await.unwrap()["connectors"][0];
+    let row_b = &call_b("connectors.list", json!({})).await.unwrap()["connectors"][0];
+    assert_eq!(row_a["gateway_disabled_tools"], json!(["write_file"]));
+    assert_eq!(row_b["gateway_disabled_tools"], json!([]));
+    assert_eq!(row_a["has_token"], true);
+    assert_eq!(row_b["has_token"], true);
+    gateway_a.shutdown().await.unwrap();
+    gateway_b.shutdown().await.unwrap();
+}

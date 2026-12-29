@@ -409,3 +409,29 @@ async fn only_the_reincluded_csv_reaches_storage_outbox_and_delivery() {
         gateway.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn one_reply_file_named_twice_reaches_the_channel_once() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let (gateway, push, ingress, workspace) = fixture(root.path(), &model, true, true).await;
+    let file = workspace.join("draft.txt");
+    fs::write(&file, "one copy").unwrap();
+    let absolute = workspace.canonicalize().unwrap().join("draft.txt");
+    let response = format!(
+        "Here is the draft.\nMEDIA:draft.txt\nMEDIA:draft.txt\nMEDIA:{}",
+        absolute.display()
+    );
+    let sent = respond(&model, &push, &response).await;
+    assert_eq!(message(&sent).text, "Here is the draft.");
+    assert_eq!(
+        message(&sent).attachments.len(),
+        1,
+        "one file, one attachment: {:?}",
+        message(&sent).attachments
+    );
+    assert_eq!(message(&sent).attachments[0].name(), "draft.txt");
+    assert_eq!(stored(&ingress), [b"one copy".to_vec()]);
+    sent.finish(confirmed("file-accepted"));
+    gateway.shutdown().await.unwrap();
+}
