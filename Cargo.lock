@@ -5547,11 +5547,15 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "fs2",
  "mercury-engine",
  "mutants",
+ "ring",
+ "serde",
  "serde_json",
  "serde_yaml",
  "tempfile",
+ "tungstenite 0.30.0",
 ]
 
 [[package]]

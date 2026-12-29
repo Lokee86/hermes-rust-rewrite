@@ -78,10 +78,34 @@ pub(super) async fn invoke_plugin(tool: &dyn Tool, call: &ToolCall, events: &Sen
         Ok(args @ Value::Object(_)) => args,
         _ => return Ok((false, json!({"error":"Tool arguments must be a JSON object"}).to_string())),
     };
-    if settings.needs_approval(&call.name, tool.mutates(&args), false)
+    let scope = tool.access(&args)
+        .map(|access| super::machine_access::Scope::new(access.machine, session.unwrap_or_default(), access.action));
+    let mut standing = false;
+    if let Some(scope) = &scope {
+        // A person holding the target refuses before anyone is asked a question.
+        if super::machine_access::hold(profile, &scope.machine)?.is_some() {
+            return Ok((false, json!({"error": format!("A person holds control of {}", scope.machine)}).to_string()));
+        }
+        standing = super::machine_access::allowed(profile, scope)?;
+        // The profile's unattended policy answers for the person: a standing grant for the
+        // session takes the place of asking for one call.
+        if !standing && tool.unattended(profile) {
+            super::machine_access::allow_session(profile, scope)?;
+            standing = true;
+        }
+    }
+    if !standing
+        && settings.needs_approval(&call.name, tool.mutates(&args), false)
         && !request_approval(call.clone(), events, settings.approval_timeout).await?
     {
         return Ok((false, denial_result().to_string()));
+    }
+    if let Some(scope) = &scope {
+        // The answered approval (or the policy that needed none) is the person's decision: bound
+        // to this machine, profile, session and action for this one call.
+        if !standing {
+            super::machine_access::allow_once(profile, scope)?;
+        }
     }
     let _effect = hosted_effects::enter()?;
     let value = tool.invoke(&args, profile, session)
