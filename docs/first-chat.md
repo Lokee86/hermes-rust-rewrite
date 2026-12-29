@@ -16,9 +16,9 @@ Choose **简体中文**, **繁體中文** or **English** on the welcome screen o
 
 On the welcome screen, use Left and Right to change the language, then press Enter to continue. Use Left and Right to switch between light, dark and system appearance. Press Backspace to return or Enter to finish. Esc closes an open custom color picker first, then the guide. On the returning user’s guide, keys 1 through 5 open the numbered destinations.
 
-Use your usual input method. If Chinese characters appear as boxes, install a Chinese font such as Noto Sans CJK SC or TC and restart Mercury. To find commands, search the command palette in Chinese or English. Type `/压缩` or `/壓縮` in the composer to find `/compress`, then select the command. Command names, API fields, file paths and your saved conversations stay unchanged. Model replies depend on the model. You can request a specific script in your message.
+Use your usual input method. While a candidate is being composed, Enter chooses the candidate and does not submit the message or a settings field, command, wake phrase, pet description or Quick Entry capture. If Chinese characters appear as boxes, install a Chinese font such as Noto Sans CJK SC or TC and restart Mercury. To find commands, search the command palette in Chinese or English. Type `/压缩` or `/壓縮` in the composer to find `/compress`, then select the command. Command names, API fields, file paths and your saved conversations stay unchanged. Model replies depend on the model. You can request a specific script in your message.
 
-The interface language does not select a model region or change where your messages go. Check your provider’s endpoint and region before sending. Some service errors, extension content and operating system dialogs may appear in their original language.
+The interface language does not select a model region or change where your messages go. Check your provider’s endpoint and region before sending. Some service errors, extension content and operating system dialogs may appear in their original language. The interface language applies to Desktop and the gateway CLI and terminal; the browser workspace and third-party plugin pages keep the language their page ships with.
 
 ## Connect a provider and send a message
 
@@ -196,7 +196,7 @@ In the palette, type **Routines** or **Star map** and press Enter to open that p
 
 When the terminal pane is open beside chat, click the pane you want to type in. A focused terminal also accepts text committed by an input method.
 
-To send a separate prompt while keeping an unfinished draft, open **Quick Entry**, choose **Current chat**, and send. The draft text and its attachments stay in the main composer.
+To send a separate prompt while keeping an unfinished draft, open **Quick Entry**, choose **Current chat**, and send. The draft text and its attachments stay in the main composer. Keys typed in Quick Entry stay in Quick Entry: its close chord dismisses it instead of closing a chat in the main window, and main-window shortcuts do not run behind it.
 
 Zoom in, Zoom out and Reset zoom change **Settings → Appearance → UI Scale** by one offered step and stop at both ends. On a keyboard where `+` shares the `=` key, Ctrl+Shift+= and Command+Shift+= also zoom in. These shortcuts keep working while the composer has focus.
 

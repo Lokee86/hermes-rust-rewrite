@@ -2,6 +2,20 @@ use super::*;
 use crate::interaction_tests::isolated_ui_test;
 use std::time::Instant;
 
+#[test]
+fn capture_blocks_wake_from_authorization_through_finalization() {
+    let mut state = State::default();
+    state.preferences.wake_word = true;
+    let now = Instant::now();
+    for phase in ["idle", "authorizing", "recording", "finishing"] {
+        state.authorizing = phase == "authorizing";
+        state.recording = phase == "recording";
+        state.finishing = phase == "finishing";
+        assert_eq!(state.capture_in_progress(), phase != "idle", "{phase}");
+        assert_eq!(state.wake_is_blocked(false, now), phase != "idle", "{phase}");
+    }
+}
+
 fn listening() -> Mercury {
     let (mut app, _) = Mercury::new();
     app.voice.preferences.wake_word = true;

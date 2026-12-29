@@ -276,8 +276,8 @@ pub(super) fn card<'a>(attempt: &'a Attempt, dark: bool) -> Element<'a, Message>
     }
     if attempt.phase != Phase::Failed {
         col = col.push(row![
-            text_input(tr("Paste the code the sign-in page shows"), &attempt.code).secure(true).on_input(move |value| Message::Account(Action::Code(run, Code(value))))
-                .on_submit(Message::Account(Action::Submit(run))).size(13).padding(6).width(Fill),
+            crate::wayland::ime_input(text_input(tr("Paste the code the sign-in page shows"), &attempt.code).secure(true).on_input(move |value| Message::Account(Action::Code(run, Code(value))))
+                .on_submit(Message::Account(Action::Submit(run))).size(13).padding(6).width(Fill)),
             button(text(tr("Submit code")).size(12)).padding([5, 12]).on_press(Message::Account(Action::Submit(run))),
         ].spacing(6).align_y(Alignment::Center));
     }

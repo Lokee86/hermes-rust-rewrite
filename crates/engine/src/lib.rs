@@ -73,6 +73,7 @@ pub mod shell;
 pub mod cron;
 pub mod checkpoint;
 mod provider;
+mod sse;
 mod prompt_snapshot;
 mod project_instructions;
 pub mod inference;

@@ -85,6 +85,13 @@ pub(super) fn dismissible_input<'a, M: Clone + 'a>(
     guarded(field, false, Some(dismiss))
 }
 
+/// Enter submits a plain text field only after an input method commits its candidate.
+pub(super) fn ime_input<'a, M: Clone + 'a>(
+    field: iced::widget::TextInput<'a, M>,
+) -> Element<'a, M> {
+    guarded(field, false, None)
+}
+
 fn guarded<'a, M: Clone + 'a>(
     field: impl Into<Element<'a, M>>,
     direct: bool,
@@ -496,5 +503,41 @@ mod tests {
                 .downcast_ref::<text_editor::State<PlainText>>()
                 .is_focused()
         );
+    }
+
+    #[tokio::test]
+    async fn text_field_submit_waits_for_the_ime_commit() {
+        use iced::advanced::{
+            clipboard, input_method::Event as Ime, renderer::Headless, widget::operation::focusable,
+        };
+        use iced::keyboard::{self, Key, key::{Named, NativeCode, Physical}};
+        use iced::widget::text_input;
+        use iced_runtime::{UserInterface, user_interface::Cache};
+
+        #[derive(Clone, Debug)]
+        enum Message { Text(String), Submit }
+        let mut renderer = Renderer::new(iced::Font::default(), iced::Pixels(14.0), Some("tiny-skia")).await.unwrap();
+        let field = ime_input(
+            text_input("", "").id("field").on_input(Message::Text).on_submit(Message::Submit),
+        );
+        let mut ui = UserInterface::build(field, Size::new(300.0, 40.0), Cache::new(), &mut renderer);
+        ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new("field")));
+        let enter = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+            physical_key: Physical::Unidentified(NativeCode::Unidentified),
+            location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(),
+            text: None, repeat: false,
+        });
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[Event::InputMethod(Ime::Preedit("zhong".into(), Some(0..5))), enter.clone()],
+            mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages,
+        );
+        assert!(messages.is_empty(), "preedit Enter stays with the IME: {messages:?}");
+        let _ = ui.update(
+            &[Event::InputMethod(Ime::Commit("中".into())), enter],
+            mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages,
+        );
+        assert!(matches!(messages.as_slice(), [Message::Text(value), Message::Submit] if value == "中"), "{messages:?}");
     }
 }

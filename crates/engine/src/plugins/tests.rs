@@ -506,6 +506,31 @@ async fn a_python_plugin_runs_in_the_built_in_python_with_its_hooks() {
 }
 
 #[tokio::test]
+async fn prompt_hooks_discover_only_subscribers_and_pass_the_chat_context() {
+    let root = tempfile::tempdir().unwrap();
+    shout_plugin(root.path(), r#"
+def register(ctx):
+    def before(text, session_id, **kwargs):
+        return {"session_id": session_id, "reason": text}
+    ctx.register_hook("pre_prompt_submit", before)
+"#);
+    let runtime = PluginRuntime::for_profile(root.path().into(), "default".into(), None);
+    let context = runtime.hook_context("chat-7", root.path(), "child");
+    assert_eq!(context, serde_json::json!({
+        "session_id": "chat-7", "session_key": "agent:main:local:dm:chat-7",
+        "cwd": root.path(), "platform": "delegate"
+    }));
+    let subscribers = runtime.hook_plugins("pre_prompt_submit").await;
+    assert_eq!(subscribers.len(), 1);
+    assert!(runtime.hook_plugins("on_turn_complete").await.is_empty());
+    let results = subscribers[0].invoke_hook(
+        "pre_prompt_submit", serde_json::json!({"text": "hello", "session_id": "chat-7"}), context,
+    ).await.unwrap();
+    assert_eq!(results, vec![serde_json::json!({"session_id": "chat-7", "reason": "hello"})]);
+    runtime.unload().await;
+}
+
+#[tokio::test]
 async fn plugin_hooks_share_the_chat_binding_and_confirm_protected_tools_once() {
     use axum::{Json, Router, routing::post};
     use serde_json::json;
@@ -704,7 +729,7 @@ async fn a_python_plugin_that_needs_an_unavailable_interface_reports_why() {
     let inventory = runtime.inventory().await;
     let issue = inventory[0].issue.clone().unwrap_or_default();
     assert!(issue.contains("agent.browser"), "names the module the package needs: {issue}");
-    assert!(issue.contains("hermes.plugin.sdk 1"), "names the contract and its version: {issue}");
+    assert!(issue.contains("hermes.plugin.sdk 2"), "names the contract and its version: {issue}");
     assert!(issue.contains("browser_provider"), "names the class it declared unsupported: {issue}");
     assert!(issue.contains("Stock modules available here"), "lists what the host does provide: {issue}");
     runtime.close().await.unwrap();

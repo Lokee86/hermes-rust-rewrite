@@ -6,7 +6,9 @@ mod batch;
 pub(crate) use background::Submitter;
 pub(super) use batch::Claim;
 mod recovery;
+mod prompt_hooks;
 mod receipt;
+pub(crate) use prompt_hooks::RoutedSubmissions;
 pub(super) use receipt::Receipt;
 use group::GroupMember;
 use crate::peer_routes::{
@@ -169,6 +171,7 @@ impl Receipt {
         // `replacement` is the durable marker for that: `priority` is only the scheduling hint and
         // parking clears it, so a resumed replacement still replays under its own identity.
         text_matches && attachments_match && self.unattended == candidate.unattended
+            && self.routing.as_ref().map(|r| &r.from_session_id) == candidate.routing.as_ref().map(|r| &r.from_session_id)
             && self.replacement == candidate.replacement
     }
 
@@ -211,35 +214,23 @@ impl Receipt {
         self.attachments.clear();
         Ok(())
     }
-
     pub(super) fn value(&self, profile: &str, sid: &str, authority_epoch: u64, include_result: bool) -> Value {
-        // The claim remains attributable to its original owner after recovery.
-        // Earlier Rust records used epoch 1 and did not serialize it.
         let epoch = self.owner_epoch.or((self.generation > 0).then_some(1)).unwrap_or(authority_epoch);
         let mut result = json!({"admission_id":self.id,"ref":{"profile_id":profile,"session_id":sid},
             "sequence":self.sequence,"status":self.status,"outcome":self.outcome,
             "authority_epoch":epoch,"execution_generation":self.generation,"route_generation":self.route_generation});
-        if let Some(occurrence) = &self.loop_occurrence {
-            result["loop_occurrence"] = json!(occurrence);
-        }
-        if let Some(group) = &self.group {
-            group.attribute(&mut result);
-        }
+        if let Some(occurrence) = &self.loop_occurrence { result["loop_occurrence"] = json!(occurrence); }
+        if let Some(group) = &self.group { group.attribute(&mut result); }
+        if let Some(routing) = &self.routing { prompt_hooks::attach_routing(&mut result, sid, routing); }
         if include_result {
             result["result"] = json!(self.result);
-            if let Some(delivery) = self.python_delivery {
-                result["memory_delivery"] = json!(delivery);
-            }
+            if let Some(delivery) = self.python_delivery { result["memory_delivery"] = json!(delivery); }
         }
         result
     }
-
     pub(super) fn peer_value(&self, profile: &str, sid: &str, authority_epoch: u64) -> Value {
         let mut receipt = self.value(profile, sid, authority_epoch, true);
-        if let Some(peer) = &self.peer_admission {
-            receipt["peer"] = json!(peer.identity);
-            receipt["request_id"] = json!(peer.request_id);
-        }
+        if let Some(peer) = &self.peer_admission { receipt["peer"] = json!(peer.identity); receipt["request_id"] = json!(peer.request_id); }
         receipt
     }
 }
@@ -421,6 +412,7 @@ impl Authority {
                 actor: Some(EffectActor::producer("legacy-queue")),
                 workspace: settings.cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned()),
                 session_workspace: session_workspace(settings.cwd.as_deref(), dir),
+                routing: None,
             });
         }
         Ok(())
@@ -830,7 +822,7 @@ impl Shared {
     ) -> RpcResult {
         required_string(params, "submission_id")?;
         reject_options(params, &["client_mcp"])?;
-        self.submit_chat(params, None, login, None).await
+        Box::pin(self.submit_chat(params, None, login, None)).await
     }
 
     pub(super) async fn submit_chat(
@@ -959,6 +951,15 @@ impl Shared {
             })
         } else { None };
         let expected_route_generation = peer.and_then(Peer::native_route_generation).or(expected_route_generation);
+        let input = member.zip(input.as_deref()).map_or(input.clone(), |(actor, id)| {
+            Some(format!("teams:{}:{id}", actor.member()))
+        });
+        let pre = Box::pin(self.run_pre_prompt_submit(
+                session, peer, &text, &mut attachments, input.as_deref(),
+                queue, interrupt.priority(), local_native, fence, expected_route_generation, params,
+            ))
+            .await?;
+        let session = pre.session;
         let origin = if let Some(actor) = member {
             let login = login.ok_or_else(teams::denied)?;
             let summary = lock(&session.summary).clone();
@@ -972,13 +973,11 @@ impl Shared {
         };
         // Check the stop after capturing the member revision that publication fences.
         interrupt.authorize(self, peer, params)?;
-        let input = member.zip(input.as_deref()).map_or(input.clone(), |(actor, id)| {
-            Some(format!("teams:{}:{id}", actor.member()))
-        });
         let receipt = self
-            .admit(session, text, attachments, input, queue, &interrupt, origin, fence)
+            .admit(session, text, attachments, input, queue, &interrupt, origin, pre.fence, pre.routing)
             .await?;
-        if canonical { Ok(receipt) } else { Ok(json!({"status":"streaming","admission_id":receipt["admission_id"]})) }
+        self.record_routed_submission(pre.pending).await;
+        recovery::finish_submit_reply(canonical, receipt)
     }
 
     pub(super) async fn submit_peer(self: &Arc<Self>, params: &Value, grant: &PeerRouteGrant) -> RpcResult {
@@ -1006,13 +1005,13 @@ impl Shared {
             admission: PeerAdmission { identity: grant.identity.clone(), request_id: request_id.into() },
             grant: grant.clone(),
         };
-        self.admit(session, text.into(), Vec::new(), None, true, &Default::default(), origin, None).await
+        self.admit(session, text.into(), Vec::new(), None, true, &Default::default(), origin, None, None).await
     }
 
     pub(super) async fn submit_loop(
         self: &Arc<Self>, session: Arc<LiveSession>, occurrence: LoopOccurrence,
     ) -> RpcResult {
-        self.admit(session, String::new(), Vec::new(), None, true, &Default::default(), AdmissionOrigin::Loop(occurrence), None).await
+        self.admit(session, String::new(), Vec::new(), None, true, &Default::default(), AdmissionOrigin::Loop(occurrence), None, None).await
     }
 
     pub(super) async fn submit_channel(
@@ -1022,7 +1021,7 @@ impl Shared {
         if (text.trim().is_empty() && attachments.is_empty()) || text.len() > MAX_PROMPT_BYTES {
             return Err(RpcError::invalid("Invalid channel input"));
         }
-        self.admit(session, text, attachments, Some(id), true, &Default::default(), AdmissionOrigin::Channel, None).await
+        self.admit(session, text, attachments, Some(id), true, &Default::default(), AdmissionOrigin::Channel, None, None).await
     }
 
     pub(super) fn start_channel_turn(
@@ -1068,7 +1067,7 @@ impl Shared {
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
             return Err(RpcError::invalid("Invalid Telegram submission"));
         }
-        self.admit(session, text, Vec::new(), Some(submission_id), true, &Default::default(), AdmissionOrigin::Telegram, None).await
+        self.admit(session, text, Vec::new(), Some(submission_id), true, &Default::default(), AdmissionOrigin::Telegram, None, None).await
     }
 
     pub(super) fn start_telegram_turn(self: &Arc<Self>, session: Arc<LiveSession>) -> Result<()> {
@@ -1144,6 +1143,7 @@ impl Shared {
             workspace,
             submitter: None,
             session_workspace: false,
+            routing: None,
         });
         authority.persist(&session.writer, Some(&history))?;
         engine.accept_committed_history(history.clone());
@@ -1180,7 +1180,8 @@ impl Shared {
         Ok(RosterGuards { _bots: bots, _group: group })
     }
 
-    async fn admit(self: &Arc<Self>, session: Arc<LiveSession>, text:String, attachments:Vec<Attachment>, input:Option<String>, queue: bool, interrupt: &super::turn_control::Interrupting, origin: AdmissionOrigin<'_>, fence: Option<SubmissionFence>) -> RpcResult {
+    #[allow(clippy::too_many_arguments)]
+    async fn admit(self: &Arc<Self>, session: Arc<LiveSession>, text:String, attachments:Vec<Attachment>, input:Option<String>, queue: bool, interrupt: &super::turn_control::Interrupting, origin: AdmissionOrigin<'_>, fence: Option<SubmissionFence>, routing: Option<receipt::RouteMetadata>) -> RpcResult {
         let channel = matches!(origin, AdmissionOrigin::Channel);
         let telegram = matches!(origin, AdmissionOrigin::Telegram);
         let (session_is_channel, session_is_telegram) = {
@@ -1282,6 +1283,7 @@ impl Shared {
             workspace: None,
             submitter: origin.submitter(),
             session_workspace: false,
+            routing,
         };
         let started = {
             let _admissions = lock(&self.admissions);
@@ -1338,14 +1340,7 @@ impl Shared {
             }
             self.require_admission()?;
             interrupt.check_controller(&view, &origin.actor())?;
-            if let Some(fence) = &fence {
-                if fence.instance != self.instance_id {
-                    return Err(RpcError::fenced("owner_changed", "The gateway restarted; reconnect before sending", &view));
-                }
-                if fence.revision != view.revision || fence.generation != view.generation {
-                    return Err(RpcError::fenced("revision_conflict", "Session settings changed; reconnect before sending", &view));
-                }
-            }
+            if let Some(fence) = &fence { fence.check(self, &view)?; }
             if let Some(occurrence) = &candidate.loop_occurrence {
                 if let Some(existing) = view.authority.receipts.iter()
                     .find(|receipt| receipt.loop_occurrence.as_ref() == Some(occurrence))
@@ -1462,9 +1457,9 @@ impl Shared {
                 candidate = next.receipts.iter().find(|receipt| receipt.id == candidate.id)
                     .expect("candidate remains after queue settlement").clone();
             }
-            self.publish_member_turn(candidate.member_turn.as_ref(), || next.persist(&session.writer, None))
-                .map_err(|_| teams::denied())?
-                .map_err(RpcError::internal)?;
+            let persisted = self.publish_member_turn(candidate.member_turn.as_ref(), || next.persist(&session.writer, None))
+                .map_err(|_| teams::denied())?;
+            self.readiness.admission_result(&sid, persisted)?;
             view.authority = next;
             view.revision += 1;
             self.skill_curator.note_activity();

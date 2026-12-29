@@ -223,7 +223,7 @@ impl Shared {
         let receipt = self
             .admit(session, text, Vec::new(), Some(input_id), true, &Default::default(), AdmissionOrigin::Background {
                 inbound: false, unattended: false, scheduled_route: None, submitter, client: Some(peer),
-            }, None)
+            }, None, None)
             .await?;
         let mut result = if peer.canonical {
             receipt
@@ -248,7 +248,7 @@ impl Shared {
         let origin = AdmissionOrigin::Background {
             inbound: true, unattended, scheduled_route: None, submitter: None, client: Some(peer),
         };
-        self.admit(session, text, attachments, Some(submission_id), true, &Default::default(), origin, None).await
+        self.admit(session, text, attachments, Some(submission_id), true, &Default::default(), origin, None, None).await
     }
 
     pub(crate) async fn submit_background_attachments(
@@ -261,7 +261,7 @@ impl Shared {
             return Err(RpcError::invalid("Invalid background submission"));
         }
         let origin = AdmissionOrigin::Background { inbound: false, unattended, scheduled_route, submitter, client: None };
-        self.admit(session, text, attachments, Some(submission_id), true, &Default::default(), origin, None).await
+        self.admit(session, text, attachments, Some(submission_id), true, &Default::default(), origin, None, None).await
     }
 
     /// Whether a submission's trusted submitter still holds this conversation.
@@ -292,5 +292,447 @@ impl Shared {
             view.revision += 1;
         }
         Ok(())
+    }
+}
+
+pub(super) struct PrePromptOutcome {
+    pub(super) session: Arc<LiveSession>,
+    pub(super) routing: Option<receipt::RouteMetadata>,
+    pub(super) pending: Option<prompt_hooks::PendingRoutedSubmission>,
+    pub(super) fence: Option<SubmissionFence>,
+}
+
+pub(super) fn finish_submit_reply(canonical: bool, receipt: Value) -> RpcResult {
+    if canonical {
+        Ok(receipt)
+    } else {
+        Ok(json!({"status": "streaming", "admission_id": receipt["admission_id"]}))
+    }
+}
+
+fn is_routable_settings(settings: &Settings) -> bool {
+    settings.channel_route.is_none() && !settings.is_telegram_session()
+}
+
+fn hook_scope_label(settings: &Settings) -> &'static str {
+    if settings.channel_route.is_some() {
+        "channel"
+    } else if settings.source == "scheduled" {
+        "scheduled"
+    } else {
+        "local"
+    }
+}
+
+fn copy_attachments(
+    origin: &LiveSession,
+    target: &LiveSession,
+    attachments: &mut [Attachment],
+    local_native: bool,
+) -> Result<(), RpcError> {
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    let staged_keys: Vec<(String, Attachment)> = {
+        let view = lock(&origin.view);
+        view.authority
+            .staged
+            .iter()
+            .filter(|(_, item)| attachments.contains(item))
+            .map(|(key, item)| (key.clone(), item.clone()))
+            .collect()
+    };
+    let mut copied = Vec::with_capacity(attachments.len());
+    for file in attachments.iter() {
+        let bytes = file
+            .data(&origin.dir)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+        let captured = Attachment::capture_bytes(&target.dir, file.name.clone(), &bytes)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+        copied.push(captured);
+    }
+    if !local_native {
+        let mut target_view = lock(&target.view);
+        for (key, orig_item) in staged_keys {
+            if let Some(idx) = attachments.iter().position(|item| item == &orig_item) {
+                target_view.authority.staged.insert(key, copied[idx].clone());
+            }
+        }
+    }
+    for (slot, captured) in attachments.iter_mut().zip(copied) {
+        *slot = captured;
+    }
+    Ok(())
+}
+
+impl SubmissionFence {
+    pub(super) fn check(&self, owner: &Shared, view: &View) -> Result<(), RpcError> {
+        if self.instance != owner.instance_id {
+            return Err(RpcError::fenced("owner_changed", "The gateway restarted; reconnect before sending", view));
+        }
+        if self.revision != view.revision || self.generation != view.generation {
+            return Err(RpcError::fenced("revision_conflict", "Session settings changed; reconnect before sending", view));
+        }
+        Ok(())
+    }
+}
+
+impl Shared {
+    async fn runtime_for_summary(
+        &self,
+        summary: &SessionSummary,
+    ) -> Option<Arc<mercury_engine::plugins::PluginRuntime>> {
+        let profile = match summary.bot.as_deref() {
+            Some(name) if !name.starts_with("group:") => self.library.bot_session_profile(name).ok()?,
+            _ => self.library.root().to_owned(),
+        };
+        Some(self.plugin_runtime(&profile).await)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_pre_prompt_submit(
+        self: &Arc<Self>,
+        origin: Arc<LiveSession>,
+        peer: Option<&Peer>,
+        text: &str,
+        attachments: &mut [Attachment],
+        input: Option<&str>,
+        queue: bool,
+        interrupting: bool,
+        local_native: bool,
+        fence: Option<SubmissionFence>,
+        route_generation: Option<u64>,
+        params: &Value,
+    ) -> Result<PrePromptOutcome, RpcError> {
+        let keep = |session, fence| Ok(PrePromptOutcome { session, routing: None, pending: None, fence });
+        let origin_summary = lock(&origin.summary).clone();
+        let origin_sid = origin_summary.id.clone();
+        if let Some(sub_id) = input {
+            let cached = self.routed_submissions.lock().await.get(&origin_sid, sub_id);
+            if let Some((target_sid, metadata)) = cached {
+                let (session, routing, pending) = self
+                    .replay_redirected(origin, peer, target_sid, metadata, attachments, local_native)
+                    .await?;
+                return Ok(PrePromptOutcome { session, routing, pending, fence: None });
+            }
+        }
+        let skip = params["skip_routing"].as_bool().unwrap_or(false);
+        if skip || queue || interrupting || text.is_empty() {
+            return keep(origin, fence);
+        }
+        let (routable_origin, scope_label, cwd) = {
+            let settings = lock(&origin.settings);
+            (is_routable_settings(&settings), hook_scope_label(&settings), settings.cwd.clone())
+        };
+        // Existing receipts must go through normal replay, even if a plugin was enabled later.
+        let known = input.is_some_and(|id| lock(&origin.view).authority.receipts.iter()
+            .any(|r| r.peer_admission.is_none() && r.input_id.as_deref() == Some(id)));
+        if !routable_origin || known {
+            return keep(origin, fence);
+        }
+        let Some(runtime) = self.runtime_for_summary(&origin_summary).await else {
+            return keep(origin, fence);
+        };
+        let plugins = runtime.hook_plugins("pre_prompt_submit").await;
+        if plugins.is_empty() {
+            return keep(origin, fence);
+        }
+        // The sender's fence applies to the original chat, not the plugin's destination.
+        let check_origin = || {
+            let view = lock(&origin.view);
+            if let Some(fence) = &fence { fence.check(self, &view)?; }
+            if !view.authority.route.is_native()
+                || view.authority.route.generation != route_generation.unwrap_or_else(initial_route_generation)
+            {
+                return Err(stale_route(&view));
+            }
+            Ok(())
+        };
+        check_origin()?;
+        let kwargs = self.pre_prompt_kwargs(&origin, &origin_summary, peer, text, !attachments.is_empty());
+        let workspace = cwd.unwrap_or_else(|| origin.dir.join("workspace"));
+        let context = runtime.hook_context(&origin_sid, &workspace, scope_label);
+        let config = lock(&origin.config).clone();
+        let action = Self::eval_pre_prompt_plugins(&plugins, config, kwargs, context).await;
+        check_origin()?;
+        let (session, routing, pending) = Box::pin(
+            self.apply_hook_action(origin, &origin_summary, peer, attachments, input, local_native, action),
+        )
+        .await?;
+        let next_fence = if routing.is_some() { None } else { fence };
+        Ok(PrePromptOutcome { session, routing, pending, fence: next_fence })
+    }
+
+    fn pre_prompt_kwargs(
+        &self,
+        origin: &LiveSession,
+        origin_summary: &SessionSummary,
+        peer: Option<&Peer>,
+        text: &str,
+        has_attachments: bool,
+    ) -> Value {
+        let turn_count = lock(&origin.view).history.turns.len();
+        let candidates = self.hook_candidate_sessions(origin_summary, peer, has_attachments);
+        json!({
+            "session_id": origin_summary.id,
+            "session_title": origin_summary.title,
+            "text": text,
+            "has_attachments": has_attachments,
+            "project_id": origin_summary.project_id,
+            "turn_count": turn_count,
+            "candidate_sessions": candidates,
+        })
+    }
+
+    fn hook_candidate_sessions(
+        &self,
+        origin_summary: &SessionSummary,
+        peer: Option<&Peer>,
+        has_attachments: bool,
+    ) -> Vec<Value> {
+        let Ok(rows) = self.library.sessions(origin_summary.project_id.as_deref()) else {
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter(|row| row.id != origin_summary.id && !row.archived && prompt_hooks::same_scope(origin_summary, row))
+            .filter(|row| peer.and_then(Peer::grant).is_none_or(|g| g.sessions.contains(&row.id)))
+            .filter(|row| self.member_can_use_target(peer, row, has_attachments))
+            .take(prompt_hooks::MAX_CANDIDATE_SESSIONS)
+            .map(prompt_hooks::candidate_entry)
+            .collect()
+    }
+
+    async fn eval_pre_prompt_plugins(
+        plugins: &[mercury_engine::plugins::PythonPlugin],
+        config: Config,
+        kwargs: Value,
+        context: Value,
+    ) -> prompt_hooks::HookAction {
+        for plugin in plugins {
+            let scoped = plugin.for_chat(config.clone());
+            let call = scoped.invoke_hook("pre_prompt_submit", kwargs.clone(), context.clone());
+            match tokio::time::timeout(prompt_hooks::HOOK_TIMEOUT, call).await {
+                Ok(Ok(results)) => {
+                    let action = prompt_hooks::parse_hook_results(results);
+                    if action != prompt_hooks::HookAction::Continue {
+                        return action;
+                    }
+                }
+                Ok(Err(error)) => eprintln!("pre_prompt_submit hook failed ({error:#})"),
+                Err(_) => eprintln!("pre_prompt_submit hook timed out"),
+            }
+        }
+        prompt_hooks::HookAction::Continue
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_hook_action(
+        self: &Arc<Self>,
+        origin: Arc<LiveSession>,
+        origin_summary: &SessionSummary,
+        peer: Option<&Peer>,
+        attachments: &mut [Attachment],
+        input: Option<&str>,
+        local_native: bool,
+        action: prompt_hooks::HookAction,
+    ) -> Result<(Arc<LiveSession>, Option<receipt::RouteMetadata>, Option<prompt_hooks::PendingRoutedSubmission>), RpcError> {
+        let redirected = match action {
+            prompt_hooks::HookAction::Continue => return Ok((origin, None, None)),
+            prompt_hooks::HookAction::Block(message) => return Err(RpcError::invalid(message)),
+            prompt_hooks::HookAction::Redirect { session_id, reason } => {
+                if session_id == origin_summary.id {
+                    return Ok((origin, None, None));
+                }
+                self.authorize_redirect_target(origin_summary, peer, !attachments.is_empty(), session_id, reason).await
+            }
+            prompt_hooks::HookAction::CreateSession { title, reason } => {
+                self.create_redirect_session(&origin, origin_summary, peer, title, reason).await
+            }
+        };
+        let Some((target, target_sid, metadata)) = redirected else {
+            return Ok((origin, None, None));
+        };
+        copy_attachments(&origin, &target, attachments, local_native)?;
+        if let Some(peer) = peer {
+            peer.subscribe(&target, &target_sid);
+        }
+        let pending = input.map(|sub_id| prompt_hooks::PendingRoutedSubmission {
+            origin_sid: origin_summary.id.clone(),
+            submission_id: sub_id.to_owned(),
+            target_sid,
+            metadata: metadata.clone(),
+        });
+        Ok((target, Some(metadata), pending))
+    }
+
+    async fn replay_redirected(
+        self: &Arc<Self>,
+        origin: Arc<LiveSession>,
+        peer: Option<&Peer>,
+        target_sid: String,
+        metadata: receipt::RouteMetadata,
+        attachments: &mut [Attachment],
+        local_native: bool,
+    ) -> Result<(Arc<LiveSession>, Option<receipt::RouteMetadata>, Option<prompt_hooks::PendingRoutedSubmission>), RpcError> {
+        let source = lock(&origin.summary).clone();
+        let (target, target_sid, metadata) = self.authorize_redirect_target(
+            &source, peer, !attachments.is_empty(), target_sid, metadata.reason,
+        ).await.ok_or_else(|| RpcError::new(4403, "permission_denied", "Redirected session is no longer permitted"))?;
+        copy_attachments(&origin, &target, attachments, local_native)?;
+        if let Some(peer) = peer {
+            peer.subscribe(&target, &target_sid);
+        }
+        Ok((target, Some(metadata), None))
+    }
+
+    async fn authorize_redirect_target(
+        self: &Arc<Self>,
+        origin_summary: &SessionSummary,
+        peer: Option<&Peer>,
+        has_attachments: bool,
+        target_sid: String,
+        reason: Option<String>,
+    ) -> Option<(Arc<LiveSession>, String, receipt::RouteMetadata)> {
+        if peer.and_then(Peer::grant).is_some_and(|g| !g.sessions.contains(&target_sid)) {
+            return None;
+        }
+        let target_summary = self.library.session(&target_sid).ok()?;
+        if target_summary.archived || !prompt_hooks::same_scope(origin_summary, &target_summary) {
+            return None;
+        }
+        if !self.member_can_use_target(peer, &target_summary, has_attachments) {
+            return None;
+        }
+        let session = self.session(&target_sid).await.ok()?;
+        if !is_routable_settings(&lock(&session.settings)) {
+            return None;
+        }
+        let metadata = receipt::RouteMetadata { from_session_id: origin_summary.id.clone(), reason };
+        Some((session, target_sid, metadata))
+    }
+
+    async fn create_redirect_session(
+        self: &Arc<Self>,
+        origin: &LiveSession,
+        origin_summary: &SessionSummary,
+        peer: Option<&Peer>,
+        title: String,
+        reason: Option<String>,
+    ) -> Option<(Arc<LiveSession>, String, receipt::RouteMetadata)> {
+        if peer.is_some_and(Peer::scoped) || origin_summary.bot.is_some() {
+            return None;
+        }
+        if !Self::has_session_capacity(&mut *self.sessions.lock().await) {
+            return None;
+        }
+        let project = origin_summary.project_id.as_deref();
+        let origin_settings = lock(&origin.settings).clone();
+        let member = peer.and_then(|p| p.member);
+        let summary = self.member_create_publication(member, project, || {
+            self.library
+                .create_client_session(project, &title, None, false, |created, _| {
+                    let settings = Settings {
+                        source: origin_settings.source.clone(),
+                        channel_route: None,
+                        model: origin_settings.model.clone(),
+                        model_endpoint: origin_settings.model_endpoint.clone(),
+                        cwd: origin_settings.cwd.clone(),
+                        cwd_explicit: origin_settings.cwd_explicit,
+                        cols: None,
+                        creation_key: None,
+                        creation_fingerprint: None,
+                        creation_model: None,
+                        metadata_revision: 0,
+                        execution_generation: 0,
+                        generation_options: origin_settings.generation_options.clone(),
+                        memory_binding: origin_settings.memory_binding.clone(),
+                        governed_memory: None,
+                        shell_policy: origin_settings.shell_policy.clone(),
+                    };
+                    settings.save(&created.directory)
+                })
+                .map_err(RpcError::internal)
+        }).ok()?;
+        let session = self.session(&summary.id).await.ok()?;
+        let metadata = receipt::RouteMetadata { from_session_id: origin_summary.id.clone(), reason };
+        Some((session, summary.id, metadata))
+    }
+
+    pub(super) async fn record_routed_submission(&self, pending: Option<prompt_hooks::PendingRoutedSubmission>) {
+        if let Some(entry) = pending {
+            self.routed_submissions
+                .lock()
+                .await
+                .insert(entry.origin_sid, entry.submission_id, entry.target_sid, entry.metadata);
+        }
+    }
+
+    pub(crate) fn notify_turn_complete(
+        self: &Arc<Self>,
+        session: &Arc<LiveSession>,
+        status: &str,
+        prompt: &str,
+        reply: &str,
+    ) {
+        if status != "complete" {
+            return;
+        }
+        let shared = self.clone();
+        let session = session.clone();
+        let prompt = prompt.to_owned();
+        let reply = reply.to_owned();
+        self.gateway_tasks.spawn(async move {
+            let summary = lock(&session.summary).clone();
+            let (routable, scope_label, cwd, turn_count) = {
+                let settings = lock(&session.settings);
+                let turns = lock(&session.view).history.turns.len();
+                (is_routable_settings(&settings), hook_scope_label(&settings), settings.cwd.clone(), turns)
+            };
+            if !routable {
+                return;
+            }
+            let Some(runtime) = shared.runtime_for_summary(&summary).await else {
+                return;
+            };
+            let plugins = runtime.hook_plugins("on_turn_complete").await;
+            if plugins.is_empty() {
+                return;
+            }
+            let kwargs = json!({
+                "session_id": summary.id,
+                "title": summary.title,
+                "prompt": prompt,
+                "reply_preview": prompt_hooks::preview_text(&reply),
+                "project_id": summary.project_id,
+                "turn_count": turn_count,
+            });
+            let workspace = cwd.unwrap_or_else(|| session.dir.join("workspace"));
+            let context = runtime.hook_context(&summary.id, &workspace, scope_label);
+            let config = lock(&session.config).clone();
+            for plugin in plugins {
+                let scoped = plugin.for_chat(config.clone());
+                let call = scoped.invoke_hook("on_turn_complete", kwargs.clone(), context.clone());
+                if let Err(error) = tokio::time::timeout(prompt_hooks::HOOK_TIMEOUT, call).await {
+                    eprintln!("on_turn_complete hook timed out ({error})");
+                }
+            }
+        });
+    }
+
+    fn member_can_use_target(
+        &self,
+        peer: Option<&Peer>,
+        target_summary: &SessionSummary,
+        has_attachments: bool,
+    ) -> bool {
+        let Some(actor) = peer.and_then(|p| p.member) else {
+            return true;
+        };
+        let actions: &[&str] = if has_attachments {
+            &["use_session", "attach_files"]
+        } else {
+            &["use_session"]
+        };
+        self.authorize_member_session(&actor, target_summary, actions).is_ok()
     }
 }

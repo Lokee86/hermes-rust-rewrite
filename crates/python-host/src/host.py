@@ -131,6 +131,7 @@ def dumps(value):
 
 
 _TOOL_HOOKS = {"pre_tool_call", "transform_tool_result", "post_tool_call"}
+_PROMPT_HOOKS = {"pre_prompt_submit", "on_turn_complete"}
 _LIFECYCLE_HOOKS = {"on_session_end", "on_session_delete"}
 _MEMORY_METHODS = {
     "on_turn_start", "system_prompt_block", "prefetch", "recall_status", "get_tool_schemas",
@@ -143,14 +144,14 @@ _BUILTIN_REFERENCES = {"diff", "staged", "file", "folder", "git", "url", "skill"
 # the same rows; a row changes here only together with a version bump there.
 _SDK_CONTRACT = {
     "contract": "hermes.plugin.sdk",
-    "version": 1,
+    "version": 2,
     "classes": [
         {"class": "tool", "status": "supported", "activation": "now",
          "note": "register_tool: callable as soon as the activation is current; a chat that already saved its tool list offers it after its next prompt snapshot."},
         {"class": "command", "status": "supported", "activation": "now",
          "note": "register_command: a slash command resolved against the current activation."},
         {"class": "hook", "status": "supported", "activation": "now",
-         "note": "register_hook: pre_tool_call, transform_tool_result, post_tool_call, on_session_end and on_session_delete."},
+         "note": "register_hook: pre_tool_call, transform_tool_result, post_tool_call, pre_prompt_submit, on_turn_complete, on_session_end and on_session_delete."},
         {"class": "system_prompt_section", "status": "supported", "activation": "next_session",
          "note": "register_system_prompt_section: pinned into a chat's prompt at its next prompt snapshot, not the next turn."},
         {"class": "context_reference", "status": "supported", "activation": "next_session",
@@ -410,7 +411,7 @@ class PluginHost(RegistrationBoundary):
         return self._track(ContributionKind.COMMAND, name, remove)
 
     def register_hook(self, hook_name, callback, hold_stream=False):
-        if hook_name not in _TOOL_HOOKS | _LIFECYCLE_HOOKS:
+        if hook_name not in _TOOL_HOOKS | _LIFECYCLE_HOOKS | _PROMPT_HOOKS:
             self._unsupported.add(f"hook:{hook_name}")
             return None
         if not callable(callback):

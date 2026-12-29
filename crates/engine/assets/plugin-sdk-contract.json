@@ -1,6 +1,6 @@
 {
   "contract": "hermes.plugin.sdk",
-  "version": 1,
+  "version": 2,
   "classes": [
     {
       "class": "tool",
@@ -18,7 +18,7 @@
       "class": "hook",
       "status": "supported",
       "activation": "now",
-      "note": "register_hook: pre_tool_call, transform_tool_result, post_tool_call, on_session_end and on_session_delete."
+      "note": "register_hook: pre_tool_call, transform_tool_result, post_tool_call, pre_prompt_submit, on_turn_complete, on_session_end and on_session_delete."
     },
     {
       "class": "system_prompt_section",

@@ -18,7 +18,7 @@ const LABS: [(&str, &str, &str); 4] = [
 
 fn labs_reason(platform: &str) -> String {
     format!(
-        "{platform} is an upstream Labs integration that Mercury does not support. It stays inactive."
+        "{platform} is an upstream Labs integration that Mercury does not support. Nothing is restored, enabled or reauthorized for it; it stays inactive."
     )
 }
 
@@ -74,14 +74,28 @@ fn setting<'a>(block: &'a Yaml, field: &str) -> Option<&'a Yaml> {
     block.get(field).or_else(|| block["extra"].get(field))
 }
 
+// An allowlist describes membership. Order and repeated IDs do not change who can send.
+fn same_setting(field: &str, left: &Yaml, right: &Yaml) -> bool {
+    use std::collections::HashSet;
+    match (field, left, right) {
+        ("allowed_users" | "group_allowed_users", Yaml::Sequence(a), Yaml::Sequence(b)) => {
+            a.iter().collect::<HashSet<_>>() == b.iter().collect::<HashSet<_>>()
+        }
+        _ => left == right,
+    }
+}
+
 // Compare only settings for this package. Name disagreements without copying their values.
 fn routing_warning(label: &str, blocks: &[&Yaml]) -> String {
     let mut differing = vec![];
-    for field in ["account_id", "app_id", "domain", "home_channel"] {
+    for field in [
+        "account_id", "app_id", "domain", "home_channel",
+        "dm_policy", "group_policy", "allowed_users", "group_allowed_users",
+    ] {
         let mut values = blocks.iter()
             .filter_map(|block| setting(block, field))
             .filter(|value| !value.is_null() && !value.as_str().is_some_and(|s| s.trim().is_empty()));
-        if let Some(first) = values.next() && values.any(|value| value != first) {
+        if let Some(first) = values.next() && values.any(|value| !same_setting(field, first, value)) {
             differing.push(field);
         }
     }
@@ -112,7 +126,7 @@ pub(super) fn items(
             (
                 Disposition::SignIn,
                 format!(
-                    "{label} stays inactive. Review the {key} package and its binding before reauthorizing in this profile. No value transfers."
+                    "{label} stays inactive. Nothing is restored or enabled here. Review the {key} package and its binding in the destination profile, and reauthorize only when a compatible transport is available. No value transfers."
                 ),
             )
         } else {
@@ -221,7 +235,7 @@ pub(super) fn items(
         let action = if catalog {
             let routing = routing_warning(label, &blocks);
             format!(
-                "{label} stays inactive. Review the {key} catalog package and confirm the account and routing before reauthorizing in this profile. Mercury has no live adapter for it.{routing}"
+                "{label} stays inactive. Nothing is restored or enabled here. Review the {key} catalog package and confirm the account and routing in the destination profile, and reauthorize only when a compatible transport is available. Mercury has no live adapter for it.{routing}"
             )
         } else {
             labs_reason(label)
@@ -264,23 +278,35 @@ impl MessagingPackageStatus {
 
     /// This can hash the installed checkout. Call from a worker when rendering a UI.
     pub fn inspect(root: &Path, id: &str) -> Option<Self> {
+        Self::inspect_with_version(root, id).map(|(status, _)| status)
+    }
+
+    /// Return the enabled version from the same index snapshot used for verification.
+    pub fn inspect_with_version(root: &Path, id: &str) -> Option<(Self, Option<String>)> {
         let key = Self::package_key(id)?;
         let catalog = plugins::updates::catalog_for_review(root);
         let installed = plugins::installed(root);
-        Some(package_status(root, key, &catalog, &installed))
+        let status = package_status(root, key, &catalog, &installed);
+        let version = match (&status, installed) {
+            (Self::Enabled, Ok(packages)) => {
+                packages.into_iter().find(|p| p.name == key).map(|p| p.version)
+            }
+            _ => None,
+        };
+        Some((status, version))
     }
 
     fn import_note(self) -> &'static str {
         match self {
-            Self::CatalogError => "Cannot verify catalog withdrawals or pins. Repair the catalog cache or update record before review.",
-            Self::Unavailable => "Package unavailable in this profile's catalog.",
-            Self::AmbiguousCatalog => "Multiple catalog entries for this package. Refresh the catalog before review.",
-            Self::IndexError => "Cannot verify the installed package index. Repair it before review.",
-            Self::Missing => "Package not installed in this profile.",
-            Self::DuplicateInstall => "Multiple installation records for this package. Repair the index before review.",
-            Self::Unverified => "Package unavailable for use. Check the catalog pin, provenance and profile policy.",
-            Self::Enabled => "Reviewed package already enabled. No messaging connection was restored.",
-            Self::Disabled => "Reviewed package installed and disabled. It stays disabled.",
+            Self::CatalogError => "Cannot verify catalog withdrawals or pins. Repair the catalog cache or update record before review; nothing is restored or reauthorized until then.",
+            Self::Unavailable => "Package unavailable in this profile's catalog. Nothing can be restored, enabled or reauthorized.",
+            Self::AmbiguousCatalog => "Multiple catalog entries for this package. Refresh the catalog before review; nothing is restored, enabled or reauthorized.",
+            Self::IndexError => "Cannot verify the installed package index. Repair it before review; nothing is restored or reauthorized.",
+            Self::Missing => "Package not installed in this profile. Nothing is restored or enabled; install the package and review it before reauthorizing.",
+            Self::DuplicateInstall => "Multiple installation records for this package. Repair the index before review; nothing is restored, enabled or reauthorized.",
+            Self::Unverified => "Package unavailable for use. Check the catalog pin, provenance and profile policy before reauthorizing; nothing is restored or enabled.",
+            Self::Enabled => "Reviewed package already enabled. No messaging connection was restored or can deliver until a compatible transport is authorized.",
+            Self::Disabled => "Reviewed package installed and disabled. It stays disabled; nothing is restored or enabled here, and reauthorizing requires a compatible transport after review.",
         }
     }
 }
@@ -358,6 +384,27 @@ mod tests {
         let mut wrong_category = qq.clone();
         wrong_category.category = "tools".into();
         assert_eq!(inspect(vec![wrong_category]), Package::Unavailable);
+    }
+
+    #[test]
+    fn package_review_notes_tell_the_operator_what_can_be_restored_enabled_or_reauthorized() {
+        for (status, expected) in [
+            (Package::CatalogError, "nothing is restored or reauthorized until then"),
+            (Package::Unavailable, "Nothing can be restored, enabled or reauthorized"),
+            (Package::AmbiguousCatalog, "nothing is restored, enabled or reauthorized"),
+            (Package::IndexError, "nothing is restored or reauthorized"),
+            (Package::Missing, "Nothing is restored or enabled; install the package"),
+            (Package::DuplicateInstall, "nothing is restored, enabled or reauthorized"),
+            (Package::Unverified, "nothing is restored or enabled"),
+            (Package::Enabled, "No messaging connection was restored or can deliver"),
+            (
+                Package::Disabled,
+                "nothing is restored or enabled here, and reauthorizing requires a compatible transport",
+            ),
+        ] {
+            let note = status.import_note();
+            assert!(note.contains(expected), "{status:?}: {note}");
+        }
     }
 }
 

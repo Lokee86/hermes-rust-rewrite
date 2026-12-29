@@ -776,7 +776,7 @@ pub(super) fn sidebar(app: &Mercury) -> Element<'_, Message> {
     if let Some(dialog) = &state.dialog {
         col = col.push(container(column![
             text(if dialog.renaming.is_some() { tr("Rename section") } else { tr("New section") }).size(12).font(ui::medium()),
-            text_input(tr("e.g. Clients"), &dialog.name).size(13).padding([6, 8]).on_input(|v| Message::Bot(Action::SectionName(v))).on_submit(Message::Bot(Action::SaveSection)),
+            crate::wayland::ime_input(text_input(tr("e.g. Clients"), &dialog.name).size(13).padding([6, 8]).on_input(|v| Message::Bot(Action::SectionName(v))).on_submit(Message::Bot(Action::SaveSection))),
             row![Space::new().width(Fill), button(text(tr("Cancel")).size(12)).padding([4, 10]).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
                 button(text(if dialog.renaming.is_some() { tr("Rename") } else { tr("Create") }).size(12)).padding([4, 10]).on_press_maybe((!dialog.name.trim().is_empty()).then_some(Message::Bot(Action::SaveSection)))].spacing(6),
         ].spacing(8)).padding(8).style(move |_| ui::panel(p.card, 6.0, Some(p.border))));

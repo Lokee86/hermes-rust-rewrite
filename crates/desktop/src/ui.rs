@@ -677,7 +677,7 @@ impl Mercury {
         let mut tab_menu_target: Option<(String, usize)> = None;
         let title:Element<'_,Message>=if self.screen==Screen::Tools {Space::new().width(Fill).into()}
         else if let Some(rename)=&self.rename {
-            row![text_input(tr("Session title"),rename).on_input(Message::RenameChanged).on_submit(Message::RenameSave).width(180),button(tr("Save")).on_press(Message::RenameSave)].into()
+            row![crate::wayland::ime_input(text_input(tr("Session title"),rename).on_input(Message::RenameChanged).on_submit(Message::RenameSave).width(180)),button(tr("Save")).on_press(Message::RenameSave)].into()
         }else{
             let mut strip=row![].align_y(Alignment::Center);
             for tab in &self.tabs.entries {
@@ -1554,8 +1554,8 @@ impl Mercury {
         for (index, project) in self.projects.iter().enumerate() {
             if let Some((id, name)) = &self.workspace_rename && id == &project.id {
                 list = list.push(row![
-                    text_input(tr("Project name"), name).size(13).padding(9).style(field_input)
-                        .on_input(Message::WorkspaceName).on_submit(Message::SaveWorkspaceName),
+                    crate::wayland::ime_input(text_input(tr("Project name"), name).size(13).padding(9).style(field_input)
+                        .on_input(Message::WorkspaceName).on_submit(Message::SaveWorkspaceName)),
                     button(text(tr("Save")).size(12)).style(primary_button).on_press(Message::SaveWorkspaceName),
                     button(text(tr("Cancel")).size(12)).style(quiet_button).on_press(Message::CancelWorkspaceRename),
                 ].spacing(8).align_y(Alignment::Center));
@@ -1573,6 +1573,7 @@ impl Mercury {
         let mut browse = button(text(tr("Browse…")).size(12)).padding([8, 12]).style(outline_button);
         let mut add = button(text(tr("Add project")).size(12)).padding([8, 12]).style(primary_button);
         if !self.running { path = path.on_input(Message::WorkspacePath).on_submit(Message::AddWorkspace); browse = browse.on_press(Message::BrowseWorkspace); if !self.workspace_path.trim().is_empty() { add = add.on_press(Message::AddWorkspace); } }
+        let path = crate::wayland::ime_input(path);
         let content = container(scrollable(column![row![text(tr("Projects")).size(18).font(medium()), Space::new().width(Fill), icon_button("close", tr("Close"), Message::Navigate(Screen::Chat), p)].align_y(Alignment::Center),
             list, text(tr("Project folder")).size(12), path, row![browse, Space::new().width(Fill), add].spacing(8),
             super::project_discovery::suggestions(self),
