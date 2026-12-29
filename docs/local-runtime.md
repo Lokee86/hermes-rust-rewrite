@@ -224,6 +224,8 @@ The notice is consumed only once it is shown. A launch that stops before the win
 
 ## Recover a chat without resending
 
+If Mercury says a reply was not saved because storage is full, copy it before leaving the chat. Check both free space and the account’s storage quota on the machine holding the profile. A quota can prevent writes even when the volume has room. Check which actions already ran before trying again.
+
 If a chat's folder has disappeared, Desktop offers **Move chat**. Select a project on the chat's machine or enter an existing absolute path there. **Browse…** opens the folder picker for a local chat. A remote chat uses its own gateway to check the destination. The move changes where new tools run and leaves the transcript, attachments and project files in place.
 
 Desktop reads the project's primary folder again after the move. If the project list changed while you were choosing a folder, check the refreshed list and try again.
