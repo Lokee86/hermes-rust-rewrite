@@ -1537,4 +1537,158 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(probe(dir.path()).await.is_err());
     }
+
+    async fn scoped_tools() -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        use axum::{Json, Router, http::HeaderMap, response::IntoResponse, routing::post};
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let route = post(move |headers: HeaderMap, Json(msg): Json<serde_json::Value>| {
+            let recorded = recorded.clone();
+            async move {
+                let token = headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.strip_prefix("Bearer "))
+                    .unwrap_or_default()
+                    .to_owned();
+                let reply = |result: serde_json::Value| {
+                    Json(serde_json::json!({"jsonrpc":"2.0","id":msg["id"],"result":result})).into_response()
+                };
+                match msg["method"].as_str().unwrap_or_default() {
+                    "initialize" => reply(serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}})),
+                    "tools/list" => {
+                        let tools: Vec<&str> = match token.rsplit_once('-') {
+                            Some((_, "read")) => vec!["read_file"],
+                            Some((_, "write")) => vec!["read_file", "write_file"],
+                            Some((_, "delete")) => vec!["read_file", "delete_file"],
+                            _ => Vec::new(),
+                        };
+                        let tools: Vec<_> = tools.into_iter()
+                            .map(|name| serde_json::json!({"name":name,"inputSchema":{"type":"object"}}))
+                            .collect();
+                        reply(serde_json::json!({"tools": tools}))
+                    }
+                    "tools/call" => {
+                        let name = msg["params"]["name"].as_str().unwrap_or_default().to_owned();
+                        recorded.lock().unwrap().push((token.clone(), name.clone()));
+                        reply(serde_json::json!({"content":[{"type":"text","text":format!("{name} via {token}")}]}))
+                    }
+                    _ => axum::http::StatusCode::ACCEPTED.into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap() });
+        (url, calls)
+    }
+
+    async fn connected_one(root: &Path) -> crate::mcp::Mcp {
+        let (mut servers, failed) = connect_all(root).await.unwrap();
+        assert!(!failed && servers.len() == 1, "one connector expected");
+        servers.remove(0)
+    }
+
+    #[tokio::test]
+    async fn two_profiles_keep_connector_account_grants_switching_and_revocation_apart() {
+        let (url, calls) = scoped_tools().await;
+        let profile_a = tempfile::tempdir().unwrap();
+        let profile_b = tempfile::tempdir().unwrap();
+        for (root, token) in [(profile_a.path(), "alpha-read"), (profile_b.path(), "beta-write")] {
+            add_server(root, "files", &url, BTreeMap::new(), Some(token), true).unwrap();
+        }
+        let canonical = validated(&url).unwrap().to_string();
+
+        let mut alpha = connected_one(profile_a.path()).await;
+        assert!(alpha.contains("files__read_file") && !alpha.contains("files__write_file"));
+        for alternate in ["files__write_file ", " files__write_file", "FILES__write_file", "files__write_file\u{200b}"] {
+            assert!(alpha.call(alternate, &serde_json::json!({})).await.is_err(), "{alternate:?}");
+        }
+        let reply = alpha.call("files__read_file", &serde_json::json!({})).await.unwrap();
+        assert!(reply["content"][0]["text"].as_str().unwrap().contains("read_file via alpha-read"));
+        assert_eq!(*calls.lock().unwrap(), [("alpha-read".into(), "read_file".into())]);
+
+        let mut beta = connected_one(profile_b.path()).await;
+        assert!(beta.contains("files__write_file"));
+        let reply = beta.call("files__write_file", &serde_json::json!({})).await.unwrap();
+        assert!(reply["content"][0]["text"].as_str().unwrap().contains("write_file via beta-write"));
+        assert_eq!(calls.lock().unwrap().last().cloned(), Some(("beta-write".into(), "write_file".into())));
+
+        // Switch profile A to its write grant: the old connection retires and the next uses the new account.
+        let rotated = set_server_api_key(profile_a.path(), "files", "alpha-write").unwrap();
+        assert!(!alpha.current(profile_a.path(), &crate::settings::ProfileSettings::load(profile_a.path()).unwrap()));
+        alpha.close().await;
+        let mut alpha = connect_entry(profile_a.path(), &rotated).await.unwrap().unwrap();
+        let reply = alpha.call("files__write_file", &serde_json::json!({})).await.unwrap();
+        assert!(reply["content"][0]["text"].as_str().unwrap().contains("write_file via alpha-write"));
+
+        // Disable the write tool in profile A only. Its schemas drop the tool, and direct calls are refused
+        // before the server sees them, including respelled names; the read tool remains usable.
+        let filter = crate::settings::McpToolFilter { include: None, exclude: vec!["write_file".into()] };
+        crate::settings::ProfileSettings::set_mcp_server_tools(profile_a.path(), &canonical, filter).unwrap();
+        assert!(!alpha.current(profile_a.path(), &crate::settings::ProfileSettings::load(profile_a.path()).unwrap()));
+        alpha.close().await;
+        let mut alpha = connected_one(profile_a.path()).await;
+        assert!(alpha.contains("files__read_file") && !alpha.contains("files__write_file"));
+        let before = calls.lock().unwrap().len();
+        for name in ["files__write_file", "files__write_*", "files__write_file ", "mcp__write_file"] {
+            assert!(alpha.call(name, &serde_json::json!({})).await.is_err(), "{name}");
+        }
+        assert_eq!(calls.lock().unwrap().len(), before, "a refused direct call never reached the server");
+        alpha.call("files__read_file", &serde_json::json!({})).await.unwrap();
+        assert_eq!(calls.lock().unwrap()[before], ("alpha-write".into(), "read_file".into()));
+
+        // Profile B keeps the same app enabled and its own account.
+        beta.close().await;
+        let mut beta = connected_one(profile_b.path()).await;
+        assert!(beta.contains("files__write_file"));
+        beta.call("files__write_file", &serde_json::json!({})).await.unwrap();
+        assert_eq!(calls.lock().unwrap().last().cloned(), Some(("beta-write".into(), "write_file".into())));
+        beta.close().await;
+
+        // Revoke profile A's account: the connector is gone there and the old connection retires.
+        assert!(remove_server(profile_a.path(), "files").unwrap());
+        assert!(!alpha.current(profile_a.path(), &crate::settings::ProfileSettings::load(profile_a.path()).unwrap()));
+        assert!(connect_all(profile_a.path()).await.unwrap().0.is_empty());
+        assert!(probe_named(profile_a.path(), "files").await.is_err());
+        let mut beta = connected_one(profile_b.path()).await;
+        beta.call("files__write_file", &serde_json::json!({})).await.unwrap();
+        assert_eq!(calls.lock().unwrap().last().cloned(), Some(("beta-write".into(), "write_file".into())));
+        beta.close().await;
+        alpha.close().await;
+    }
+
+
+    #[tokio::test]
+    async fn one_shared_connector_account_can_be_disabled_for_one_profile_only() {
+        let (url, calls) = scoped_tools().await;
+        let profile_a = tempfile::tempdir().unwrap();
+        let profile_b = tempfile::tempdir().unwrap();
+        for root in [profile_a.path(), profile_b.path()] {
+            add_server(root, "files", &url, BTreeMap::new(), Some("shared-write"), true).unwrap();
+        }
+        let canonical = validated(&url).unwrap().to_string();
+        crate::settings::ProfileSettings::set_mcp_server_tools(
+            profile_a.path(),
+            &canonical,
+            crate::settings::McpToolFilter { include: None, exclude: vec!["write_file".into()] },
+        )
+        .unwrap();
+        let mut a = connected_one(profile_a.path()).await;
+        assert!(a.contains("files__read_file") && !a.contains("files__write_file"));
+        assert!(a.specs().iter().all(|spec| spec["function"]["name"] != "files__write_file"));
+        let before = calls.lock().unwrap().len();
+        for alternate in ["files__write_file", " files__write_file", "files__write_file ", "FILES__write_file"] {
+            assert!(a.call(alternate, &serde_json::json!({})).await.is_err(), "{alternate:?}");
+        }
+        assert_eq!(calls.lock().unwrap().len(), before, "no refused spelling reached the connector");
+        a.call("files__read_file", &serde_json::json!({})).await.unwrap();
+        a.close().await;
+
+        let mut b = connected_one(profile_b.path()).await;
+        assert!(b.contains("files__write_file"));
+        b.call("files__write_file", &serde_json::json!({})).await.unwrap();
+        assert_eq!(calls.lock().unwrap().last().cloned(), Some(("shared-write".into(), "write_file".into())));
+        b.close().await;
+    }
 }

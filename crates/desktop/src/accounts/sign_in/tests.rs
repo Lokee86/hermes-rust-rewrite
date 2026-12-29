@@ -353,3 +353,42 @@ fn removing_an_expired_local_sign_in_reveals_the_cli_without_signing_it_out() {
         assert_saved_accounts(&saved, json!({"minimax-oauth": neighbour}));
     });
 }
+
+#[test]
+fn accounts_offer_sign_in_only_when_a_saved_sign_in_cannot_renew() {
+    use crate::interaction_tests::{click_label, element_texts, isolated_ui_test};
+    use serde_json::json;
+    use std::fs;
+
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let id = "xai-oauth";
+        let provider = accounts::provider(id).unwrap();
+        let saved = mercury_engine::Session::default_dir()
+            .unwrap()
+            .join("accounts-oauth.json");
+        let store = |value: serde_json::Value| fs::write(&saved, value.to_string()).unwrap();
+
+        // An expired access token with a refresh token is still a usable sign-in.
+        store(json!({ id: {"access_token": "old", "expires_at": 0, "refresh_token": "can-renew"} }));
+        assert!(status(&app, provider).logged_in, "a refreshable sign-in is still authorized");
+        let labels = element_texts(super::super::view(&app));
+        assert!(!labels.iter().any(|line| line == tr("Sign in again")), "{labels:?}");
+        assert!(!labels.iter().any(|line| line == tr("Remove")), "{labels:?}");
+
+        // Only an exhausted sign-in without a refresh token offers sign-in again.
+        store(json!({ id: {"access_token": "old", "expires_at": 0} }));
+        assert!(!status(&app, provider).logged_in);
+        let labels = element_texts(super::super::view(&app));
+        assert!(labels.iter().any(|line| line == tr("Sign in again")) && labels.iter().any(|line| line == tr("Remove")), "{labels:?}");
+        let click = click_label(super::super::view(&app), tr("Sign in again"));
+        assert!(matches!(click.as_slice(), [Message::Account(Action::Start("xai-oauth"))]));
+
+        // A current token hides the recovery controls again and leaves other providers alone.
+        store(json!({ id: {"access_token": "current", "expires_at": chrono::Utc::now().timestamp() + 3600} }));
+        assert!(status(&app, provider).logged_in);
+        let labels = element_texts(super::super::view(&app));
+        assert!(!labels.iter().any(|line| line == tr("Sign in again")), "{labels:?}");
+        assert!(!status(&app, accounts::provider("minimax-oauth").unwrap()).logged_in);
+    });
+}
