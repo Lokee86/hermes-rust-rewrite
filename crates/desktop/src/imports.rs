@@ -256,8 +256,8 @@ impl ImportPanel {
         let source_card = column![
             text(tr("History file")).size(13).font(semibold()),
             text(tr("Choose state.db from the profile you want to import. Your original history stays unchanged.")).size(12).style(muted),
-            text_input("/path/to/.hermes/state.db", &self.path)
-                .on_input(Message::PathChanged).on_submit(Message::Load).padding(9).size(13),
+            crate::wayland::ime_input(text_input("/path/to/.hermes/state.db", &self.path)
+                .on_input(Message::PathChanged).on_submit(Message::Load).padding(9).size(13)),
             source_actions,
             text(destination).size(12).style(muted),
             text(tr("Choose a project before importing to attach the copied session to it.")).size(12).style(muted),

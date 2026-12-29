@@ -853,9 +853,9 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             .push(checkbox(app.voice.preferences.wake_word).label(tr("Listen for a wake phrase"))
                 .on_toggle(|value| Message::Voice(Action::Wake(value))).text_size(12))
             .push(row![text(tr("Wake phrase")).size(13).width(110),
-                text_input(app.voice.preferences.default_phrase(), &app.voice.wake_phrase_draft)
+                crate::wayland::ime_input(text_input(app.voice.preferences.default_phrase(), &app.voice.wake_phrase_draft)
                     .on_input(|value| Message::Voice(Action::WakePhrase(value)))
-                    .on_submit(Message::Voice(Action::Save)).size(12).padding(8)]
+                    .on_submit(Message::Voice(Action::Save)).size(12).padding(8))]
                 .spacing(12).align_y(Alignment::Center))
             .push(button(text(tr("Save voice settings")).size(12)).on_press(Message::Voice(Action::Save)).padding([6,12]));
     }

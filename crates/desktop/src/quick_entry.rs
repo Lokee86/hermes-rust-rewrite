@@ -246,4 +246,37 @@ mod tests {
             assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("Return to General")));
         });
     }
+
+    #[test]
+    fn app_shortcuts_in_quick_entry_stay_out_of_the_main_window() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            use iced::keyboard;
+            let (mut app, _boot) = Mercury::new();
+            app.onboarding.open = false;
+            app.screen = crate::Screen::Chat;
+            let quick = window::Id::unique();
+            let _ = update(&mut app, Action::Opened(quick));
+            let main = app.webview.window.unwrap();
+            let shortcut = |window, character: &str, modifiers: keyboard::Modifiers| {
+                let key = keyboard::Key::Character(character.into());
+                let event = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(), modified_key: key,
+                    physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                    location: keyboard::Location::Standard, modifiers, text: None, repeat: false,
+                });
+                crate::window_input_event(event, iced::event::Status::Captured, window).unwrap()
+            };
+            for (character, modifiers) in [
+                ("k", keyboard::Modifiers::COMMAND),
+                (",", keyboard::Modifiers::COMMAND),
+                ("m", keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT),
+            ] {
+                let _ = app.update(shortcut(quick, character, modifiers));
+                assert!(!app.commands.is_open() && app.screen == crate::Screen::Chat && !app.models.picker,
+                    "{character} shortcut escaped Quick Entry");
+            }
+            let _ = app.update(shortcut(main, "k", keyboard::Modifiers::COMMAND));
+            assert!(app.commands.is_open(), "the main window still opens its palette");
+        });
+    }
 }
