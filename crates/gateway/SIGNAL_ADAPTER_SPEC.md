@@ -20,6 +20,8 @@ For an ordinary message, derive the logical identity from the verified local acc
 ## Routes, identity and native controls
 
 For DMs, group messages and Note to Self, an absent or null quote means ordinary input.
+Require a positive sent timestamp for direct, group and Note to Self messages.
+When `groupInfo.type` is present, admit only `DELIVER`. Skip group updates even when they include text or an attachment.
 If a quote is present, require a positive sent timestamp and a valid author identity.
 Ignore a malformed reply instead of submitting its text without the quoted context.
 Quote text itself is optional.
