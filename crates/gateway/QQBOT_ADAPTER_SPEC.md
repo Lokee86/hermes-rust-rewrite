@@ -11,9 +11,15 @@ Run `cargo test --locked -p mercury-gateway-core --lib qq_bot_conversation_repla
 3. Restart the owner and connection on that profile. Reconnect with the same event ID and check one turn, one outbound receipt and the original target. Send the same text with a fresh event ID and verify a new turn in the same conversation.
 4. Disable the connection and restart. Confirm later input causes no model turn or delivery. Report fixture and live results separately, omitting account identifiers, credentials and message contents.
 
+## Optional native plugin
+
+The optional [QQ Bot plugin](../plugins/qqbot/src/lib.rs) registers platform `qqbot` when the gateway is built with `--features qqbot`. It is not part of the default build and does not replace the installed catalog package review above. The plugin requires the `qqbot` catalog package to be installed, trusted and enabled in the profile; creating a connection refuses a missing or disabled package, and the verification status reports the installed package version. It owns QQ Bot protocol handling: app token access, Gateway discovery, Hello/Identify/Resume/heartbeat frames, durable session and sequence state, C2C and group-at message intake, and event-bound replies with stable `msg_seq` values. The gateway owns admission, durable receipts, outbox retries and revocation; disabling the connection stops its Gateway socket and later input.
+
+Run `cargo test --locked -p mercury-qqbot-plugin --lib -- --test-threads=1` for the loopback fixture. It covers missing and disabled package refusal, token and Gateway verification, a C2C conversation reply, replay of the same event after the owner and adapter restart with one turn, one outbound receipt and the original target, a fresh event in the same conversation, and disabled input. The fixture uses a loopback QQ Bot REST and WebSocket server, not a live QQ app. Record the Mercury revision, plugin version and date with any live result. Guild scenes, keyboards, media, proactive push and interaction callbacks are not implemented by this plugin.
+
 ## Superseded transport design
 
-The design and acceptance tests below are historical. They do not describe a registered Mercury transport or block the [adapter sequence](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order).
+The design and acceptance tests below are historical. They describe the original bundled proposal, not the optional plugin above, and do not block the [adapter sequence](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order).
 
 The original proposal would register QQ Bot as a bundled Rust adapter with key `qqbot`. Serve an official QQ bot's eligible private C2C chats, QQ groups, guild text channels and guild DMs over the provider Gateway and REST API. Cover the reply modes still available through QQ's current API. Tencent's send documentation explicitly retired general proactive push on April 21, 2025. A configured Hermes home label alone therefore grants no scheduled push. [Shared gateway contract](ADAPTER_CONTRACT.md#shared-requirements-for-stock-plugins) · [Hermes QQ guide](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/messaging/qqbot.md) · [Tencent send rules](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/send-receive/send.md)
 

@@ -662,7 +662,7 @@ The optional [channel handoff queue](#channel-handoffs) uses the same routes and
 
 See the [messaging plan](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) for live acceptance and future adapters. [WhatsApp Business Cloud routing and delivery status](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/305) precede Signal. Microsoft Teams messaging is planned separately from [Teams access control](#teams-member-profiles).
 
-[Package migration and Labs](ADAPTER_CONTRACT.md#package-migration-and-labs) covers installed Feishu/Lark, Weixin and QQ Bot packages and unsupported DingTalk, WeCom and Yuanbao entries. The default build has no messaging adapter for them; the optional `feishu` feature registers the [Feishu/Lark plugin](../plugins/feishu/src/lib.rs).
+[Package migration and Labs](ADAPTER_CONTRACT.md#package-migration-and-labs) covers installed Feishu/Lark, Weixin and QQ Bot packages and unsupported DingTalk, WeCom and Yuanbao entries. The default build has no messaging adapter for them; the optional `feishu` feature registers the [Feishu/Lark plugin](../plugins/feishu/src/lib.rs). The optional `qqbot` feature registers the [QQ Bot](../plugins/qqbot/src/lib.rs) plugin.
 
 Requests use JSON-RPC 2.0 IDs and object parameters. Unknown methods return `-32601`; malformed JSON returns `-32700`; invalid arguments return `-32602`; state/policy refusals include `error.data.reason` and, for stale fences, current revision/generation. Each listener serves its configured profile. Batch JSON-RPC requests are not supported.
 

@@ -5768,6 +5768,7 @@ dependencies = [
  "mercury-openai-plugin",
  "mercury-optimization-plugin",
  "mercury-pdf-plugin",
+ "mercury-qqbot-plugin",
  "mercury-relay-plugin",
  "mercury-reliquary-plugin",
  "mercury-signal-plugin",
@@ -5997,6 +5998,26 @@ dependencies = [
  "pyo3-build-config",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "mercury-qqbot-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures-util",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mercury-library",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
 ]
 
 [[package]]
