@@ -76,6 +76,18 @@ pub fn command(text: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+/// End the open output line so a following notice does not run into a reply.
+pub fn ensure_line() -> io::Result<()> {
+    let open = {
+        let state = display().lock().unwrap_or_else(|error| error.into_inner());
+        !state.pending.is_empty() && !state.pending.ends_with('\n')
+    };
+    if open {
+        write("\n")?;
+    }
+    Ok(())
+}
+
 /// Refresh completion names from the real gateway command catalog.
 pub fn set_commands(commands: Vec<SlashCommand>) {
     let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
@@ -108,7 +120,8 @@ pub fn clear() -> io::Result<()> {
     let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
     let mut out = io::stdout().lock();
     write!(out, "\x1b[2J\x1b[H")?;
-    state.overlay = 0;
+    state.rows.clear();
+    state.prompt_row = 0;
     if state.active {
         state.draw(&mut out)?;
     }
@@ -163,7 +176,8 @@ impl Drop for Restore {
                 state.pending.clear();
             }
             state.active = false;
-            state.overlay = 0;
+            state.rows.clear();
+            state.prompt_row = 0;
         }
         let _ = execute!(out, DisableBracketedPaste);
         let _ = out.flush();
@@ -221,27 +235,48 @@ struct Display {
     editor: Editor,
     active: bool,
     pending: String,
-    below: usize,
-    overlay: usize,
+    /// Display width of every overlay row, top to bottom. Row counts are derived
+    /// from these at the current width so a reflowed terminal still clears cleanly.
+    rows: Vec<usize>,
+    /// Index in `rows` of the prompt line the cursor rests on.
+    prompt_row: usize,
+    /// Fixed size for tests; otherwise the live terminal is measured.
+    size: Option<(u16, u16)>,
     prefs: crate::display::Display,
     context: String,
     status: String,
     last_status: String,
 }
 impl Display {
+    /// Prompt columns for the live terminal, or the fixed size a test set.
+    fn columns(&self) -> usize {
+        let width = self
+            .size
+            .map(|(width, _)| width)
+            .or_else(|| crossterm::terminal::size().ok().map(|(width, _)| width))
+            .unwrap_or(80);
+        usize::from(width.max(1))
+    }
+
     fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
-        if self.below > 0 {
-            write!(out, "\x1b[{}B", self.below)?;
-            self.overlay += self.below;
-            self.below = 0;
+        if self.rows.is_empty() {
+            return Ok(());
         }
-        if self.overlay > 0 {
-            write!(out, "\r\x1b[2K")?;
+        // The terminal may have reflowed this block since it was drawn, so count
+        // physical rows at the current width instead of assuming one row each.
+        let columns = self.columns();
+        let prompt = self.prompt_row.min(self.rows.len() - 1);
+        let above = rows_used(&self.rows[..=prompt], columns);
+        let below = rows_used(self.rows.get(prompt + 1..).unwrap_or(&[]), columns);
+        if below > 0 {
+            write!(out, "\x1b[{}B", below)?;
         }
-        for _ in 1..self.overlay {
+        write!(out, "\r\x1b[2K")?;
+        for _ in 1..above + below {
             write!(out, "\x1b[1A\r\x1b[2K")?;
         }
-        self.overlay = 0;
+        self.rows.clear();
+        self.prompt_row = 0;
         Ok(())
     }
 
@@ -269,45 +304,53 @@ impl Display {
     }
 
     fn draw(&mut self, out: &mut impl Write) -> io::Result<()> {
-        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+        let (width, height) = self
+            .size
+            .or_else(|| crossterm::terminal::size().ok())
+            .unwrap_or((80, 24));
         let columns = usize::from(width.max(4));
+        self.rows.clear();
+        self.prompt_row = 0;
         self.draw_pending(out, columns)?;
         let bar = self.prefs.statusbar != "off" && !self.context.is_empty();
         let bottom = bar && self.prefs.statusbar == "bottom";
         let width = columns.saturating_sub(1);
         let label = self.footer(width);
         let rule = if height >= 9 && columns >= 22 && !self.prefs.compact {
-            paint("90", &"─".repeat(width))
+            paint("90", &"\u{2500}".repeat(width))
         } else {
             String::new()
         };
         if bar && !bottom {
+            self.rows.push(display_width(&label));
             write!(out, "{label}\r\n")?;
-            self.overlay += 1;
         }
         if let Some(menu) = self.editor.hints(width)
             && height >= 10
         {
-            write!(out, "{}\r\n", paint("38;2;255;191;0", &menu))?;
-            self.overlay += 1;
+            let menu = paint("38;2;255;191;0", &menu);
+            self.rows.push(display_width(&menu));
+            write!(out, "{menu}\r\n")?;
         }
         if !rule.is_empty() {
+            self.rows.push(width);
             write!(out, "{rule}\r\n")?;
-            self.overlay += 1;
         }
-        let cursor = self.draw_prompt(out, columns, !rule.is_empty())?;
+        self.prompt_row = self.rows.len();
+        let (cursor, prompt_width) = self.draw_prompt(out, columns, !rule.is_empty())?;
+        self.rows.push(prompt_width);
         self.draw_footer(out, &rule, bottom.then_some(label), cursor)
     }
 
     fn draw_pending(&mut self, out: &mut impl Write, columns: usize) -> io::Result<()> {
-        self.overlay = 1;
-        if !self.pending.is_empty() {
-            let width = columns.saturating_sub(1);
-            let tail = flush_wrapped(&mut self.pending, width, out)?;
-            if !tail.is_empty() {
-                write!(out, "{tail}\r\n")?;
-                self.overlay += 1;
-            }
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let width = columns.saturating_sub(1);
+        let tail = flush_wrapped(&mut self.pending, width, out)?;
+        if !tail.is_empty() {
+            self.rows.push(UnicodeWidthStr::width(tail.as_str()));
+            write!(out, "{tail}\r\n")?;
         }
         Ok(())
     }
@@ -319,17 +362,19 @@ impl Display {
         label: Option<String>,
         cursor: usize,
     ) -> io::Result<()> {
-        self.below = 0;
+        let mut below = 0;
         if !rule.is_empty() {
+            self.rows.push(display_width(rule));
             write!(out, "\r\n{rule}")?;
-            self.below += 1;
+            below += 1;
         }
         if let Some(label) = label {
+            self.rows.push(display_width(&label));
             write!(out, "\r\n{label}")?;
-            self.below += 1;
+            below += 1;
         }
-        if self.below > 0 {
-            write!(out, "\x1b[{}A", self.below)?;
+        if below > 0 {
+            write!(out, "\x1b[{}A", below)?;
         }
         write!(out, "\r\x1b[{}C", cursor + 2)?;
         out.flush()
@@ -340,16 +385,16 @@ impl Display {
         out: &mut impl Write,
         columns: usize,
         show_hint: bool,
-    ) -> io::Result<usize> {
+    ) -> io::Result<(usize, usize)> {
         let (draft, cursor) = self.editor.viewport(columns.saturating_sub(3));
         let prompt = if std::env::var_os("NO_COLOR").is_some() {
-            "❯"
+            "\u{276f}"
         } else {
             match self.prefs.skin.as_str() {
-                "light" => "\x1b[38;2;125;80;0m❯\x1b[0m",
-                "mint" => "\x1b[38;2;100;210;150m❯\x1b[0m",
-                "blue" => "\x1b[38;2;100;170;255m❯\x1b[0m",
-                _ => "\x1b[38;2;255;215;0m❯\x1b[0m",
+                "light" => "\x1b[38;2;125;80;0m\u{276f}\x1b[0m",
+                "mint" => "\x1b[38;2;100;210;150m\u{276f}\x1b[0m",
+                "blue" => "\x1b[38;2;100;170;255m\u{276f}\x1b[0m",
+                _ => "\x1b[38;2;255;215;0m\u{276f}\x1b[0m",
             }
         };
         let hint = match columns {
@@ -363,7 +408,7 @@ impl Display {
             draft
         };
         write!(out, "{prompt} {draft}")?;
-        Ok(cursor)
+        Ok((cursor, 2 + display_width(&draft)))
     }
 
     fn footer(&self, width: usize) -> String {
@@ -380,6 +425,33 @@ impl Display {
             paint("38;2;184;134;11", hint)
         )
     }
+}
+
+/// Physical rows a set of logical rows occupies at the given column count.
+fn rows_used(widths: &[usize], columns: usize) -> usize {
+    let columns = columns.max(1);
+    widths
+        .iter()
+        .map(|width| width.div_ceil(columns).max(1))
+        .sum()
+}
+
+/// Display width of styled text, ignoring its CSI sequences.
+fn display_width(text: &str) -> usize {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        plain.push(ch);
+    }
+    UnicodeWidthStr::width(plain.as_str())
 }
 
 fn paint(style: &str, s: &str) -> String {
@@ -411,7 +483,9 @@ enum Action {
 
 impl Editor {
     fn insert(&mut self, input: &str) {
-        let mut input = clean(input);
+        // Terminals report pasted line breaks as CR, LF or CRLF; a dropped CR
+        // would run pasted lines together, so keep every break as a newline.
+        let mut input = clean(&input.replace("\r\n", "\n").replace('\r', "\n"));
         let mut end = input.len().min(LIMIT.saturating_sub(self.text.len()));
         while !input.is_char_boundary(end) {
             end -= 1;
@@ -864,5 +938,42 @@ mod tests {
         editor.cursor = 0;
         assert!(matches!(editor.control(KeyCode::Char('d')), Action::Edit));
         assert!(editor.text.is_empty());
+    }
+
+    #[test]
+    fn clearing_counts_rows_at_the_current_width() {
+        // One 100-column logical row occupies three rows after the terminal is
+        // narrowed to 40 columns, so the block must be erased in seven steps.
+        let mut state = Display {
+            rows: vec![100, 1, 79, 40],
+            prompt_row: 1,
+            size: Some((40, 15)),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        state.clear(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("\x1b[2K").count(), 7);
+        assert_eq!(text.matches("\x1b[1A").count(), 6);
+        // Three footer rows sit below the prompt, so the cursor moves down three.
+        assert!(text.starts_with("\x1b[3B"));
+        assert!(state.rows.is_empty());
+    }
+
+    #[test]
+    fn a_drawn_block_records_every_row_and_its_prompt_index() {
+        let mut state = Display {
+            size: Some((40, 15)),
+            pending: "streamed tail".into(),
+            context: "default \u{b7} mock".into(),
+            ..Default::default()
+        };
+        state.active = true;
+        state.editor.text = "draft".into();
+        let mut out = Vec::new();
+        state.draw(&mut out).unwrap();
+        assert_eq!(state.rows.len(), 5);
+        assert_eq!(state.prompt_row, 2);
+        assert!(state.rows[state.prompt_row] <= 40);
     }
 }

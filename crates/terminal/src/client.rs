@@ -451,6 +451,96 @@ async fn open_chat(
     Ok(session)
 }
 
+/// Adopt the gateway's authoritative session state. Returns the part of the
+/// reply this client has not printed yet, so a dropped event window never
+/// leaves a visible gap in the answer.
+fn adopt_snapshot(session: &mut Session, snapshot: &Value) -> Option<String> {
+    let running = snapshot["running"] == true;
+    let text = snapshot["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .filter(|message| message["role"] == "assistant")
+        .and_then(|message| message["text"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    session.sequence = snapshot["last_sequence"]
+        .as_u64()
+        .unwrap_or(session.sequence);
+    session.epoch = snapshot["replay_epoch"].as_str().unwrap_or_default().into();
+    session.generation = snapshot["execution_generation"]
+        .as_u64()
+        .unwrap_or(session.generation);
+    session.running = running;
+    session.admission = if running {
+        snapshot["pending"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|receipt| {
+                receipt["status"] == "started"
+                    && receipt["execution_generation"].as_u64() == Some(session.generation)
+            })
+            .and_then(|receipt| receipt["admission_id"].as_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let tail = text
+        .strip_prefix(session.streamed.as_str())
+        .map(str::to_owned);
+    session.streamed = text;
+    session.segment = None;
+    tail.filter(|tail| !tail.is_empty())
+}
+
+/// Recover from a dropped event window using the stored transcript. A fast
+/// provider or a slow renderer must never leave a reply hidden behind /history.
+async fn resync(connection: &Connection, session: &mut Session, backend: &Backend) -> Result<()> {
+    let snapshot = connection
+        .client
+        .request("session.resume", json!({"session_id":session.id}))
+        .await
+        .context("Could not resynchronize this session")?;
+    ensure!(
+        snapshot["session_id"].as_str() == Some(session.id.as_str()),
+        "Gateway returned a different session"
+    );
+    let was_running = session.running;
+    if let Some(tail) = adopt_snapshot(session, &snapshot) {
+        emit(backend, Event::Delta(tail));
+    }
+    emit(backend, Event::Requests(requests(&snapshot)));
+    if session.running {
+        emit(backend, Event::Busy(true));
+        emit(backend, Event::Status("Recovered the live turn".into()));
+    } else if was_running {
+        emit(backend, Event::Done);
+        emit(backend, Event::Busy(false));
+    }
+    Ok(())
+}
+
+/// UTF-16 code units, the unit the gateway uses for stream offsets.
+fn utf16_len(text: &str) -> u64 {
+    text.chars().map(|ch| ch.len_utf16() as u64).sum()
+}
+
+/// Byte index after skipping `units` UTF-16 code units, or None when the text
+/// ends first or a surrogate pair would be split.
+fn utf16_skip(text: &str, units: u64) -> Option<usize> {
+    let mut seen = 0;
+    for (index, ch) in text.char_indices() {
+        if seen == units {
+            return Some(index);
+        }
+        seen += ch.len_utf16() as u64;
+        if seen > units {
+            return None;
+        }
+    }
+    (seen == units).then_some(text.len())
+}
+
 pub async fn run(
     root: PathBuf,
     selected: Option<String>,
@@ -930,9 +1020,14 @@ async fn received(
                 "Gateway disconnected; resume with --session to inspect this turn before sending again"
             );
         }
-        Err(RecvError::Lagged(_)) => bail!(
-            "Gateway stream fell behind; resume with --session to recover the stored transcript"
-        ),
+        // A slow renderer drops broadcast frames. The transcript is authoritative and
+        // the turn is usually still running, so adopt the snapshot instead of ending it.
+        Err(RecvError::Lagged(_)) => {
+            if let Some(chat) = session {
+                resync(connection, chat, backend).await?;
+            }
+            return Ok(());
+        }
         _ => return Ok(()),
     };
     let frame = frame.get("params").unwrap_or(&frame);
@@ -949,7 +1044,8 @@ async fn received(
         return Ok(());
     }
     if frame["type"] == "session.replay_gap" {
-        bail!("Gateway replay requires a fresh snapshot; resume this session");
+        resync(connection, session, backend).await?;
+        return Ok(());
     }
     if let Some(sequence) = frame["seq"].as_u64() {
         ensure!(
@@ -959,10 +1055,10 @@ async fn received(
         if sequence <= session.sequence {
             return Ok(());
         }
-        ensure!(
-            sequence == session.sequence + 1,
-            "Gateway event gap; resume this session to recover the transcript"
-        );
+        if sequence > session.sequence + 1 {
+            resync(connection, session, backend).await?;
+            return Ok(());
+        }
         session.sequence = sequence;
     }
     session_event(frame, connection, session, backend).await
@@ -990,7 +1086,11 @@ async fn session_event(
                 emit(backend, Event::Notice(format!("↳ {question}\n{answer}")));
             }
         }
-        "message.delta" if own_turn => delta(payload, session, backend),
+        "message.delta" if own_turn => {
+            if delta(payload, session, backend) {
+                resync(connection, session, backend).await?;
+            }
+        }
         "message.interim" if own_turn => interim(payload, session, backend),
         "message.correction" if own_turn => {
             emit(
@@ -1061,7 +1161,29 @@ async fn session_event(
     Ok(())
 }
 
-fn delta(payload: &Value, session: &mut Session, backend: &Backend) {
+/// Emit one streamed chunk, skipping any part the snapshot already delivered.
+/// Returns true when the chunk starts past what this client holds, which means
+/// frames are missing between them and the turn needs a fresh snapshot.
+/// The suffix of the stored answer this client has not shown yet.
+///
+/// A provider that rewrites or replays text can leave the streamed buffer no
+/// longer a prefix of the stored reply. Printing from the first difference is
+/// better than printing nothing and silently hiding the end of the answer.
+fn unstreamed_text<'a>(text: &'a str, streamed: &str) -> Option<&'a str> {
+    if let Some(tail) = text.strip_prefix(streamed) {
+        return (!tail.is_empty()).then_some(tail);
+    }
+    let mut split = 0;
+    for (left, right) in text.chars().zip(streamed.chars()) {
+        if left != right {
+            break;
+        }
+        split += left.len_utf8();
+    }
+    (split < text.len()).then(|| &text[split..])
+}
+
+fn delta(payload: &Value, session: &mut Session, backend: &Backend) -> bool {
     let segment = payload["segment"].as_u64();
     if session.segment.is_some() && session.segment != segment {
         if !session.streamed.is_empty() {
@@ -1070,10 +1192,24 @@ fn delta(payload: &Value, session: &mut Session, backend: &Backend) {
         session.streamed.clear();
     }
     session.segment = segment;
-    if let Some(text) = payload["text"].as_str() {
-        session.streamed.push_str(text);
-        emit(backend, Event::Delta(text.into()));
+    let Some(text) = payload["text"].as_str() else {
+        return false;
+    };
+    let held = utf16_len(&session.streamed);
+    let text = match payload["offset"].as_u64() {
+        Some(offset) if offset > held => return true,
+        Some(offset) if offset < held => match utf16_skip(text, held - offset) {
+            Some(index) => &text[index..],
+            None => return false,
+        },
+        _ => text,
+    };
+    if text.is_empty() {
+        return false;
     }
+    session.streamed.push_str(text);
+    emit(backend, Event::Delta(text.into()));
+    false
 }
 
 fn interim(payload: &Value, session: &mut Session, backend: &Backend) {
@@ -1093,9 +1229,9 @@ fn complete(payload: &Value, session: &mut Session, backend: &Backend) {
     if !session.running {
         return;
     }
-    if let Some(text) = payload["text"].as_str()
-        && let Some(tail) = text.strip_prefix(&session.streamed)
-        && !tail.is_empty()
+    if let Some(tail) = payload["text"]
+        .as_str()
+        .and_then(|text| unstreamed_text(text, &session.streamed))
     {
         emit(backend, Event::Delta(tail.into()));
     }
@@ -1319,5 +1455,102 @@ mod tests {
             }
         );
         assert_eq!(requests[1].kind, RequestKind::Clarification);
+    }
+
+    #[test]
+    fn a_resume_after_a_gap_prints_the_reply_the_client_never_saw() {
+        let mut chat = active();
+        chat.streamed = "Half a reply".into();
+        let snapshot = json!({"session_id":"chat-1","last_sequence":42,"replay_epoch":"epoch-2",
+            "running":true,"execution_generation":3,"messages":[
+                {"role":"user","text":"hello"},
+                {"role":"assistant","text":"Half a reply that finished."}
+            ],"pending":[{"admission_id":"current","status":"started","execution_generation":3}]});
+        assert_eq!(
+            adopt_snapshot(&mut chat, &snapshot).as_deref(),
+            Some(" that finished.")
+        );
+        assert_eq!(chat.sequence, 42);
+        assert_eq!(chat.epoch, "epoch-2");
+        assert_eq!(chat.admission.as_deref(), Some("current"));
+        assert!(chat.running);
+        assert_eq!(chat.streamed, "Half a reply that finished.");
+    }
+
+    #[test]
+    fn a_turn_that_finished_during_a_gap_still_reports_its_text() {
+        let mut chat = active();
+        chat.streamed = "Partial".into();
+        let snapshot = json!({
+            "session_id":"chat-1","last_sequence":9,"replay_epoch":"epoch-1","running":false,
+            "messages":[{"role":"assistant","text":"Partial answer."}]
+        });
+        assert_eq!(
+            adopt_snapshot(&mut chat, &snapshot).as_deref(),
+            Some(" answer.")
+        );
+        assert!(!chat.running);
+        assert!(chat.admission.is_none());
+        assert_eq!(chat.streamed, "Partial answer.");
+    }
+
+    #[test]
+    fn replayed_chunks_are_not_printed_twice() {
+        let (mut ui, backend) = bridge::pair("default".into(), None);
+        let mut chat = active();
+        chat.segment = Some(0);
+        chat.streamed = "Hello world".into();
+        assert!(!delta(
+            &json!({"segment":0,"offset":0,"text":"Hello world"}),
+            &mut chat,
+            &backend
+        ));
+        assert!(ui.events.try_recv().is_err());
+        assert!(!delta(
+            &json!({"segment":0,"offset":6,"text":"world again"}),
+            &mut chat,
+            &backend
+        ));
+        assert_eq!(ui.events.try_recv().unwrap(), Event::Delta(" again".into()));
+        assert_eq!(chat.streamed, "Hello world again");
+    }
+
+    #[test]
+    fn a_chunk_past_the_held_offset_asks_for_a_resync() {
+        let (_ui, backend) = bridge::pair("default".into(), None);
+        let mut chat = active();
+        chat.segment = Some(0);
+        chat.streamed = "held".into();
+        assert!(delta(
+            &json!({"segment":0,"offset":40,"text":"later"}),
+            &mut chat,
+            &backend
+        ));
+        assert_eq!(chat.streamed, "held");
+    }
+
+    #[test]
+    fn stream_offsets_count_utf16_units_and_never_split_a_pair() {
+        assert_eq!(utf16_len("\u{1f680}"), 2);
+        assert_eq!(utf16_len("\u{4f60}\u{597d}"), 2);
+        assert_eq!(utf16_skip("a\u{1f680}b", 1), Some(1));
+        assert_eq!(utf16_skip("a\u{1f680}b", 2), None);
+        assert_eq!(utf16_skip("a\u{1f680}b", 3), Some(5));
+    }
+
+    #[test]
+    fn the_stored_answer_fills_in_whatever_was_not_streamed() {
+        // A normal stream: only the unseen suffix is printed.
+        assert_eq!(unstreamed_text("Hello Mercury", "Hello"), Some(" Mercury"));
+        // Nothing left to print.
+        assert_eq!(unstreamed_text("Hello", "Hello"), None);
+        // The provider re-sent text, so the buffers differ mid-way: print from the
+        // first difference instead of hiding the end of the reply.
+        assert_eq!(
+            unstreamed_text("Hello Mercury", "Hello there"),
+            Some("Mercury")
+        );
+        assert_eq!(unstreamed_text("Hello", ""), Some("Hello"));
+        assert_eq!(unstreamed_text("", ""), None);
     }
 }

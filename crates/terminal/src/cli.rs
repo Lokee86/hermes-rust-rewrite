@@ -578,29 +578,71 @@ async fn chat_once(mut ui: Ui, prompt: String, quiet: bool) -> Result<()> {
         .send(Command::Send(prompt))
         .context("Gateway task is unavailable")?;
     let mut cancel_requested = false;
+    // A reply that ends without a newline must not swallow the error or notice
+    // that follows it on the same terminal row.
+    let mut open = false;
     let result = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                if cancel_requested { break Err(anyhow::anyhow!("Detached; resume this session to inspect cancellation")); }
+                if cancel_requested {
+                    break Err(anyhow::anyhow!("Detached; resume this session to inspect cancellation"));
+                }
                 cancel_requested = true;
                 let _ = ui.commands.send(Command::Cancel);
                 eprintln!("Mercury: cancelling turn (Ctrl-C again to detach)");
             }
-            event = ui.events.recv() => match event {
-                Some(Event::Draft(_) | Event::Intro(_) | Event::Notice(_) | Event::Reset | Event::Commands(_)) => {}
-                Some(Event::Session(id)) => if !quiet {eprintln!("Session: {}", terminal_text(&id));},
-                Some(Event::Delta(text)) => write_output(&text)?,
-                Some(Event::Error(error)) => break Err(anyhow::anyhow!(error)),
-                Some(Event::Done) => {
-                    write_output("\n")?;
-                    break if cancel_requested { Err(anyhow::anyhow!("Turn cancelled")) } else { Ok(()) };
+            event = ui.events.recv() => {
+                let Some(first) = event else {
+                    break Err(anyhow::anyhow!("Gateway connection ended before a complete reply"));
+                };
+                let mut queued = vec![first];
+                while queued.len() < 64 {
+                    match ui.events.try_recv() {
+                        Ok(event) => queued.push(event),
+                        Err(_) => break,
+                    }
                 }
-                Some(Event::Status(_)) | Some(Event::History { .. }) => {}
-                Some(Event::Busy(_)) => {}
-                Some(Event::Requests(requests)) => {
-                    if !requests.is_empty() { break Err(anyhow::anyhow!("A Mercury request needs your response. Review it with 'pending --session ID', then use 'respond' with its prompt ID and generation. The request remains pending.")); }
+                let mut finished = None;
+                for event in merge(queued) {
+                    match event {
+                        Event::Draft(_) | Event::Intro(_) | Event::Notice(_) | Event::Reset | Event::Commands(_) => {}
+                        Event::Session(id) => if !quiet { eprintln!("Session: {}", terminal_text(&id)); },
+                        Event::Delta(text) => {
+                            write_output(&text)?;
+                            open = !text.ends_with('\n');
+                        }
+                        Event::Error(error) => {
+                            if open {
+                                write_output("\n")?;
+                            }
+                            finished = Some(Err(anyhow::anyhow!(error)));
+                            break;
+                        }
+                        Event::Done => {
+                            write_output("\n")?;
+                            finished = Some(if cancel_requested {
+                                Err(anyhow::anyhow!("Turn cancelled"))
+                            } else {
+                                Ok(())
+                            });
+                            break;
+                        }
+                        Event::Status(_) | Event::Busy(_) => {}
+                        Event::History { .. } => {}
+                        Event::Requests(requests) => {
+                            if !requests.is_empty() {
+                                if open {
+                                    write_output("\n")?;
+                                }
+                                finished = Some(Err(anyhow::anyhow!("A Mercury request needs your response. Review it with 'pending --session ID', then use 'respond' with its prompt ID and generation. The request remains pending.")));
+                                break;
+                            }
+                        }
+                    }
                 }
-                None => break Err(anyhow::anyhow!("Gateway connection ended before a complete reply")),
+                if let Some(result) = finished {
+                    break result;
+                }
             }
         }
     };
@@ -620,23 +662,64 @@ fn write_output(text: &str) -> Result<()> {
 }
 
 async fn follow_session(mut ui: Ui) -> Result<()> {
+    let mut open = false;
     let result = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break Ok(()),
-            event = ui.events.recv() => match event {
-                Some(Event::Draft(_) | Event::Intro(_) | Event::Notice(_) | Event::Reset | Event::Commands(_)) => {}
-                Some(Event::Session(id)) => eprintln!("Session: {}", terminal_text(&id)),
-                Some(Event::History { user, text }) => write_output(&format!("{}: {}\n", if user { "You" } else { "Mercury" }, text))?,
-                Some(Event::Delta(text)) => write_output(&text)?,
-                Some(Event::Busy(false)) => break Ok(()),
-                Some(Event::Busy(true)) => {}
-                Some(Event::Requests(requests)) => {
-                    if !requests.is_empty() { break Err(anyhow::anyhow!("This session has a pending Mercury request. Use 'pending --session ID' to review it and 'respond' to answer it.")); }
+            event = ui.events.recv() => {
+                let Some(first) = event else {
+                    break Err(anyhow::anyhow!("Gateway connection ended"));
+                };
+                let mut queued = vec![first];
+                while queued.len() < 64 {
+                    match ui.events.try_recv() {
+                        Ok(event) => queued.push(event),
+                        Err(_) => break,
+                    }
                 }
-                Some(Event::Done) => { write_output("\n")?; break Ok(()); }
-                Some(Event::Status(status)) => eprintln!("Mercury: {}", terminal_text(&status)),
-                Some(Event::Error(error)) => break Err(anyhow::anyhow!(error)),
-                None => break Err(anyhow::anyhow!("Gateway connection ended")),
+                let mut finished = None;
+                for event in merge(queued) {
+                    match event {
+                        Event::Draft(_) | Event::Intro(_) | Event::Notice(_) | Event::Reset | Event::Commands(_) => {}
+                        Event::Session(id) => eprintln!("Session: {}", terminal_text(&id)),
+                        Event::History { user, text } => write_output(&format!(
+                            "{}: {}\n",
+                            if user { "You" } else { "Mercury" },
+                            text
+                        ))?,
+                        Event::Delta(text) => {
+                            open = !text.ends_with('\n');
+                            write_output(&text)?;
+                        }
+                        Event::Busy(true) => {}
+                        Event::Busy(false) => {
+                            finished = Some(Ok(()));
+                            break;
+                        }
+                        Event::Requests(requests) => {
+                            if !requests.is_empty() {
+                                finished = Some(Err(anyhow::anyhow!("This session has a pending Mercury request. Use 'pending --session ID' to review it and 'respond' to answer it.")));
+                                break;
+                            }
+                        }
+                        Event::Done => {
+                            write_output("\n")?;
+                            finished = Some(Ok(()));
+                            break;
+                        }
+                        Event::Status(status) => eprintln!("Mercury: {}", terminal_text(&status)),
+                        Event::Error(error) => {
+                            if open {
+                                write_output("\n")?;
+                            }
+                            finished = Some(Err(anyhow::anyhow!(error)));
+                            break;
+                        }
+                    }
+                }
+                if let Some(result) = finished {
+                    break result;
+                }
             }
         }
     };
@@ -711,7 +794,12 @@ async fn conversation(
             _=tokio::signal::ctrl_c()=>{
                 if handle_line(ui,&mut busy,"\u{3}".into())? {return Ok(false)}
             }
-            event=ui.events.recv()=>display_event(ui,&mut busy,event.context("Gateway connection ended")?)?,
+            event=ui.events.recv()=>{
+                let first=event.context("Gateway connection ended")?;
+                for event in batch(ui,first) {
+                    display_event(ui,&mut busy,event)?;
+                }
+            }
         }
     }
 }
@@ -767,6 +855,30 @@ fn route_input(ui: &mut Ui, busy: &mut bool, line: String) -> Result<()> {
     Ok(())
 }
 
+/// Drain everything already queued and merge adjacent streamed chunks: one
+/// screen update renders a whole burst instead of one redraw per token.
+fn batch(ui: &mut Ui, first: Event) -> Vec<Event> {
+    let mut events = vec![first];
+    while events.len() < 64 {
+        match ui.events.try_recv() {
+            Ok(event) => events.push(event),
+            Err(_) => break,
+        }
+    }
+    merge(events)
+}
+
+fn merge(events: Vec<Event>) -> Vec<Event> {
+    let mut merged: Vec<Event> = Vec::with_capacity(events.len());
+    for event in events {
+        match (merged.last_mut(), event) {
+            (Some(Event::Delta(previous)), Event::Delta(next)) => previous.push_str(&next),
+            (_, event) => merged.push(event),
+        }
+    }
+    merged
+}
+
 fn display_event(ui: &mut Ui, busy: &mut bool, event: Event) -> Result<()> {
     use crate::line_input::write;
     match event {
@@ -794,6 +906,7 @@ fn display_event(ui: &mut Ui, busy: &mut bool, event: Event) -> Result<()> {
         Event::Error(error) => {
             *busy = false;
             crate::line_input::status("Error")?;
+            crate::line_input::ensure_line()?;
             write(&format!("Mercury: {}\n", terminal_text(&error)))?;
         }
         Event::Draft(text) => crate::line_input::draft(&text)?,
