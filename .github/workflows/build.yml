@@ -226,6 +226,8 @@ jobs:
         with:
           bun-version: 1.4.5
           no-cache: true # a cache written by a pull request must not reach a release build
+      - name: Check WhatsApp bridge staging policy
+        run: python scripts/test_stage_whatsapp_bridge.py
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
