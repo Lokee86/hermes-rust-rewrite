@@ -227,6 +227,46 @@ Keep the source and its SQLite sidecars (`-wal`, `-shm`, `-journal`) separate fr
 
 With `--json` a completed batch prints `imported`, `already_imported`, `failed`, `first_failure` and `warnings`. Any failed conversation makes the command exit nonzero after printing the report. Fix the source or destination problem and repeat the command to retry. An unreadable database fails before the batch begins.
 
+### Import a reviewed Hermes profile
+
+Use `import-profile` when moving supported projects, attachments, persona, memory,
+settings, skills and routines as well as history. Both installed launchers expose
+this local command without starting a gateway, model or messaging connection.
+Keep Hermes closed while reviewing and importing. The source and destination
+must be separate folders, with neither inside the other.
+
+```sh
+mercury-gateway import-profile preview --source "/path/to/hermes-profile" --data-dir "/path/to/mercury-profile" --plan "/path/to/review.json" --json
+mercury gateway import-profile apply --plan "/path/to/review.json" --data-dir "/path/to/mercury-profile" --review REVIEW_ID --json
+```
+
+Preview writes a **new** review file outside both profiles (owner read/write only on Unix). It does not open or
+create the destination. Inspect `plan.source`, `plan.destination`,
+`plan.preview.items` and `plan.workspaces` in that file. Items explain what is
+preserved, transformed, skipped or requires sign-in; no credential values are
+included. The JSON output includes the same plan and its `review_id`. Replace
+`REVIEW_ID` with the complete ID of the plan you inspected. Apply requires both
+that ID and the explicit matching `--data-dir`; it never guesses a destination.
+
+For a missing workspace, add `--workspace "/old/folder" "/existing/local/folder"`
+to **preview**. Repeat it for other missing workspaces. The saved plan binds those
+replacements to their resolved local folders. Inspect the new plan before applying
+it. Changing a source, plan, destination or replacement requires another preview
+and a new review file. The [library's conversion limits](../library/README.md#preview-a-whole-hermes-profile)
+still apply. Preview fingerprints database contents, routine definitions and skill
+files as well as the library's attachment and profile-text digests.
+
+Success exits 0. Invalid arguments, stale reviews and import failures exit nonzero.
+An apply failure may leave completed chats and projects in the destination; inspect
+the error, fix the destination problem and retry the **same** apply command. Keep
+the source snapshot in the same folder. Existing chats, their edits and copied
+attachments are reused. If you change the source to fix a problem, preview again.
+A successful apply prints project and conversation counts, skill reviews, paused
+routines and pending actions; `--json` includes native chat IDs and per-chat
+warnings and skill review IDs. Skills stay in review, routines stay paused and accounts require normal
+sign-in. Inspect pending actions before using the imported work. See
+[whole-profile recovery](../../docs/local-runtime.md#recover-a-whole-profile-import).
+
 ### Install and update a profile distribution
 
 `profile install` and `profile update` work on the profile store before any gateway starts, so they need no running owner. `profile show` prints the distribution a profile came from.

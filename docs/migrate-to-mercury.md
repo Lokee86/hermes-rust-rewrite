@@ -8,7 +8,7 @@ Try Mercury with a chat you already have, without replacing your Hermes installa
 
 ## Overview
 
-Mercury can copy one chat, a set of search results or every conversation in a Hermes history database. The original stays unchanged. New messages in either app won’t show up in the other.
+Mercury can copy one chat, a set of search results or every conversation in a Hermes history database. The installed command line also offers a reviewed whole-profile import. The original stays unchanged. New messages in either app won’t show up in the other.
 
 ## Try it alongside Hermes
 
@@ -47,7 +47,22 @@ Check the totals for new, previously imported and failed conversations. A failed
 | Attachments | The session picker does not restore attachments into the chat. Review the source archive if you need to inspect the original data. |
 | Profiles and connections | The session picker does not move projects, persona, memory notes, skills, routines, provider settings or credentials. Choose your Mercury project and reconnect your accounts separately. |
 
-For integration authors, the library also has a [whole-profile preview and import](../crates/library/README.md#preview-a-whole-hermes-profile). It can handle supported attachments, projects and profile files, but it is not what the desktop’s **Import sessions** button runs.
+## Bring a whole profile from the command line
+
+Use the installed [whole-profile CLI](../crates/gateway/README.md#import-a-reviewed-hermes-profile)
+for supported projects, attachments, persona, memory, preferences, skills and
+routines. Keep Hermes closed, preview into a new review file, and inspect its
+source, destination, item dispositions and workspace mappings. Apply with that
+file's review ID and the same explicit destination. Preview again when the source
+or a mapping changes. The desktop's **Import sessions** button continues to copy
+history only.
+
+Imported skills need review, routines stay paused and messaging connections and
+provider accounts need normal review and sign-in. Retry the same unchanged plan
+and source folder after an interrupted import; completed copies and destination
+edits remain. Keep the original profile until you have checked your chats,
+attachments and workspaces. Integration authors can use the same
+[library preview and importer](../crates/library/README.md#preview-a-whole-hermes-profile).
 
 ## Related docs
 

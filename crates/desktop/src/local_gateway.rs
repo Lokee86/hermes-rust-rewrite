@@ -20,7 +20,7 @@ pub(super) fn attach_cli_console(
     [missing_output, missing_error]: [bool; 2], attach: impl FnOnce(),
 ) {
     let command = if role == Some("gateway") { action.and_then(std::ffi::OsStr::to_str) } else { role };
-    if matches!(command, Some("status" | "drain" | "import-sessions" | "-h" | "--help" | "-V" | "--version"))
+    if matches!(command, Some("status" | "drain" | "import-sessions" | "import-profile" | "-h" | "--help" | "-V" | "--version"))
         && missing_output && missing_error
     {
         attach();
@@ -34,10 +34,10 @@ fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
         attach_cli_console(role, action, [output, error], || attached = true);
         attached
     };
-    for command in ["status", "drain", "import-sessions", "-h", "--help", "-V", "--version", "run", "host"] {
+    for command in ["status", "drain", "import-sessions", "import-profile", "-h", "--help", "-V", "--version", "run", "host"] {
         for (missing_output, missing_error) in [(true, true), (true, false), (false, true), (false, false)] {
             let expected = match command {
-                "status" | "drain" | "import-sessions" | "-h" | "--help" | "-V" | "--version" => missing_output && missing_error,
+                "status" | "drain" | "import-sessions" | "import-profile" | "-h" | "--help" | "-V" | "--version" => missing_output && missing_error,
                 _ => false,
             };
             assert_eq!(

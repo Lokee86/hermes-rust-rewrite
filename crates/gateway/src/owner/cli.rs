@@ -2,6 +2,7 @@ mod admin;
 mod chat;
 mod client;
 mod import_sessions;
+mod import_profile;
 mod operator;
 mod service;
 mod skills;
@@ -88,6 +89,7 @@ fn help(language: Language) -> String {
         language.select("Use ", "批量导入会话：", "批次匯入會話："),
         "mercury-gateway import-sessions --help",
         language.select(" to copy local conversations.", "", ""),
+        "\nmercury-gateway import-profile --help",
         "\n",
         language.select("Use ", "无界面 Telegram：", "無介面 Telegram："),
         "mercury-gateway gateway telegram --help",
@@ -119,6 +121,7 @@ fn help(language: Language) -> String {
 enum Module {
     Client,
     ImportSessions,
+    ImportProfile,
     Password,
     Skills,
     Service,
@@ -131,6 +134,7 @@ impl Module {
         match argument {
             "client" => Some(Self::Client),
             "import-sessions" => Some(Self::ImportSessions),
+            "import-profile" => Some(Self::ImportProfile),
             "password" => Some(Self::Password),
             "skills" => Some(Self::Skills),
             "service" => Some(Self::Service),
@@ -144,6 +148,7 @@ impl Module {
         match self {
             Self::Client => client::run(args).await,
             Self::ImportSessions => import_sessions::run(args),
+            Self::ImportProfile => import_profile::run(args),
             Self::Password => password::run(args).await,
             Self::Skills => skills::run(args).await,
             Self::Service => service::run(args).await,

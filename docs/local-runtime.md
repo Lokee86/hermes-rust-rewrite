@@ -198,7 +198,7 @@ If the destination folder moves or is replaced during an inspection or import, t
 
 Keep the original profile and its reviewed snapshot intact. Pause work on the
 source before switching to Mercury. If importing stops, reopen the same Mercury
-profile and [retry the unchanged snapshot from its original folder](../crates/library/README.md#resume-an-interrupted-profile-import).
+profile and [retry the unchanged snapshot from its original folder](../crates/library/README.md#resume-an-interrupted-profile-import). With the [installed CLI](../crates/gateway/README.md#import-a-reviewed-hermes-profile), repeat `import-profile apply` with the same review file, review ID and explicit destination. A changed source requires a new preview.
 Check the imported chats, attachments and workspace paths before activating any
 routine. Run a schedule on only one side.
 
