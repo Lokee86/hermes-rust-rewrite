@@ -123,6 +123,12 @@ cargo test --locked --workspace --features mercury-cliproxyapi-launcher/gateway 
   --no-fail-fast --test cli_admin --test provider --test session_loop --test skill_curator
 ```
 
+## Verify the packaged OpenAI adapter
+
+The three Desktop package scripts compile the optional inbound adapter and run [the loopback check](../scripts/smoke-openai-server.py) against the staged launcher. Run it again after extracting a package with `python3 scripts/smoke-openai-server.py /path/to/mercury`. Use the executable inside the app bundle on macOS or `Mercury.exe` on Windows. Add `--expect-version` with the expected gateway version to detect a mismatch.
+
+The check uses a temporary profile and a local provider. It requires working health checks with the adapter disabled and a successful authenticated response with it enabled. It restarts both ways and retrieves the same response without repeating the provider call. See [the integration guide](../crates/plugins/openai/README.md) for availability and setup.
+
 ## Refresh the gateway inventory
 
 The [Rust inventory test](../crates/gateway/src/gateway_inventory.rs) compares the [method table](../FEATURE_PARITY.md#gateway-contract-inventory) and [counts](../API_PARITY_REPORT.md#advertised-methods) with the compiled registrations used by `rpc.discover`. The default gateway enables Reliquary. The inventory excludes runtime adapter registrations and caller-specific filters. A matching name still needs a client test for its request, response and effects.
