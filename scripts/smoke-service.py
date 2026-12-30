@@ -72,7 +72,9 @@ def check_package(executable, report):
             report["stage"] = "reconnect and duplicate owner"
             status = json.loads(command("gateway", "status", "--data-dir", str(profile)).stdout)
             assert status["pid"] == first.pid
-            command(*arguments[1:], success=False, timeout=15)
+            # A duplicate launch exits successfully without publishing a new listener.
+            duplicate = command(*arguments[1:], timeout=15)
+            assert not duplicate.stdout.strip(), "duplicate published another listener"
             assert json.loads(command("gateway", "status", "--data-dir", str(profile)).stdout)["pid"] == first.pid
             assert first.poll() is None
             report["checks"].append("second client reconnect and one active owner")
@@ -111,6 +113,8 @@ def main():
     parser.add_argument("executable", type=Path)
     parser.add_argument("--report", required=True, type=Path)
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("Run without -O so lifecycle checks are active")
     executable = args.executable.resolve(strict=True)
     report = {"ok": False, "os": platform.system(), "os_version": platform.mac_ver()[0], "cpu": platform.machine(),
               "sha256": hashlib.sha256(executable.read_bytes()).hexdigest(), "checks": [],
