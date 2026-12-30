@@ -125,6 +125,61 @@ If migration stops, keep both directories and the pending copy. Resolve the repo
 
 Mercury saves a custom SSH executable path in `connection.json` as `ssh.agent_path` and reads the previous `ssh.hermes_path` field. A remote stock installation still uses its own `hermes` command and `HERMES_HOME`.
 
+### Rehearse sequential package swaps on an isolated profile
+
+Use the [profile continuity check](../scripts/smoke-profile-swaps.py) with three
+verified, already extracted package executables in stable-to-candidate order:
+
+```sh
+python3 scripts/smoke-profile-swaps.py \
+  /packages/stable/Mercury.app/Contents/MacOS/mercury \
+  /packages/first/Mercury.app/Contents/MacOS/mercury \
+  /packages/second/Mercury.app/Contents/MacOS/mercury \
+  --report /absolute/path/to/new-profile-swap-report.json
+```
+
+The harness requires Python 3 and uses a private short directory under `/tmp`.
+Every child has an isolated home, data and temporary directory and an allowlisted
+environment. A local HTTP fixture emits one fixed model reply per submitted
+turn. No external provider, installer, updater, service registration, existing
+home or personal profile is used. The JSON report records the actual package
+versions, executable SHA-256 digests, OS/CPU and completed checks; it is created
+with owner-only permissions at a new path.
+
+The stable package creates a completed chat through its HTTP run API. After
+SIGTERM and exit, the harness copies the entire isolated profile as a backup.
+The first and second packages each reopen that chat and append a turn using the
+same session ID. The main packages also import a separate synthetic history,
+append another source turn, and verify one stored copy containing each imported
+user row once. The source database bytes remain unchanged by each import. Stable
+`v0.5.0` has no `import-sessions` command, so initial population uses the local
+model fixture instead of assuming that helper exists.
+
+After stopping the second package, the harness retains that candidate profile
+separately and restores the original backup to the original path. It checks
+byte-for-byte file equality before reopening the restored chat with stable.
+The original turn is present and both later turns are absent. The retained
+candidate copy and the backup remain unchanged through that check. All test
+processes and temporary fixture data are removed after the run. With real data,
+retain the candidate copy separately: restoring an earlier backup does not
+recover turns created after it.
+
+| Executable sequence tested on macOS 27.0.1 arm64 | Executable SHA-256 |
+| --- | --- |
+| `v0.5.0` | `b4425a13b6f04859be81a89fb212bb8210fa98f29e93d89553faf85b7b0a25e9` |
+| `v0.5.0-main.2811` | `ac9ce01823a5da6aa7ff173df2afd0fe1df14147180202feb2701c22c1b5c615` |
+| `v0.5.0-main.2860` | `94a9559f3c2c9960fc5749010ff289d999e9fced5a18223bc633305ca700383f` |
+
+All four checks passed with exactly three localhost model requests. These are
+sequential selections of existing app-bundle executables, using the same profile;
+they do not install or replace an application. They provide no evidence for
+updater download/channel filtering, interrupted installation, automatic relaunch,
+clean boot, real providers, attachments, cross-client approvals, cancellation or
+other operating systems. Keep [the upgrade rehearsal](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1077)
+open for those remaining checks. Never open a newer live profile with an older
+package based solely on this result; the rollback here uses its stopped-profile
+backup.
+
 ### Restore an export
 
 For native backups, open the backup screen, choose the JSON file and review the preview before restoring. New files end in `.mercury-native.json` and use `mercury.native.profile-backup` version 1. Existing `.hermes-native.json` files with the old format ID still open. For a profile archive, use the profile importer with either `.mercury-profile.tar.gz` or `.hermes-profile.tar.gz`. Keep the original export until you have checked the restored profile.
