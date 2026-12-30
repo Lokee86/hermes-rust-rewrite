@@ -367,6 +367,22 @@ pub(crate) fn read_document_in(db: &Connection, name: &str) -> Result<Option<Doc
     Ok(Some(Document { body, records }))
 }
 
+/// Whether a document has been stored, without reading its records.
+pub fn document_exists(db: &Connection, name: &str) -> Result<bool> {
+    Ok(document_body(db, name)?.is_some())
+}
+
+/// One stored record's body, without decoding the document's other records.
+pub fn read_record(db: &Connection, document: &str, kind: &str, id: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT body FROM records WHERE document = ?1 AND kind = ?2 AND id = ?3",
+            params![document, kind, id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// Write what differs from `before`, which the caller read under its own lock.
 pub fn write_document(db: &mut Connection, name: &str, before: Option<&Document>, after: &Document) -> Result<()> {
     if before == Some(after) {
@@ -412,6 +428,20 @@ pub(crate) fn write_document_in(change: &Transaction<'_>, name: &str, before: Op
             }
         }
     }
+    Ok(())
+}
+
+/// Replace one stored record's body in place, keeping its position and every other
+/// record, and advance the document revision. A record that is not stored is refused.
+pub fn rewrite_record(db: &mut Connection, document: &str, kind: &str, id: &str, body: &str) -> Result<()> {
+    let change = writing(db)?;
+    let changed = change.execute(
+        "UPDATE records SET body = ?1 WHERE document = ?2 AND kind = ?3 AND id = ?4",
+        params![body, document, kind, id],
+    )?;
+    ensure!(changed == 1, "Missing record {id} in {document}");
+    change.execute("UPDATE documents SET revision = revision + 1 WHERE name = ?1", [document])?;
+    change.commit().context("Could not save to the chat database")?;
     Ok(())
 }
 
@@ -629,5 +659,45 @@ mod tests {
         Connection::open(dir.path().join(FILE)).unwrap().execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
         let journal: String = open(dir.path()).unwrap().query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
         assert_eq!(journal, "wal");
+    }
+
+    #[test]
+    fn one_record_reads_and_rewrites_without_touching_its_neighbours() {
+        let dir = tempfile::tempdir().unwrap();
+        let row = |kind: &str, id: &str, body: &str| (kind.to_owned(), id.to_owned(), body.to_owned());
+        let first = Document {
+            body: "{\"head\":true}".into(),
+            records: vec![
+                row("project", "p", "3"),
+                row("session", "a", "1"),
+                row("session", "b", "2"),
+            ],
+        };
+        let mut db = open(dir.path()).unwrap();
+        assert!(!document_exists(&db, "catalog").unwrap());
+        assert_eq!(read_record(&db, "catalog", "session", "b").unwrap(), None);
+        assert!(rewrite_record(&mut db, "catalog", "session", "b", "x").is_err());
+        assert!(!document_exists(&db, "catalog").unwrap());
+        write_document(&mut db, "catalog", None, &first).unwrap();
+        assert!(document_exists(&db, "catalog").unwrap());
+        assert!(!document_exists(&db, "other").unwrap());
+        assert_eq!(read_record(&db, "catalog", "session", "b").unwrap().as_deref(), Some("2"));
+        assert_eq!(read_record(&db, "catalog", "session", "missing").unwrap(), None);
+        assert_eq!(read_record(&db, "catalog", "project", "b").unwrap(), None);
+        rewrite_record(&mut db, "catalog", "session", "b", "changed").unwrap();
+        assert_eq!(document_revision(dir.path(), "catalog").unwrap(), Some(2));
+        let expected = Document {
+            body: first.body.clone(),
+            records: vec![
+                row("project", "p", "3"),
+                row("session", "a", "1"),
+                row("session", "b", "changed"),
+            ],
+        };
+        assert_eq!(read_document(&mut db, "catalog").unwrap().as_ref(), Some(&expected));
+        let error = rewrite_record(&mut db, "catalog", "session", "missing", "x").unwrap_err();
+        assert!(error.to_string().contains("Missing record missing in catalog"), "{error}");
+        assert_eq!(read_document(&mut db, "catalog").unwrap().as_ref(), Some(&expected));
+        assert_eq!(document_revision(dir.path(), "catalog").unwrap(), Some(2));
     }
 }
