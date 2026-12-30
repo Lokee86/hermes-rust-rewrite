@@ -287,6 +287,10 @@ async fn bundled_gateway_registers_discord_for_the_profile_owner() {
             methods.contains(&json!(format!("messaging.profile.qqbot.{method}"))),
             cfg!(feature = "qqbot")
         );
+        assert_eq!(
+            methods.contains(&json!(format!("messaging.profile.ntfy.{method}"))),
+            cfg!(feature = "ntfy")
+        );
     }
     let connection = client
         .request("messaging.profile.discord.create", json!({"name":"discord","settings":{}}))
