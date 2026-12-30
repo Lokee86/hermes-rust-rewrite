@@ -7,6 +7,7 @@ pub(crate) mod submission;
 pub(crate) use self::submission::{Delivery, Origin, PendingSubmission, kept_target, retry_interrupt};
 pub(super) mod listing;
 pub(super) mod machines;
+mod redirect;
 mod rules;
 use self::rules::{draft_after_open, has_workspace, scope_flags, still_draft};
 #[cfg(test)]
@@ -14,6 +15,8 @@ mod plugin_command_tests;
 #[cfg(test)]
 #[path = "chat_view/quick_entry_tests.rs"]
 mod quick_entry_tests;
+#[cfg(test)]
+mod redirect_tests;
 #[cfg(test)]
 mod stock_transcript_tests;
 
@@ -1675,12 +1678,15 @@ impl Mercury {
         if generation != self.chat.submission_generation { return Task::none(); }
         self.chat.submitting = false;
         self.chat.submitting_cancel = None;
-        if let Err(e) = result {
-            // Quick Entry closed when it sent; offer the capture there again.
-            self.keep_capture_for_retry(&id);
-            self.error(e);
-            return Task::none();
-        }
+        let receipt = match result {
+            Ok(value) => value,
+            Err(e) => {
+                // Quick Entry closed when it sent; offer the capture there again.
+                self.keep_capture_for_retry(&id);
+                self.error(e);
+                return Task::none();
+            }
+        };
         let capture = self.chat.pending.as_ref().is_some_and(|pending| pending.id == id && pending.origin == Origin::QuickEntry);
         if capture { self.quick_entry.delivered(); }
         let Some(pending) = self.chat.pending.take() else { return Task::none(); };
@@ -1694,16 +1700,16 @@ impl Mercury {
                 self.error(e);
             }
         }
-        self.fresh_draft = false;
-        if let Some(current) = &self.current {
-            self.tabs.committed(&current.id);
-        }
-        self.save_tabs();
         #[cfg(feature = "prompt-history")]
         {
             let task = crate::profile_settings::recall_sent(self, &id, pending.params["text"].as_str());
             self.chat.tasks.push(task);
         }
+        let source_sid = self.chat.sid.clone().unwrap_or_default();
+        if let Some(target) = redirect::extract_admitted_session(&receipt, &source_sid) { return self.follow_redirected_session(&source_sid, target); }
+        self.fresh_draft = false;
+        if let Some(current) = &self.current { self.tabs.committed(&current.id); }
+        self.save_tabs();
         self.follow_submission()
     }
     fn apply_projects(&mut self, result: Result<Value, String>) {
