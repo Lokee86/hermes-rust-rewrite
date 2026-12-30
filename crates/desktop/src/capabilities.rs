@@ -113,6 +113,8 @@ const HERO_ASPECT: f32 = 3.6;
 fn crop(bytes: &'static [u8], aspect: f32) -> image::Handle {
     let Ok(decoded) = ::image::load_from_memory(bytes) else { return image::Handle::from_bytes(bytes) };
     let (w, h) = (decoded.width(), decoded.height());
+    // Bundled catalog art is stored pre-cropped to the banner aspect; other art is centre-cropped here.
+    if (w as f32 / aspect) as u32 == h { return image::Handle::from_rgba(w, h, decoded.into_rgba8().into_raw()) }
     let (cw, ch) = if w as f32 / h as f32 > aspect { ((h as f32 * aspect) as u32, h) } else { (w, (w as f32 / aspect) as u32) };
     let rgba = decoded.crop_imm((w - cw) / 2, (h - ch) / 2, cw, ch).to_rgba8();
     image::Handle::from_rgba(cw, ch, rgba.into_raw())
@@ -1169,6 +1171,16 @@ fn toolsets(app: &Mercury) -> Element<'_, Message> {
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+
+    #[test]
+    fn bundled_catalog_artwork_is_stored_pre_cropped_to_the_hero_aspect() {
+        for (name, bytes) in [("card one", ART_ONE), ("feature", ART_FEATURE), ("main", ART_MAIN), ("card two", ART_TWO)] {
+            let decoded = ::image::load_from_memory(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (w, h) = (decoded.width(), decoded.height());
+            assert_eq!((w as f32 / HERO_ASPECT) as u32, h, "{name} is {w}x{h}, not pre-cropped to the hero banner");
+            assert!(matches!(crop(bytes, HERO_ASPECT), image::Handle::Rgba { width, height, .. } if (width, height) == (w, h)), "{name} should not be cropped again");
+        }
+    }
 
     #[test]
     fn toolsets_include_native_media_and_only_bundled_image_generation() {
