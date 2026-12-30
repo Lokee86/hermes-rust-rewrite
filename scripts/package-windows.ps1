@@ -43,6 +43,8 @@ try {
     $global:LASTEXITCODE = 0
     # The loader finds python3XX.dll and the VC runtime next to the executable.
     Get-ChildItem $prefix -File | Where-Object { $_.Name -match '^(python3\d*|vcruntime140(_1)?)\.dll$' } | Copy-Item -Destination $root
+    & $env:PYO3_PYTHON "scripts/deduplicate-windows-python.py" $root --verify-runtime
+    if ($LASTEXITCODE -ne 0) { throw "Bundled Python DLL inventory or runtime probe failed ($LASTEXITCODE)" }
     $reported = & (Join-Path $root "mercury-python-host.exe") --version
     if ($LASTEXITCODE -ne 0 -or $reported -notmatch '\\Mercury\\python$') { throw "mercury-python-host does not run the bundled Python: $reported" }
     Copy-Item "assets/icon.ico" "$root/Mercury.ico"

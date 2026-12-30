@@ -181,6 +181,8 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
+      - name: Check Windows Python DLL inventory policy
+        run: python scripts/test_deduplicate_windows_python.py
       - run: rustup update stable
       - if: github.event_name == 'pull_request'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
