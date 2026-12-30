@@ -217,6 +217,27 @@ Each turn records milliseconds from input submission to acceptance, provider arr
 
 Set `MERCURY_STAGE_TIMINGS=1` for the gateway to print one aggregate `MERCURY_STAGE_TIMINGS` JSON line to stderr when it drains; the harness sets it for its gateway. The line carries a count, total and maximum in microseconds for `admission.hooks`, `admission`, `admission.lock`, `catalog.wait`, `database.wait`, `persistence`, `history.prepare` and `delivery`. Only stage names and durations are kept: prompts, credentials and paths never enter the summary. Disabled, a sample reads no clock and takes no lock.
 
+## Measure macOS executable contributors
+
+Use [the Mach-O report](../scripts/measure-link-map.py) on a thin arm64 or x86_64 executable. Without a map it reports the SHA-256 digest, file size and file-backed sections. Keep the map private because it contains paths and symbol names. The report excludes these and checks that architecture, section addresses and sizes agree. Only use the map created by the same link. Layout checks cannot prove provenance.
+
+Use a clean output directory for each build. Record the revision, lockfile digest, target, `rustc -Vv`, Xcode version and feature list from [the package script](../scripts/package-macos.sh). Run from the same checkout and packaging environment, keeping the same features for all three runs.
+
+```sh
+python3 scripts/test_measure_link_map.py
+export CARGO_TARGET_DIR="$(mktemp -d)"
+features=embedded-herdr
+time cargo rustc --locked --release -p mercury-cliproxyapi-launcher \
+  --features "$features" --bin mercury-cliproxyapi-desktop -- \
+  -C "link-arg=-Wl,-map,$CARGO_TARGET_DIR/desktop.map"
+python3 scripts/measure-link-map.py "$CARGO_TARGET_DIR/release/mercury-cliproxyapi-desktop" \
+  --map "$CARGO_TARGET_DIR/desktop.map" > "$CARGO_TARGET_DIR/contributors.json"
+```
+
+Start with the repository release settings, then repeat in separate shells with only `CARGO_PROFILE_RELEASE_LTO=thin` or only `CARGO_PROFILE_RELEASE_OPT_LEVEL=s`. Leave stripping and panic behavior unchanged. Compare the stripped executables and staged packages. Record clean build and final link times separately, then repeat startup, first response, throughput and tail latency measurements on the same profile before adopting a change.
+
+The ranked rows charge each live range to the object that emitted it. The archive suffix distinguishes builds of the same crate. Zero-fill, zero-length aliases and dead symbols contribute nothing. Bytes without a named range and bytes outside sections are reported separately. Inlining, generic instantiations and LTO can move code between owners. A row alone cannot establish how many bytes removing a dependency would save.
+
 ## Refresh the desktop guide captures
 
 For Chinese captures, start with a separate empty `MERCURY_DATA_DIR` for each script. Put `{"language":"zh-Hans"}` or `{"language":"zh-Hant"}` in its `appearance-preferences.json`, set `MERCURY_SHOTS` to an empty output directory and `HERMES_HOME` to a disposable upstream home. Run `cargo test --locked -p mercury-desktop --lib -- screens::capture_screens --exact --ignored`. Compare the welcome screen, model setup, command picker and compact settings layout in both sets.
