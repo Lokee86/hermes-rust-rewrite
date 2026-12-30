@@ -329,6 +329,21 @@ fn https_on(url: &str, host_suffix: &str) -> Result<String> {
     ensure!(parsed.scheme() == "https" && parsed.host_str().is_some_and(|h| h == host_suffix || h.ends_with(&format!(".{host_suffix}"))), "Unexpected sign-in page origin");
     Ok(parsed.to_string())
 }
+/// MiniMax still returns `www.minimax.io/oauth-authorize`, which now redirects to its marketing
+/// page; the approval page is on `platform.minimax.io`. Rewrite only that host and path, keeping
+/// the query, and show every other URL as returned.
+fn normalize_minimax_verification_uri(uri: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(uri) else { return uri.to_owned() };
+    if matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|host| host.eq_ignore_ascii_case("www.minimax.io"))
+        && parsed.username().is_empty() && parsed.password().is_none() && parsed.port().is_none()
+        && parsed.path().trim_end_matches('/') == "/oauth-authorize"
+        && parsed.set_host(Some("platform.minimax.io")).is_ok()
+    {
+        return parsed.to_string();
+    }
+    uri.to_owned()
+}
 
 async fn xai_token_endpoint(client: &Client) -> Result<String> {
     let body: Value = client.get(format!("{XAI_ISSUER}/.well-known/openid-configuration")).send().await?.json().await?;
@@ -364,7 +379,7 @@ pub async fn begin(id: &str) -> Result<DeviceLogin> {
             ensure!(response.status().is_success(), "MiniMax sign-in returned HTTP {}", response.status());
             let body: Value = response.json().await?;
             ensure!(body["state"].as_str() == Some(state.as_str()), "MiniMax sign-in state mismatch");
-            let url = https_on(body["verification_uri"].as_str().context("Missing verification URL")?, "minimax.io")?;
+            let url = https_on(&normalize_minimax_verification_uri(body["verification_uri"].as_str().context("Missing verification URL")?), "minimax.io")?;
             let code: String = body["user_code"].as_str().context("Missing user code")?.into();
             let ttl = expiry_unix(body["expired_in"].as_i64().unwrap_or(600)).saturating_sub(now()).clamp(60, 3600) as u64;
             (url, code.clone(), json!({"user_code":code,"verifier":verifier}), ttl, body["interval"].as_u64().map(|ms| if ms > 100 { ms / 1000 } else { ms }).unwrap_or(2).max(1))
@@ -1493,6 +1508,24 @@ pub(super) mod tests {
             std::future::ready(Err(anyhow::anyhow!("Custom endpoints must not borrow an account")))
         }).await.unwrap();
         assert!(resolved.api_key.is_empty());
+    }
+
+    #[test]
+    fn minimax_sign_in_rewrites_only_the_stale_approval_url() {
+        for (returned, shown) in [
+            ("https://www.minimax.io/oauth-authorize?user_code=ABC-123&client=Mercury",
+             "https://platform.minimax.io/oauth-authorize?user_code=ABC-123&client=Mercury"),
+            ("https://WWW.minimax.io/oauth-authorize/?user_code=ABC-123",
+             "https://platform.minimax.io/oauth-authorize/?user_code=ABC-123"),
+            ("https://platform.minimax.io/oauth-authorize?user_code=ABC-123",
+             "https://platform.minimax.io/oauth-authorize?user_code=ABC-123"),
+            ("https://www.minimax.io/account?user_code=ABC-123", "https://www.minimax.io/account?user_code=ABC-123"),
+            ("https://minimax.io/verify", "https://minimax.io/verify"),
+            ("https://www.minimaxi.com/oauth-authorize?user_code=ABC-123",
+             "https://www.minimaxi.com/oauth-authorize?user_code=ABC-123"),
+        ] {
+            assert_eq!(normalize_minimax_verification_uri(returned), shown, "{returned}");
+        }
     }
 
     #[test]
