@@ -122,8 +122,10 @@ fn a_plugin_registers_tools_and_hooks_through_the_rust_ctx() {
     std::fs::write(plugin.join("__init__.py"), PLUGIN).unwrap();
     let mut cmd = fixture_command(&dir, &plugin);
     cmd.env("PLUGIN_CONFIG_VOLUME", "loud").env_remove("MERCURY_TEST_UNSET_KEY");
-    let mut host = Host::spawn(cmd);
+    check_tool_callbacks(Host::spawn(cmd));
+}
 
+fn check_tool_callbacks(mut host: Host) {
     let hello = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
     assert_eq!(hello["result"]["capabilities"]["experimental"]["hermes"]["hooks"], json!(["pre_tool_call"]));
 
@@ -243,13 +245,17 @@ fn launch_plugin(src: &str, allow_services: bool) -> (tempfile::TempDir, Host) {
     std::fs::create_dir(&plugin).unwrap();
     std::fs::write(plugin.join("__init__.py"), src).unwrap();
     let mut cmd = fixture_command(&dir, &plugin);
+    fixture_services(&mut cmd, &dir, allow_services);
+    (dir, Host::spawn(cmd))
+}
+
+fn fixture_services(cmd: &mut Command, dir: &tempfile::TempDir, allow_services: bool) {
     cmd.env("PLUGIN_CONFIG_TRACE", dir.path().join("trace"));
     if allow_services {
         cmd.env("HERMES_PLUGIN_SERVICES", "1");
     } else {
         cmd.env_remove("HERMES_PLUGIN_SERVICES");
     }
-    (dir, Host::spawn(cmd))
 }
 
 #[test]
@@ -273,9 +279,7 @@ def register(ctx):
     host.expect_exit();
 }
 
-#[test]
-fn an_unsupported_registration_class_is_declared_rather_than_silently_ignored() {
-    let (_fixture, mut host) = launch_plugin(r#"
+const INCOMPATIBLE: &str = r#"
 def register(ctx):
     ctx.register_tool("echo", "fixture", {"name": "echo", "parameters": {"type": "object"}}, lambda args: args)
     try:
@@ -284,7 +288,15 @@ def register(ctx):
         pass
     else:
         raise AssertionError("unsupported registrar returned")
-"#, false);
+"#;
+
+#[test]
+fn an_unsupported_registration_class_is_declared_rather_than_silently_ignored() {
+    let (_fixture, host) = launch_plugin(INCOMPATIBLE, false);
+    check_refusal(host);
+}
+
+fn check_refusal(mut host: Host) {
     let described = host.request("hermes/describe", json!({}));
     assert_eq!(described["result"]["unsupported"], json!(["class:browser_provider"]),
         "the reply names the declared class, not the method the package called");
@@ -476,9 +488,12 @@ def register(ctx):
 }
 
 fn fixture_command(dir: &tempfile::TempDir, plugin: &Path) -> Command {
+    fixture_program(Command::new(env!("CARGO_BIN_EXE_mercury-python-host")), dir, plugin)
+}
+
+fn fixture_program(mut command: Command, dir: &tempfile::TempDir, plugin: &Path) -> Command {
     let stock_home = std::path::absolute(dir.path()).unwrap().join("mercury-home");
     std::fs::create_dir_all(&stock_home).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_mercury-python-host"));
     command
         .arg("serve")
         .arg(plugin)
@@ -593,9 +608,7 @@ def register(ctx):
     host.expect_exit();
 }
 
-#[test]
-fn plugin_contributions_have_typed_registration_and_owned_disposal() {
-    let (_fixture, mut host) = launch_plugin(r#"
+const CONTRIBUTIONS: &str = r#"
 class Memory:
     name = "fixture-memory"
     def initialize(self, session_id):
@@ -620,7 +633,15 @@ def register(ctx):
         return "disposed"
 
     ctx.register_command("dispose", dispose)
-"#, false);
+"#;
+
+#[test]
+fn plugin_contributions_have_typed_registration_and_owned_disposal() {
+    let (_fixture, host) = launch_plugin(CONTRIBUTIONS, false);
+    check_contributions(host);
+}
+
+fn check_contributions(mut host: Host) {
     let metadata = host.request("hermes/describe", json!({}));
     assert_eq!(metadata["result"]["contributions"], json!([
         {"kind":"command","key":"dispose"},
@@ -680,34 +701,41 @@ def register(ctx):
     host.expect_exit();
 }
 
-#[test]
-fn plugin_state_distinguishes_the_default_profile_from_a_profile_named_main() {
-    let (_dir, mut host) = launch_plugin(r#"
+const STATEFUL: &str = r#"
 def register(ctx):
     def mode(raw, session_key):
         if raw:
             ctx.state.set(session_key, raw)
         return ctx.state.get(session_key, "off")
     ctx.register_command("mode", mode)
-"#, false);
+"#;
+
+#[test]
+fn plugin_state_distinguishes_the_default_profile_from_a_profile_named_main() {
+    let (_dir, mut host) = launch_plugin(STATEFUL, false);
     let hello = host.request("initialize", json!({"protocolVersion":"2025-06-18"}));
     assert!(hello.get("result").is_some(), "{hello}");
-    let mut mode = |profile: &str, action: &str| {
-        let response = host.request("hermes/command", json!({
-            "name":"mode", "arguments":action,
-            "context":{"session_key":format!("agent:{profile}:local:dm:sid-1")}
-        }));
-        assert!(response.get("error").is_none(), "{response}");
-        response["result"].clone()
-    };
-    assert_eq!(mode("main~", "on"), "on");
-    assert_eq!(mode("main", ""), "off");
-    assert_eq!(mode("main~", ""), "on");
+    assert_eq!(mode(&mut host, "main~", "on"), "on");
+    assert_eq!(mode(&mut host, "main", ""), "off");
+    assert_eq!(mode(&mut host, "main~", ""), "on");
+}
+
+fn mode(host: &mut Host, profile: &str, action: &str) -> Value {
+    let response = host.request("hermes/command", json!({
+        "name":"mode", "arguments":action,
+        "context":{"session_key":format!("agent:{profile}:local:dm:sid-1")}
+    }));
+    assert!(response.get("error").is_none(), "{response}");
+    response["result"].clone()
 }
 
 #[test]
 fn commands_and_session_memory_share_one_plugin_activation() {
-    let (dir, mut host) = launch_plugin(COMMAND_AND_MEMORY, true);
+    let (dir, host) = launch_plugin(COMMAND_AND_MEMORY, true);
+    check_memory(&dir, host);
+}
+
+fn check_memory(dir: &tempfile::TempDir, mut host: Host) {
     let info = host.request("hermes/describe", json!({}));
     assert_eq!(info["result"]["provider"], "Fixture Memory");
     assert_eq!(info["result"]["commands"][0], json!({
@@ -1599,3 +1627,7 @@ fn a_failed_activation_releases_the_frames_its_refusal_saw() {
         json!({"refused": "released", "plugin-error": "released"})
     );
 }
+
+
+#[path = "plugin/packaged.rs"]
+mod packaged;

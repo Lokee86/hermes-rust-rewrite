@@ -47,6 +47,30 @@ cargo test --locked -p mercury-python-host --test plugin
 
 The [process tests](tests/plugin.rs) launch the real executable with fixtures for initialization, stdout framing, registration, cancellation, and shutdown. The [Rust wire](src/wire.rs) owns framing and transport diagnostics. [The Python dispatcher](src/host.py) handles initialization and callback dispatch.
 
+### Rehearse a packaged host upgrade
+
+Extract and verify two complete packages for the same platform. Point each variable at its own `mercury-python-host` executable, leaving the bundled interpreter in place. On macOS the executable is under `Mercury.app/Contents/MacOS`. On Windows include the `.exe` suffix. The Rust test driver uses the host paths explicitly and creates temporary profiles. It never replaces the installed application.
+
+```sh
+MERCURY_PREVIOUS_PLUGIN_HOST="$PREVIOUS/mercury-python-host" \
+MERCURY_CANDIDATE_PLUGIN_HOST="$CANDIDATE/mercury-python-host" \
+cargo test --locked -p mercury-python-host --test plugin packaged_upgrade -- --ignored --nocapture
+```
+
+The [package test](tests/plugin/packaged.rs) runs reference plugins from the existing [host suite](tests/plugin.rs). It writes a mode through one host, reopens it with the candidate, writes a second value and reads that back with the earlier host. The second profile keeps its own value. Registration, callback and disposal checks run again after each host switch.
+
+| Class in the [SDK contract](../engine/assets/plugin-sdk-contract.json) | Reference and observed result |
+| --- | --- |
+| Tool, hook, command | `PLUGIN` exercised sync and async tools, filters, a rejected call and a failed callback. `STATEFUL` read and wrote persistent command state. |
+| System prompt section, context reference | `CONTRIBUTIONS` returned a bounded section and expanded a reference. Both became unavailable on disposal. |
+| Memory provider | `COMMAND_AND_MEMORY` synchronized a turn, kept sessions separate, closed one session and recorded unload. |
+| Messaging platform | The typed fixture registered a platform. Delivery through a transport remains untested. |
+| Skill, MCP server | The inventory recognizes both classes. Use [skill activation](../engine/tests/plugin_skill_toggle.rs) and [portable server tests](../engine/src/plugins/tests.rs) for source checks. The direct host test does not run the gateway catalog. |
+| Browser provider | `INCOMPATIBLE` reported `class:browser_provider`, while its supported tool remained registered. |
+| Model and terminal providers, secret store, cron, delegation and Desktop | Listed as unsupported in this SDK contract. No operational result is claimed. |
+
+The check passed on macOS 27.0.1 arm64 with [v0.5.0](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.5.0) and [v0.5.0-main.2860](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.5.0-main.2860). Their host executable SHA-256 digests were `108fe6a8c9ef0ce756aa682a22b33f85c75551bd7cfab0f9eec6d23653e94207` and `d5527573cc75c52abb5b72932851a256705313761a9837d293279b8f9ce6672e`, respectively. The references derive from `27ab3ca9`. They required no manual state migration. This direct host check leaves catalog installation, enablement, removal, ordinary chat with extensions disabled and other platforms for [#1061](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1061).
+
 ## Legacy plugin imports
 
 The [compatibility module](src/compat.py) provides a small set of helpers for plugins loaded with a profile. These imports use the existing registration contract.

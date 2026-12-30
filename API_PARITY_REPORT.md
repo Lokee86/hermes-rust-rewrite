@@ -83,6 +83,10 @@ The [Rust inventory check](docs/development.md#refresh-the-gateway-inventory) co
 
 For actual availability, call `rpc.discover` on the intended connection. Discovery can add [registered adapter methods](crates/gateway/src/bundled.rs) and filters by client role and scope. The gateway checks the resolved session, project, bot registration or group at the effect boundary. [Gateway API](crates/gateway/README.md) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
 
+### Packaged extension hosts
+
+A macOS arm64 package check exercised command state, tools, hooks, prompt sections, context references, memory and refusal of a browser provider on v0.5.0, v0.5.0-main.2860 and rollback. Platform registration alone does not establish delivery. See the [host matrix, executable hashes and rerun steps](crates/python-host/README.md#rehearse-a-packaged-host-upgrade).
+
 ## Historical dispatch comparison
 
 This comparison uses Mercury `1ac307f5427405a6ae571f188d6a7ea5c6bec4d0` and the older Hermes Agent contract. [Historical OpenRPC registry](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/apps/shared/src/gateway-contract.openrpc.json)
