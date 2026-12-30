@@ -705,6 +705,14 @@ fn routed_stream_only_resumes_the_matching_active_reply() {
     assert!(publish_routed_stream(
         &routed, "current", &snapshot, &backend
     ));
+    assert_eq!(
+        ui.events.try_recv().unwrap(),
+        Event::Session(routed.id.clone())
+    );
+    assert_eq!(
+        ui.events.try_recv().unwrap(),
+        Event::Notice(format!("Plugin routed this turn to {}", routed.id))
+    );
     assert_eq!(ui.events.try_recv().unwrap(), Event::Delta("hello".into()));
     assert_eq!(ui.events.try_recv().unwrap(), Event::Requests(vec![]));
     assert_eq!(ui.events.try_recv().unwrap(), Event::Busy(true));
@@ -712,6 +720,14 @@ fn routed_stream_only_resumes_the_matching_active_reply() {
     assert!(publish_routed_stream(
         &routed, "current", &snapshot, &backend
     ));
+    assert_eq!(
+        ui.events.try_recv().unwrap(),
+        Event::Session(routed.id.clone())
+    );
+    assert_eq!(
+        ui.events.try_recv().unwrap(),
+        Event::Notice(format!("Plugin routed this turn to {}", routed.id))
+    );
     assert_eq!(ui.events.try_recv().unwrap(), Event::Requests(vec![]));
     assert_eq!(ui.events.try_recv().unwrap(), Event::Busy(true));
     assert!(ui.events.try_recv().is_err());

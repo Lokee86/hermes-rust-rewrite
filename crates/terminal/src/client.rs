@@ -1013,6 +1013,14 @@ async fn submit_text(
     Ok(())
 }
 
+fn publish_route(target: &str, backend: &Backend) {
+    emit(backend, Event::Session(target.into()));
+    emit(
+        backend,
+        Event::Notice(format!("Plugin routed this turn to {target}")),
+    );
+}
+
 // A resumed session can already be idle or processing a different turn.
 // Its partial text belongs to this submission only while its admission is active.
 fn publish_routed_stream(
@@ -1024,6 +1032,7 @@ fn publish_routed_stream(
     if !routed.running || routed.admission.as_deref() != Some(admission) {
         return false;
     }
+    publish_route(&routed.id, backend);
     if !routed.streamed.is_empty() {
         emit(backend, Event::Delta(routed.streamed.clone()));
     }
@@ -1053,11 +1062,6 @@ async fn follow_routed(
         .await?;
     let mut routed = Session::snapshot(&snapshot)?;
     ensure!(routed.id == target, "Unexpected route destination");
-    emit(backend, Event::Session(target.into()));
-    emit(
-        backend,
-        Event::Notice(format!("Plugin routed this turn to {target}")),
-    );
     if !publish_routed_stream(&routed, admission, &snapshot, backend) {
         // A fast reply can finish between the submit acknowledgement and resume.
         // Only the receipt for this admission owns the answer.
@@ -1068,6 +1072,7 @@ async fn follow_routed(
             !routed.running,
             "Another turn has started in the destination"
         );
+        publish_route(target, backend);
         routed.running = true;
         complete(&result, &mut routed, backend);
     }
