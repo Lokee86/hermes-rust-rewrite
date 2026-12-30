@@ -66,15 +66,10 @@ fn next_loop_deadline(deadlines: Vec<(String, Option<i64>)>, checked_through: i6
         .min().and_then(chrono::DateTime::from_timestamp_millis)
 }
 
+/// Raw loop timing hints. Eligibility is checked only when a loop is due, so an idle
+/// scheduler tick does not decode and validate the whole catalog for every saved chat.
 fn loop_deadlines(shared: &Shared) -> Result<Vec<(String, Option<i64>)>> {
-    let mut deadlines = ConversationWriter::session_loop_deadlines(shared.library.root())?;
-    if !deadlines.is_empty() {
-        let sessions = shared.library.authority_sessions()?;
-        let eligible: HashSet<_> = sessions.iter().filter(|summary| session_loop::eligible(summary))
-            .map(|summary| summary.id.as_str()).collect();
-        deadlines.retain(|(id, _)| eligible.contains(id.as_str()));
-    }
-    Ok(deadlines)
+    ConversationWriter::session_loop_deadlines(shared.library.root())
 }
 
 pub(super) async fn service_session_loops(shared: &Arc<Shared>, checked_through: i64) -> Result<()> {
@@ -88,7 +83,7 @@ pub(super) async fn service_session_loops(shared: &Arc<Shared>, checked_through:
             _ = shared.admission_paused.cancelled() => break,
             guard = shared.catalog_edits.lock() => guard,
         };
-        if !shared.library.session(&id).is_ok_and(|summary| !summary.archived) {
+        if !shared.library.session(&id).is_ok_and(|summary| session_loop::eligible(&summary)) {
             continue;
         }
         let Ok(session) = shared.session(&id).await else { continue; };
@@ -812,6 +807,124 @@ mod tests {
         let deadlines = vec![("inspected".to_owned(), Some(100)), ("newly due".to_owned(), Some(101))];
         assert_eq!(next_loop_deadline(deadlines.clone(), 100).unwrap().timestamp_millis(), 101);
         assert!(next_loop_deadline(deadlines, 101).is_none());
+    }
+
+    #[tokio::test]
+    async fn loop_discovery_does_not_decode_the_whole_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let mut gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        if let Some(task) = gateway.scheduler_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        let shared = gateway.shared.clone();
+        let looped = shared.library.create_session(None, Some("Looped")).unwrap();
+        let unrelated = shared.library.create_session(None, Some("Unrelated")).unwrap();
+        let session = shared.session(&looped.id).await.unwrap();
+        shared.control_session_loop(
+            session,
+            session_loop::LoopCommand::Start(session_loop::LoopSpec {
+                prompt: "check".into(),
+                interval_ms: Some(60_000),
+                run_limit: None,
+                pause_at_limit: false,
+                until: None,
+                later: false,
+                goal: false,
+            }),
+            None,
+            None,
+        ).await.unwrap();
+        assert_eq!(loop_deadlines(&shared).unwrap().len(), 1);
+
+        let db = mercury_engine::db::open(shared.library.root()).unwrap();
+        let original: String = db.query_row(
+            "SELECT body FROM records WHERE document = 'catalog' AND kind = 'session' AND id = ?1",
+            [unrelated.id.as_str()],
+            |row| row.get(0),
+        ).unwrap();
+        db.execute(
+            "UPDATE records SET body = '{' WHERE document = 'catalog' AND kind = 'session' AND id = ?1",
+            [unrelated.id.as_str()],
+        ).unwrap();
+        assert!(shared.library.authority_sessions().is_err(), "the damaged record breaks a full catalog read");
+        assert_eq!(loop_deadlines(&shared).unwrap().len(), 1, "loop timing does not depend on unrelated catalog rows");
+        db.execute(
+            "UPDATE records SET body = ?1 WHERE document = 'catalog' AND kind = 'session' AND id = ?2",
+            rusqlite::params![original, unrelated.id],
+        ).unwrap();
+        drop(db);
+        drop(shared);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn archived_and_group_loops_stay_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let mut gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        if let Some(task) = gateway.scheduler_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        let shared = gateway.shared.clone();
+        let now = chrono::Utc::now().timestamp_millis();
+        let archived = shared.library.create_session(None, Some("Archived")).unwrap();
+        let session = shared.session(&archived.id).await.unwrap();
+        shared.control_session_loop(
+            session,
+            session_loop::LoopCommand::Start(session_loop::LoopSpec {
+                prompt: "check".into(),
+                interval_ms: Some(60_000),
+                run_limit: None,
+                pause_at_limit: false,
+                until: None,
+                later: false,
+                goal: false,
+            }),
+            None,
+            None,
+        ).await.unwrap();
+        shared.library.set_archived(&archived.id, true).unwrap();
+
+        let ada = shared.library.create_bot("Ada", "", "", "").unwrap();
+        let grace = shared.library.create_bot("Grace", "", "", "").unwrap();
+        let group = shared.library.create_group("Review", &[ada.name, grace.name]).unwrap();
+        let chat = shared.library.group_chat(&group.id).unwrap();
+        let group_session = shared.session(&chat.id).await.unwrap();
+        let state: session_loop::LoopState = serde_json::from_value(json!({
+            "id": "group-loop",
+            "prompt": "check",
+            "interval_ms": 60_000,
+            "run_limit": null,
+            "pause_at_limit": false,
+            "until": null,
+            "later": false,
+            "status": "running",
+            "next_due_ms": now - 1,
+            "active": null,
+            "ordinal": 0,
+            "runs": 0,
+            "window_start": 0,
+            "delay_ms": 60_000
+        })).unwrap();
+        {
+            let mut view = lock(&group_session.view);
+            view.authority.session_loop = Some(state);
+            view.authority.persist(&group_session.writer, None).unwrap();
+        }
+
+        service_session_loops(&shared, now + 1_000_000).await.unwrap();
+        assert!(lock(&group_session.view).authority.receipts.is_empty());
+        let archived_session = shared.session(&archived.id).await.unwrap();
+        assert!(lock(&archived_session.view).authority.receipts.is_empty());
+        drop(archived_session);
+        drop(group_session);
+        drop(shared);
+        gateway.shutdown().await.unwrap();
     }
     use axum::{Json, Router, body::{Body, Bytes}, http::header, response::{IntoResponse, Response}, routing::post};
     use futures_util::{stream, StreamExt};
