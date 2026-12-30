@@ -17,7 +17,10 @@ fn legacy_model_selection_matches(config: &Config, settings: &Settings, value: &
     let (model, provider) = match value.split_once(" --provider ") {
         Some((model, provider)) => {
             let provider = provider.trim();
-            (model.trim(), (!provider.is_empty()).then_some(provider))
+            if provider.is_empty() {
+                return false;
+            }
+            (model.trim(), Some(provider))
         }
         None => (value.trim(), None),
     };

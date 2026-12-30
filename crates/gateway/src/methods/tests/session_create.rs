@@ -182,6 +182,14 @@ async fn visible_profile_default_chat_follows_the_profile_route_and_keeps_idempo
     assert_eq!(gateway.shared.library.active_session().unwrap().unwrap().id, sid);
     assert_eq!(created["info"]["model"], "profile-model");
     assert_eq!(created["info"]["provider"], "cpa-current-fixture-group");
+    for alias in ["cpa-current-fixture-group", "current", "cpa-current"] {
+        gateway.shared.dispatch("config.set", &json!({
+            "session_id":sid, "key":"model", "value":format!("profile-model --provider {alias}")
+        }), &legacy).await.unwrap();
+    }
+    assert!(gateway.shared.dispatch("config.set", &json!({
+        "session_id":sid, "key":"model", "value":"profile-model --provider cpa-current-other-group"
+    }), &legacy).await.is_err());
     let settings = Settings::read(&gateway.shared.library.session(&sid).unwrap().directory).unwrap();
     assert!(settings.model.is_none());
     assert!(settings.model_endpoint.is_none());
@@ -202,5 +210,8 @@ async fn visible_profile_default_chat_follows_the_profile_route_and_keeps_idempo
     let legacy = legacy_profile_peer(&gateway);
     let reopened = gateway.shared.dispatch("session.resume", &json!({"session_id":sid}), &legacy).await.unwrap();
     assert_eq!(reopened["info"]["provider"], "cpa-current-other-group");
+    gateway.shared.dispatch("config.set", &json!({
+        "session_id":sid, "key":"model", "value":"profile-model --provider cpa-current-other-group"
+    }), &legacy).await.unwrap();
     gateway.shutdown().await.unwrap();
 }

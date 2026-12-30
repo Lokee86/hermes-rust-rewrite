@@ -5389,6 +5389,7 @@ async fn legacy_matching_model_config_is_a_noop_without_changing_provider_settin
         "other-model".to_owned(),
         format!("other-model --provider {active_provider}"),
         format!("{model} --provider other-provider"),
+        format!("{model} --provider   "),
         "reset".to_owned(),
     ] {
         let reply = client.call("config.set", json!({
