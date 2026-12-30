@@ -930,11 +930,6 @@ impl Shared {
         // that turn and is never one more member of the waiting batch.
         let canonical = peer.is_none_or(|peer| peer.canonical);
         let interrupt = super::turn_control::Interrupting::parse(params, queue, canonical)?;
-        if queue && !canonical {
-            return Err(RpcError::unsupported(
-                "Queueing requires the native gateway protocol",
-            ));
-        }
         if let Some(peer) = peer && !peer.canonical {
             let sid = required_string(params, "session_id")?;
             let sessions = self.sessions.lock().await;

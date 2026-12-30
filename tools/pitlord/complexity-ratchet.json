@@ -80,7 +80,7 @@
     "crates/gateway/src/auth.rs#authorize": 28,
     "crates/gateway/src/authority.rs#admit": 75,
     "crates/gateway/src/authority.rs#resume_queue": 30,
-    "crates/gateway/src/authority.rs#submit_chat": 47,
+    "crates/gateway/src/authority.rs#submit_chat": 45,
     "crates/gateway/src/catalog.rs#catalog_edit": 57,
     "crates/gateway/src/catalog.rs#delete_bot": 28,
     "crates/gateway/src/client.rs#connect_ticketed": 31,
