@@ -16,6 +16,29 @@ A new chat saves the provider group with its named endpoint. Reopening that chat
 
 System instructions become part of the stored prompt. User images must be supported base64 data URLs. The server uses profile generation settings and ignores client sampling overrides. Both protocols reject client tool definitions, tool results and tool history.
 
+### Enable serving in a packaged application
+
+The Windows, macOS and Linux package scripts select the native adapter when they build the Desktop launcher. The flag is per listener. An ordinary Desktop session or gateway start leaves the routes disabled. Existing packages built without this feature still require a replacement executable. A catalog install or a profile setting cannot add compiled code.
+
+| State | How to check it |
+| --- | --- |
+| Unavailable | `mercury gateway --openai-server --version` rejects the option. Check the download and release digest. |
+| Included | The command prints the gateway version and exits. Compare it with the intended package and digest before opening a profile. |
+| Configured | Set the profile's outbound model and provider in the usual way. The server plugin needs no separate interpreter, download or catalog registration. Inference still requires the configured provider. |
+| Enabled | Start the listener with the flag and verify the model ID through authenticated `GET /v1/models`. The same request without a token must fail. |
+| Disabled | Stop the listener and restart without the flag. The base gateway remains available and the model route returns 404. |
+
+Use the executable in the extracted package. On macOS it is `Mercury.app/Contents/MacOS/mercury`, on Linux `bin/mercury`, and on Windows `Mercury.exe`. Keep the flag immediately after `gateway`. Stop the current profile owner first.
+
+```sh
+mercury gateway --openai-server --version
+mercury gateway --openai-server --host 127.0.0.1 --port 8765 --data-dir /path/to/profile
+```
+
+The application keeps its existing gateway authentication and profile ownership checks. Store the bearer token privately and give it only to trusted clients. [Operator instructions](../../gateway/README.md#optional-inbound-chat-completions-and-responses) cover source builds and client behavior. Standalone gateway builds still require explicit feature selection. ACP and A2A remain separate source options.
+
+Run `python3 scripts/smoke-openai-server.py /path/to/mercury --expect-version 0.5.0` with the intended version. The [package check](../../../scripts/smoke-openai-server.py) uses a temporary profile and local provider. It tests disabled routes, authentication, model discovery, a Responses turn, disablement and recovery of the stored response after re-enabling. Use `--gateway-binary` only for the standalone gateway entry point. A version string alone cannot distinguish two prereleases of the same version.
+
 ## Streaming and retries
 
 Each Chat or Responses admission has its own execution, answer and usage, even when several requests wait behind a busy turn. A full replay buffer from an earlier turn does not delay new text. If the current turn loses events, the observer waits for the committed result before adding more text. If Chat has only sent part of a tool update when the turn ends, it finishes that update from the receipt and then sends the final answer in full.

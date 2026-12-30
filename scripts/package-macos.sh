@@ -24,7 +24,7 @@ if [ -z "${PYO3_CONFIG_FILE:-}" ]; then
 $python_settings
 EOF
 fi
-cargo build --locked --release -p mercury-cliproxyapi-launcher --features embedded-herdr --bin mercury-cliproxyapi-desktop
+cargo build --locked --release -p mercury-cliproxyapi-launcher --features "embedded-herdr,openai-server" --bin mercury-cliproxyapi-desktop
 cargo build --locked --release -p mercury-python-host
 target_dir=$(cargo metadata --locked --no-deps --format-version 1 | plutil -extract target_directory raw -o - -)
 mkdir -p "$destination/Contents/MacOS" "$destination/Contents/Resources"
@@ -64,6 +64,7 @@ done
 ln -sf mercury "$destination/Contents/MacOS/hermes-desktop"
 sign "$destination"
 scripts/verify-native-macos.sh "$destination"
+"$PYO3_PYTHON" scripts/smoke-openai-server.py "$destination/Contents/MacOS/mercury"
 # Notarization needs a Developer ID signature and an App Store Connect key.
 if [ "$identity" != - ] && [ -n "${NOTARY_KEY:-}" ]; then
     archive=$(mktemp -d)/Mercury.zip

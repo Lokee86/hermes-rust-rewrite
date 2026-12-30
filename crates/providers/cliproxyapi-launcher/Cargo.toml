@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [features]
+openai-server = ["desktop", "mercury-desktop/openai-server"]
 ui-test = ["desktop", "mercury-desktop/ui-test"]
 gateway = ["dep:mercury-gateway"]
 video-frames = ["desktop", "mercury-desktop/video-frames"]

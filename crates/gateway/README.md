@@ -309,7 +309,7 @@ A published native socket can create, attach to, and control sessions according 
 
 ### Optional inbound Chat Completions and Responses
 
-The single-profile gateway can load the [stock OpenAI plugin](../plugins/openai/README.md). Build the executable with the `openai-server` feature, then pass `--openai-server` as the first listener argument for the selected profile. Both steps are required. Outbound model calls and native clients work independently.
+The single-profile gateway can load the [stock OpenAI plugin](../plugins/openai/README.md). The [Desktop package scripts](../plugins/openai/README.md#enable-serving-in-a-packaged-application) include the adapter. Source builds of the standalone gateway require the `openai-server` feature. In both cases pass `--openai-server` as the first listener argument for the selected profile. Outbound model calls and native clients work independently.
 
 ```sh
 cargo run --locked -p mercury-gateway --features openai-server --bin mercury-gateway -- --openai-server --host 127.0.0.1 --data-dir /path/to/profile

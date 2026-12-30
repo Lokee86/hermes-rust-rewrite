@@ -20,7 +20,7 @@ fi
 # Releases build optimized. A pull request only smoke-tests the package, so CI sets PACKAGE_PROFILE=dev
 # there: that reuses every crate its tests just compiled instead of building the release from scratch.
 profile=${PACKAGE_PROFILE:-release}
-cargo build --locked --profile "$profile" -p mercury-cliproxyapi-launcher --features embedded-herdr --bin mercury-cliproxyapi-desktop
+cargo build --locked --profile "$profile" -p mercury-cliproxyapi-launcher --features "embedded-herdr,openai-server" --bin mercury-cliproxyapi-desktop
 cargo build --locked --profile "$profile" -p mercury-python-host
 target=$(cargo metadata --locked --no-deps --format-version 1 | "$PYO3_PYTHON" -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 case $profile in dev) out=debug ;; *) out=$profile ;; esac
@@ -31,6 +31,7 @@ install -m755 "$target/$out/mercury-python-host" "$stage/bin/"
 scripts/bundle-python.sh "$PYO3_PYTHON" "$stage/lib/mercury/python"
 "$PYO3_PYTHON" scripts/stage-whatsapp-bridge.py "$stage/share/mercury/whatsapp-bridge"
 "$stage/bin/mercury-python-host" --version | grep -q " $stage/lib/mercury/python\$" || { echo "mercury-python-host does not run the bundled Python" >&2; exit 1; }
+"$PYO3_PYTHON" scripts/smoke-openai-server.py "$stage/bin/mercury"
 install -m644 assets/icon.png "$stage/share/icons/hicolor/512x512/apps/io.github.itsflownium.mercury.png"
 install -m644 packaging/linux/io.github.itsflownium.mercury.desktop "$stage/share/applications/"
 "$PYO3_PYTHON" scripts/reliquary-notices.py stage "$stage/share/licenses/mercury" "$stage/bin/mercury" \
