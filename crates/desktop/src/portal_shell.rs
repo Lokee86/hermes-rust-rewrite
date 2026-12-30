@@ -820,7 +820,7 @@ impl Mercury {
                     border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }), text(label).size(11), tooltip::Position::Bottom).into()
         };
         let head = row![
-            iced::widget::image(ui::static_image(include_bytes!("../../../assets/icon.png").as_slice()))
+            iced::widget::image(ui::brand_icon())
                 .width(32).height(32),
             text("Mercury").size(30).font(appearance::DISPLAY_FONT).line_height(1.2).width(Fill),
             head_button("search", tr("Search chats"), Message::ToggleChatSearch),

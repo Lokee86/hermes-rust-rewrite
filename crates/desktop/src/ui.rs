@@ -9,7 +9,9 @@ use super::accessibility::Reply;
 use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
     widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
+mod brand;
 mod selection;
+pub(super) use brand::brand_icon;
 
 fn selection_message(action: selection::Action) -> Message {
     match action {

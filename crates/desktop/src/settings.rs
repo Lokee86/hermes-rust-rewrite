@@ -903,7 +903,7 @@ pub(super) fn about(app:&Mercury)->Element<'_,Message>{
     let p=ui::palette(app.dark);
     let revision=super::statusbar::source_revision();
     let version=crate::updates::current();
-    let brand=iced::widget::image(ui::static_image(include_bytes!("../../../assets/icon.png").as_slice()))
+    let brand=iced::widget::image(ui::brand_icon())
         .width(Length::Fixed(64.0)).height(Length::Fixed(64.0));
     let hero=column![brand,
         column![text("Mercury").size(18).font(ui::medium()),text(crate::tr_format!("Version {version} · Native (Rust)", "版本 {version} · 原生（Rust）", "版本 {version} · 原生（Rust）")).size(12).color(p.muted)].spacing(4).align_x(Alignment::Center)]

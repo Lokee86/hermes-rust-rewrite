@@ -59,7 +59,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     };
     let (size, gap) = wordmark_layout(app.intro_width);
     let wordmark = row![
-        image(ui::static_image(include_bytes!("../../../assets/icon.png").as_slice()))
+        image(ui::brand_icon())
             .width(size).height(size),
         text("Mercury").size(size).font(ui::medium()).color(wordmark_color),
     ]
