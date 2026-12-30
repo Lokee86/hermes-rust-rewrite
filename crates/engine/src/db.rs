@@ -28,6 +28,8 @@ pub const LIVE_DATABASE_FILES: [&str; 5] = [
 /// Appended to a JSON file whose contents are now in the database.
 pub const MIGRATED: &str = "before-sqlite";
 const SCHEMA_VERSION: i64 = 3;
+/// How long a connection waits for another one to release the database.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 const SCHEMA: &str = "
 CREATE TABLE conversations (
     id TEXT PRIMARY KEY NOT NULL,
@@ -164,7 +166,7 @@ pub fn open_current_read_only(root: &Path) -> Result<Option<Connection>> {
         .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
     let db = Connection::open_with_flags(path.canonicalize()?, flags)?;
-    db.busy_timeout(Duration::from_secs(15))?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
     let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     if version(&db)? != SCHEMA_VERSION || !journal.eq_ignore_ascii_case("wal") {
         return Ok(None);
@@ -221,7 +223,7 @@ fn connect(path: &Path) -> Result<Connection> {
     // NOFOLLOW refuses a link anywhere in the path, and a system's temporary folder may be one.
     let path = path.canonicalize().context("Could not open the chat database")?;
     let mut db = Connection::open_with_flags(&path, flags).context("Could not open the chat database")?;
-    db.busy_timeout(Duration::from_secs(15))?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
     db.pragma_update(None, "foreign_keys", true)?;
     // Deleted chats are overwritten, and a saved turn survives a power cut.
     db.pragma_update(None, "secure_delete", true)?;
@@ -286,9 +288,15 @@ pub(crate) fn ensure_extension(db: &mut Connection, marker: &str, schema: &str) 
 }
 
 /// Remove what was deleted from the log too.
+///
+/// Best effort: another connection can hold the log, and a checkpoint that waits on it would stall
+/// the caller (a chat delete, whose rows are already committed) for the whole connection busy
+/// timeout. Try once and let SQLite checkpoint any pinned frames after the reader finishes.
 pub(crate) fn settle(db: &Connection) -> Result<()> {
-    // A reader can hold the log. What it keeps is overwritten once it has been used again.
-    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).context("Could not settle the chat database")
+    db.busy_timeout(Duration::ZERO)?;
+    let checkpoint = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    checkpoint.context("Could not settle the chat database")
 }
 
 pub(crate) fn writing(db: &mut Connection) -> Result<Transaction<'_>> {
