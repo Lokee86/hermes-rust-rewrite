@@ -1,4 +1,5 @@
 //! Native interactive line editing and draft-safe asynchronous terminal output.
+mod screen;
 use crate::bridge::SlashCommand;
 use crossterm::{
     event::{
@@ -60,7 +61,17 @@ pub fn command(text: &str) -> io::Result<bool> {
     let (name, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
     let reply = match name {
+        "/palette" if state.screen.is_some() => {
+            state.editor.replace("/".to_owned());
+            state.editor.completion = None;
+            drop(state);
+            write("")?;
+            return Ok(true);
+        }
         "/redraw" => {
+            if let Some(screen) = state.screen.as_mut() {
+                screen.invalidate();
+            }
             drop(state);
             write("")?;
             return Ok(true);
@@ -80,7 +91,10 @@ pub fn command(text: &str) -> io::Result<bool> {
 pub fn ensure_line() -> io::Result<()> {
     let open = {
         let state = display().lock().unwrap_or_else(|error| error.into_inner());
-        !state.pending.is_empty()
+        state
+            .screen
+            .as_ref()
+            .map_or_else(|| !state.pending.is_empty(), screen::Screen::open_line)
     };
     if open {
         write("\n")?;
@@ -89,19 +103,27 @@ pub fn ensure_line() -> io::Result<()> {
 }
 
 /// Refresh completion names from the real gateway command catalog.
-pub fn set_commands(commands: Vec<SlashCommand>) {
+pub fn set_commands(commands: Vec<SlashCommand>) -> io::Result<()> {
     let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(screen) = state.screen.as_mut() {
+        screen.catalog(commands.clone());
+    }
     state.editor.commands = commands.into_iter().map(|command| command.name).collect();
     state.editor.commands.sort();
     state.editor.commands.dedup();
     state.editor.completion = None;
+    drop(state);
+    write("")
 }
 
 /// Print a notification or response chunk while preserving the active draft.
 pub fn write(text: &str) -> io::Result<()> {
     let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
     let mut out = io::stdout().lock();
-    if !state.active {
+    if let Some(screen) = state.screen.as_mut() {
+        screen.append(&clean(text));
+        state.draw(&mut out)?;
+    } else if !state.active {
         out.write_all(clean(text).as_bytes())?;
     } else {
         state.clear(&mut out)?;
@@ -119,6 +141,9 @@ pub fn write(text: &str) -> io::Result<()> {
 pub fn clear() -> io::Result<()> {
     let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
     let mut out = io::stdout().lock();
+    if let Some(screen) = state.screen.as_mut() {
+        screen.reset();
+    }
     write!(out, "\x1b[2J\x1b[H")?;
     state.rows.clear();
     state.prompt_row = 0;
@@ -128,24 +153,63 @@ pub fn clear() -> io::Result<()> {
     out.flush()
 }
 
-/// Read terminal events without polling; dropping the receiver stops the task.
-/// Ctrl-C is forwarded as "\u{3}" so the caller decides whether to cancel or exit.
-pub async fn read(lines: UnboundedSender<String>) -> io::Result<()> {
+/// Enter the screen before delivering startup history or a seeded prompt.
+pub fn start(
+    info: crate::banner::Info,
+    profile: &str,
+    session: Option<&str>,
+) -> io::Result<Restore> {
+    context(&info.model, profile);
+    let inline = std::env::var_os("MERCURY_TUI_INLINE").is_some_and(|v| v == "1")
+        || std::env::var_os("TERM").is_some_and(|v| v == "dumb");
+    if inline {
+        crate::banner::print(&info, profile, session);
+    }
     enable_raw_mode()?;
-    let _guard = Restore;
-    execute!(io::stdout(), EnableBracketedPaste)?;
+    let guard = Restore;
+    let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+    state.active = true;
+    let commands = crate::bridge::local_commands();
+    state.editor.commands = commands.iter().map(|c| c.name.clone()).collect();
+    state.editor.commands.sort();
+    let mut out = io::stdout().lock();
+    if !inline {
+        let mut screen = screen::Screen::new(info, profile, session);
+        screen.catalog(commands);
+        state.screen = Some(screen);
+        execute!(
+            out,
+            crossterm::terminal::EnterAlternateScreen,
+            crossterm::event::EnableMouseCapture
+        )?;
+    }
+    execute!(out, EnableBracketedPaste)?;
+    state.draw(&mut out)?;
+    Ok(guard)
+}
+
+pub fn session(id: &str) {
+    if let Some(screen) = display()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .screen
+        .as_mut()
     {
-        let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
-        state.active = true;
-        if state.editor.commands.is_empty() {
-            state.editor.commands = crate::bridge::local_commands()
-                .into_iter()
-                .map(|c| c.name)
-                .collect();
-            state.editor.commands.sort();
-        }
+        screen.session(id);
+    }
+}
+
+pub fn busy(active: bool) -> io::Result<()> {
+    let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(screen) = state.screen.as_mut() {
+        screen.busy(active);
         state.draw(&mut io::stdout().lock())?;
     }
+    Ok(())
+}
+
+/// Ctrl-C is forwarded so the caller decides whether to cancel or exit.
+pub async fn read(lines: UnboundedSender<String>) -> io::Result<()> {
     let mut events = EventStream::new();
     loop {
         let event = tokio::select! {
@@ -168,11 +232,20 @@ fn forward_line(lines: &UnboundedSender<String>, line: String) -> bool {
     lines.send(line).is_ok() && !quit
 }
 
-struct Restore;
+pub struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
         let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
         let mut out = io::stdout().lock();
+        if state.screen.take().is_some() {
+            let _ = execute!(
+                out,
+                crossterm::event::DisableMouseCapture,
+                crossterm::style::ResetColor,
+                crossterm::cursor::Show,
+                crossterm::terminal::LeaveAlternateScreen
+            );
+        }
         state.finish(&mut out);
         let _ = execute!(out, DisableBracketedPaste);
         let _ = out.flush();
@@ -182,6 +255,9 @@ impl Drop for Restore {
 
 fn accept(event: Event) -> io::Result<Option<String>> {
     let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
+    if state.screen.is_some() {
+        return state.screen_event(event, &mut io::stdout().lock());
+    }
     let action = match event {
         Event::Key(key) if key.kind != KeyEventKind::Release => state.editor.key(key),
         Event::Paste(text) => {
@@ -227,6 +303,7 @@ fn accept(event: Event) -> io::Result<Option<String>> {
 
 #[derive(Default)]
 struct Display {
+    screen: Option<screen::Screen>,
     editor: Editor,
     active: bool,
     pending: String,
@@ -316,6 +393,9 @@ impl Display {
             .size
             .or_else(|| crossterm::terminal::size().ok())
             .unwrap_or((80, 24));
+        if let Some(screen) = self.screen.as_mut() {
+            return screen.draw(out, &self.editor, &self.prefs, &self.status, width, height);
+        }
         let columns = usize::from(width.max(4));
         self.rows.clear();
         self.prompt_row = 0;
@@ -1328,7 +1408,8 @@ mod tests {
         set_commands(vec![SlashCommand {
             name: "/test-palette".into(),
             description: "".into(),
-        }]);
+        }])
+        .unwrap();
         assert_eq!(lock().editor.commands, ["/test-palette"]);
         assert!(command("/palette").unwrap());
         status("first").unwrap();

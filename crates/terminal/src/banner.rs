@@ -1,6 +1,8 @@
 //! Shared, width-aware startup art. No network, directory scans or model calls.
+mod welcome;
 use std::io::{IsTerminal, stderr};
 use unicode_width::UnicodeWidthStr;
+pub(super) use welcome::Welcome;
 
 const LOGO: [&str; 6] = [
     "███╗   ███╗███████╗██████╗  ██████╗██╗   ██╗██████╗ ██╗   ██╗",
@@ -179,7 +181,7 @@ fn fill(row: Row, width: usize) -> Row {
 pub struct Info {
     loaded: bool,
     pub model: String,
-    cwd: String,
+    pub(super) cwd: String,
     tools: Groups,
     skills: Groups,
     servers: Vec<String>,
@@ -250,7 +252,7 @@ impl Info {
                     .or_else(|| profile["model"]["default"].as_str())
                     .unwrap_or_default(),
             ),
-            cwd: directory(),
+            cwd: clean(&directory()),
             ..Self::default()
         };
         for group in profile["toolsets"]

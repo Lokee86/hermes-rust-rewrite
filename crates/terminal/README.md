@@ -44,6 +44,8 @@ Add `~/.local/bin` (Windows `$HOME\.local\bin`) to PATH if needed. The installer
 
 ## Build and start
 
+To try a checked-out branch before installation, run `cargo run --locked -p mercury-cli -- chat` from the repository root. See [profile plugins](#profile-plugins) for the optional plugin host.
+
 Follow the [platform build prerequisites](../../docs/configuration-reference.md#build-from-source) and put Cargo's bin directory on your PATH. This preview builds the CLI from source once. The first build downloads dependencies and can take several minutes. The Rust installer shows the current step and elapsed time, keeps compiler diagnostics on failure, and opens setup in an interactive terminal.
 
 ```sh
@@ -56,7 +58,7 @@ Use Up and Down to move, type a name or number to filter, and press Enter to con
 
 ```sh
 mercury                # open chat
-mercury chat           # line mode
+mercury chat           # interactive chat when attached to a terminal
 mercury -c             # continue the latest stored conversation
 mercury -r ID          # resume by session ID
 mercury providers      # list provider settings offline
@@ -68,9 +70,32 @@ Source installs use Cargo and track `main`. Run `mercury update` to update. If y
 
 Chat uses the same native gateway and Reliquary integration as Desktop. Use the same profile and data directory on the same machine to share memory. A saved provider choice applies to new chats only. Sending a prompt may incur provider charges.
 
+## Interactive chat
+
+On a TTY, `mercury-cli` and `mercury-cli chat` open a full-screen terminal. The Rust layout and keyboard controls draw on the [upstream TUI](https://github.com/NousResearch/hermes-agent/tree/044dc9a0e6f339748ac06c1f18a9d5beb0b0d2f5/ui-tui) under the [upstream license](../../LICENSE-UPSTREAM-AGENT). The terminal runs without a webview or Desktop window. Quit to return to your shell. For the inline editor, set `MERCURY_TUI_INLINE=1`. Mercury also selects the inline editor for `TERM=dumb`.
+
+| Key | Action |
+| --- | --- |
+| `/`, F1 or Ctrl+P on an empty line | Open the command picker. Type to filter by name or description. |
+| Up, Down, Tab | Select and insert a command. Add arguments and press Enter to run it. Outside the picker, Up and Down recall earlier prompts. |
+| Esc | Close suggestions or shortcuts. With an empty draft, interrupt a running turn. |
+| F2, F3, F4 | Return to the welcome card and expand or collapse tools, skills or configured MCP servers. |
+| Page Up, Page Down or mouse wheel | Scroll the transcript. Ctrl+Home and Ctrl+End jump to the beginning and the latest output. |
+| Alt+Enter | Insert a line break where the terminal supports it. Multiline paste stays in the editor until you submit. |
+| `?` on an empty line | Show shortcuts. |
+| Ctrl+Q | Leave chat. |
+
+## Profile plugins
+
+Use the same profile and data directory as Desktop. The gateway checks provenance, permissions and command conflicts. It runs plugin commands locally through the same plugin host and supplies tools and hooks to the agent. The TUI displays terminal output. Desktop web panels remain in Desktop.
+
+Run `/plugins` to inspect installed plugins, errors and available commands. Use `/plugins disable NAME` or `/plugins enable NAME` to change an installed plugin for **all clients of this profile**. The picker refreshes after a change. Run `/reload plugins` to pick up commands changed by another client. Install and review new plugins in Desktop.
+
+For Python plugins, the gateway needs a compatible `mercury-python-host`. The standalone gateway checks `MERCURY_PYTHON_HOST`, the executable directory and the standard Desktop installation. For a source checkout, follow the [developer setup](../../docs/development.md) and build `cargo build --locked -p mercury-python-host` beside the CLI. If you set an explicit host path, set it before starting the profile gateway.
+
 ## Terminal commands
 
-Use `mercury --help` for shell commands and `mercury commands` for the current gateway's slash commands and aliases. The catalog can change with profile permissions and plugins. The Rust port covers a subset of [the upstream terminal](https://github.com/NousResearch/hermes-agent/tree/d59eeca537cb6fa3390cc43ca44ecb84c211f355). See [the upstream license](../../LICENSE-UPSTREAM-AGENT).
+Use `mercury --help` for shell commands and `mercury commands` for the current gateway's slash commands and aliases. The catalog can change with profile permissions and plugins. The live catalog describes the commands supported by this gateway.
 
 ```sh
 mercury doctor
@@ -99,7 +124,7 @@ mercury gateway --help
 
 Profile commands can start the local gateway. Memory and configuration output can contain private profile data. Avoid sharing terminal logs without reviewing them.
 
-In Chat, Ctrl+P on an empty line opens command suggestions. Type to filter them. Tab cycles through matches and Esc dismisses the command draft. Type `/` and use Tab for completion. Up and Down recall earlier prompts. Try `/commands`, `/history`, `/model` or `/title NAME`. The gateway checks permissions for native and plugin commands. Unknown commands produce an error. Piped input, prompt files and one-shot queries remain literal text.
+Try `/commands`, `/history`, `/model` or `/title NAME`. The gateway checks permissions for native and plugin commands. Unknown commands produce an error. Piped input, prompt files and one-shot queries remain literal text.
 
 Use `/timestamps on`, `/statusbar top`, `/verbose`, `/skin list` or `/palette` to adjust the current view. `/copy` sends a reply to the terminal clipboard using OSC 52 if supported. `/image PATH` stages a local file for the next message. Use `/image clear` to discard staged images. A side question with `/btw QUESTION` can incur provider charges.
 
@@ -163,7 +188,7 @@ Explicit queries ignore unrelated piped input. Use `--query-file -` to read stdi
 
 Set `SESSION` to the identifier from the session list or the `Session` line on standard error. A one-shot chat writes the reply to standard output and sends diagnostics to standard error. Check the exit code before using streamed output. Use `follow` to inspect a turn after disconnecting without submitting the prompt again. If you reconnect midway through a reply, the live text continues on the same line as the saved text.
 
-Run `mercury-cli chat` in an interactive terminal for line-by-line input. Type `/help` for commands or `/status` for the session. Use `/new` to switch to a new conversation, `/cancel` to interrupt the current turn and `/quit` to leave.
+Run `mercury-cli chat` in an interactive terminal to open the full-screen editor. Type `/help` for commands or `/status` for the session. Use `/new` to switch to a new conversation, `/cancel` to interrupt the current turn and `/quit` to leave.
 
 ## Follow a goal
 

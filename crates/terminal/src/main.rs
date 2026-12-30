@@ -19,6 +19,7 @@ mod display;
 mod launcher;
 mod line_input;
 mod operations;
+mod plugins;
 mod progress;
 mod providers;
 mod recovery;
@@ -34,6 +35,15 @@ mod worktree;
 mod pipes;
 
 fn main() -> std::process::ExitCode {
+    let gateway = std::env::args_os().nth(1).is_some_and(|s| s == "gateway");
+    // SAFETY: like the Desktop entry point, this runs before starting any threads.
+    unsafe {
+        mercury_gateway::capture_report_environment(gateway);
+        if gateway && let Some(host) = plugins::desktop_host() {
+            std::env::set_var("MERCURY_PYTHON_HOST", host);
+        }
+    }
+    mercury_cliproxyapi_plugin::register();
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -55,6 +65,7 @@ fn run() -> std::io::Result<()> {
             include_str!("../../../LICENSE-UPSTREAM-AGENT")
         );
     }
+    mercury_gateway::register_model_providers().map_err(std::io::Error::other)?;
     if let Some(code) = mercury_gateway::owner::dispatch_role() {
         std::process::exit(code);
     }

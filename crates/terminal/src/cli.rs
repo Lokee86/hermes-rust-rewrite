@@ -726,12 +726,7 @@ async fn interactive(mut ui: Ui, seed: Option<String>) -> Result<()> {
     })
     .await
     .unwrap_or_default();
-    crate::line_input::context(&info.model, &ui.profile);
-    crate::banner::print(
-        &info,
-        &clean_line(&ui.profile),
-        ui.session.as_deref().map(clean_line).as_deref(),
-    );
+    let terminal = crate::line_input::start(info, &ui.profile, ui.session.as_deref())?;
     let (lines, mut input) = tokio::sync::mpsc::unbounded_channel();
     let reader = tokio::spawn(crate::line_input::read(lines));
     let _ = ui.commands.send(Command::Discover);
@@ -741,6 +736,7 @@ async fn interactive(mut ui: Ui, seed: Option<String>) -> Result<()> {
     reader
         .await
         .context("Terminal input stopped unexpectedly")??;
+    drop(terminal);
     if result? {
         crate::launcher::update(false)?;
     }
@@ -767,6 +763,7 @@ async fn conversation(
     }
     loop {
         tokio::select! {
+            _=tokio::time::sleep(std::time::Duration::from_millis(120)), if busy => crate::line_input::busy(true)?,
             line=input.recv()=>{
                 let Some(line)=line else {return Ok(false)};
                 if line.trim()=="/update" && !busy{return Ok(true)}
@@ -860,6 +857,21 @@ fn merge(events: Vec<Event>) -> Vec<Event> {
     merged
 }
 
+fn finish_turn(busy: &mut bool, error: Option<&str>) -> Result<()> {
+    use crate::line_input;
+    *busy = false;
+    line_input::busy(false)?;
+    if let Some(error) = error {
+        line_input::status("Error")?;
+        line_input::ensure_line()?;
+        line_input::write(&format!("✗ {}\n", terminal_text(error)))?;
+    } else {
+        line_input::write("\n")?;
+        line_input::status("Ready")?;
+    }
+    Ok(())
+}
+
 fn display_event(ui: &mut Ui, busy: &mut bool, event: Event) -> Result<()> {
     use crate::line_input::write;
     match event {
@@ -868,27 +880,22 @@ fn display_event(ui: &mut Ui, busy: &mut bool, event: Event) -> Result<()> {
             ui.session = None;
             crate::line_input::clear()?;
         }
-        Event::Commands(rows) => crate::line_input::set_commands(rows),
+        Event::Commands(rows) => crate::line_input::set_commands(rows)?,
         Event::Session(id) => {
+            crate::line_input::session(&id);
             ui.session = Some(id);
             let _ = ui.commands.send(Command::Discover);
         }
         Event::History(text) | Event::Delta(text) => write(&terminal_text(&text))?,
-        Event::Done => {
-            *busy = false;
-            write("\n")?;
-            crate::line_input::status("Ready")?;
-        }
-        Event::Error(error) => {
-            *busy = false;
-            crate::line_input::status("Error")?;
-            crate::line_input::ensure_line()?;
-            write(&format!("Mercury: {}\n", terminal_text(&error)))?;
-        }
+        Event::Done => return finish_turn(busy, None),
+        Event::Error(error) => return finish_turn(busy, Some(&error)),
         Event::Draft(text) => crate::line_input::draft(&text)?,
         Event::Notice(text) => write(&format!("\n{}\n", terminal_text(&text)))?,
         Event::Status(status) => crate::line_input::status(&status)?,
-        Event::Busy(active) => *busy = active,
+        Event::Busy(active) => {
+            *busy = active;
+            crate::line_input::busy(active)?;
+        }
         Event::Requests(requests) => display_requests(requests)?,
     }
     Ok(())

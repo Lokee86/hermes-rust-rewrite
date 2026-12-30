@@ -166,7 +166,19 @@ pub fn local_commands() -> Vec<SlashCommand> {
         ("/agents", "List active terminal tasks"),
         ("/history", "Show conversation history"),
         ("/skills", "List installed skills"),
-        ("/plugins", "List installed plugins"),
+        ("/plugins", "Show profile plugins and live commands"),
+        (
+            "/plugins enable",
+            "Enable an installed profile plugin by name",
+        ),
+        (
+            "/plugins disable",
+            "Disable an installed profile plugin by name",
+        ),
+        (
+            "/reload plugins",
+            "Refresh commands from the profile gateway",
+        ),
         ("/mcp", "List MCP servers"),
         ("/profile", "List profiles"),
         ("/memory", "Show profile memory notes"),
@@ -206,6 +218,20 @@ pub fn catalog(manifest: &serde_json::Value) -> Vec<SlashCommand> {
             let description = manifest["commands"][key]["description"]
                 .as_str()
                 .unwrap_or_default();
+            let hint = manifest["commands"][key]["args_hint"]
+                .as_str()
+                .unwrap_or_default();
+            let plugin = manifest["commands"][key]["category"] == "Plugin commands";
+            let description = format!(
+                "{}{}{}",
+                if plugin { "Plugin · " } else { "" },
+                if hint.is_empty() {
+                    String::new()
+                } else {
+                    format!("{hint}  ")
+                },
+                description
+            );
             commands.push(SlashCommand {
                 name: name.clone(),
                 description: description.chars().filter(|c| !c.is_control()).collect(),

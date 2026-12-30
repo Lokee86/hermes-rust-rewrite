@@ -12,7 +12,7 @@ Read [How a chat runs](architecture.md) for the relationship between the desktop
 
 | Change | Start here | Verify |
 | --- | --- | --- |
-| Terminal commands and chat | [Terminal client](../crates/terminal/README.md) and [gateway client](../crates/terminal/src/client.rs) | [Terminal process tests](../crates/terminal/tests/terminal.rs) |
+| Terminal commands and chat | [Terminal client](../crates/terminal/README.md), [screen](../crates/terminal/src/line_input/screen.rs), [plugin controls](../crates/terminal/src/plugins.rs) and [gateway client](../crates/terminal/src/client.rs) | [Terminal process tests](../crates/terminal/tests/terminal.rs) |
 | Chat display or composer input | [Desktop entry point](../crates/desktop/src/main.rs), [chat view](../crates/desktop/src/chat_view.rs), and [desktop gateway client](../crates/desktop/src/remote.rs) | [Desktop interaction tests](../crates/desktop/src/interaction_tests.rs) and [build and run](../README.md#build-from-source) |
 | Model replies, tool calls, or approvals | [Agent engine](../crates/engine/src/lib.rs), [inference](../crates/engine/src/inference.rs), [tools](../crates/engine/src/tools.rs) | [Turn tests](../crates/engine/tests/turn.rs) with a local model fixture |
 | Web research, vision, image generation or speech tools | [Media tools](../crates/engine/src/media_tools/mod.rs), [routes](../crates/engine/src/media_tools/route.rs), [image plugin](../crates/plugins/image/src/lib.rs) and [guide](web-and-media-tools.md) | [Media turn tests](../crates/engine/tests/media_tools.rs) and [unit tests](../crates/engine/src/media_tools/tests.rs) |

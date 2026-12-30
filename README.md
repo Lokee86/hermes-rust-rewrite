@@ -77,7 +77,7 @@ On macOS, use the DMG to install `Mercury.app` alongside `Hermes.app`. The legac
 
 ## Terminal chat
 
-Use the [Mercury CLI](crates/terminal/README.md) to chat, resume sessions and review tool requests through the native gateway. See the [prebuilt installer and preview instructions](crates/terminal/README.md#install-from-a-stable-release) for supported platforms and availability. Run `mercury-cli setup` after installation to choose your default mode and enable `mercury` when the name is free. Use `mercury update` to update both modes.
+Run `mercury-cli` or `mercury-cli chat` in a terminal to open the full-screen Rust interface. Type `/` to find commands from the current profile, including plugin commands. Chat, approvals and plugins use the same native gateway as Desktop. See the [terminal guide](crates/terminal/README.md) for installation, keyboard shortcuts and scripting. Use `mercury-cli setup` to select a provider and create the optional `mercury` shortcut when the name is free.
 
 ## Build from source
 

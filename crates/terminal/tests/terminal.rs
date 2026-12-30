@@ -243,6 +243,35 @@ fn answer_cursor_query(bytes: &[u8], input: &mut impl Write) -> Result<()> {
 }
 
 fn chat_pty(root: &Path, url: &str, bare: bool, seed: bool) -> Result<()> {
+    exercise_tui(
+        root,
+        url,
+        bare,
+        seed,
+        None,
+        &[
+            (if seed { "Hello pipe" } else { "❯" }, "/model\r"),
+            ("fixture-model (openai-compatible)", "/timestamps on\r"),
+            ("timestamps (UTC) on", "/insights 7\r"),
+            ("days                 7", "from terminal\r"),
+            ("Hello terminal", "/goal fixture objective\r"),
+            ("Hello goal result", "/title MercuryFixture\r"),
+            ("Title set to MercuryFixture", "\x11"),
+        ],
+    )
+}
+
+#[path = "terminal/plugins.rs"]
+mod plugins;
+
+fn exercise_tui(
+    root: &Path,
+    url: &str,
+    bare: bool,
+    seed: bool,
+    host: Option<&Path>,
+    steps: &[(&str, &str)],
+) -> Result<()> {
     let pair = native_pty_system().openpty(PtySize {
         rows: 28,
         cols: 94,
@@ -253,6 +282,9 @@ fn chat_pty(root: &Path, url: &str, bare: bool, seed: bool) -> Result<()> {
     cmd.cwd(root);
     for (key, value) in fixture_env(root) {
         cmd.env(key, value);
+    }
+    if let Some(host) = host {
+        cmd.env("MERCURY_PYTHON_HOST", host);
     }
     cmd.env("TERM", "xterm-256color");
     cmd.env("MERCURY_DATA_DIR", root);
@@ -283,15 +315,7 @@ fn chat_pty(root: &Path, url: &str, bare: bool, seed: bool) -> Result<()> {
     let mut vt = vt100::Parser::new(28, 94, 0);
     let deadline = Instant::now() + LIMIT;
     let result = (|| -> Result<()> {
-        for (expected, keys) in [
-            (if seed { "Hello pipe" } else { "❯" }, "/model\r"),
-            ("fixture-model (openai-compatible)", "/timestamps on\r"),
-            ("timestamps (UTC) on", "/insights 7\r"),
-            ("days                 7", "from terminal\r"),
-            ("Hello terminal", "/goal fixture objective\r"),
-            ("Hello goal result", "/title MercuryFixture\r"),
-            ("MercuryFixture", "\x11"),
-        ] {
+        for &(expected, keys) in steps {
             loop {
                 let bytes = rx
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -303,12 +327,12 @@ fn chat_pty(root: &Path, url: &str, bare: bool, seed: bool) -> Result<()> {
                     })?;
                 answer_cursor_query(&bytes, &mut input)?;
                 vt.process(&bytes);
-                if !vt.screen().alternate_screen()
-                    && vt
-                        .screen()
-                        .contents()
-                        .to_lowercase()
-                        .contains(&expected.to_lowercase())
+                // A streamed token can arrive before the terminal receipt. Only send
+                // the next command when the UI has finished that turn.
+                let frame = vt.screen().contents();
+                if vt.screen().alternate_screen()
+                    && !frame.contains("Esc to interrupt")
+                    && frame.to_lowercase().contains(&expected.to_lowercase())
                 {
                     input.write_all(keys.as_bytes())?;
                     input.flush()?;
@@ -319,6 +343,12 @@ fn chat_pty(root: &Path, url: &str, bare: bool, seed: bool) -> Result<()> {
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
                 ensure!(status.success(), "terminal exited {status:?}");
+                while vt.screen().alternate_screen() {
+                    let bytes = rx
+                        .recv_timeout(Duration::from_secs(1))
+                        .context("Terminal did not restore the original screen")?;
+                    vt.process(&bytes);
+                }
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(20));

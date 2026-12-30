@@ -5550,6 +5550,7 @@ dependencies = [
  "clap",
  "crossterm",
  "futures-util",
+ "mercury-cliproxyapi-plugin",
  "mercury-engine",
  "mercury-gateway",
  "mercury-library",
