@@ -1041,9 +1041,19 @@ impl Shared {
                 let project_id = optional_string(params, "project_id")?.or(optional_string(params, "id")?)
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| RpcError::invalid("project_id required"))?.to_owned();
-                let found = blocking({ let library = library.clone(); let project_id = project_id.clone(); move || Ok(library.projects()?.into_iter().find(|p| p.id == project_id)) }).await?;
+                let (found, mut sessions) = blocking(move || {
+                    let snapshot = library.catalog_snapshot()?;
+                    let found = snapshot.projects().iter().find(|p| p.id == project_id).cloned();
+                    if found.is_none() {
+                        return Ok((None, Vec::new()));
+                    }
+                    let sessions = snapshot.list_sessions(&mercury_library::SessionQuery {
+                        project_id: Some(project_id),
+                        ..Default::default()
+                    })?;
+                    Ok((found, sessions))
+                }).await?;
                 let Some(found) = found else { return Ok(json!({"project":null})); };
-                let mut sessions = blocking(move || library.sessions(Some(&project_id))).await?;
                 if let Some(actor) = peer.member {
                     sessions.retain(|session| self.member_views_session(&actor, session));
                 }

@@ -150,13 +150,13 @@ fn candidates(
     mut live: HashMap<String, std::sync::Weak<LiveSession>>,
     member: Option<teams::PolicyActor>,
 ) -> Result<Vec<Candidate>> {
-    let project_paths: HashMap<_, _> = shared
-        .library
-        .projects()?
-        .into_iter()
-        .map(|project| (project.id, project.path))
+    let snapshot = shared.library.catalog_snapshot()?;
+    let project_paths: HashMap<_, _> = snapshot
+        .projects()
+        .iter()
+        .map(|project| (project.id.clone(), project.path.clone()))
         .collect();
-    let mut catalog = shared.library.list_sessions(&SessionQuery {
+    let mut catalog = snapshot.list_sessions(&SessionQuery {
         archive,
         ..Default::default()
     })?;
@@ -683,6 +683,75 @@ mod listing_tests {
         }
         assert_eq!(home_row["hidden"], 0);
         assert_eq!(home_row["compression_fallback_streak"], 0);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_listings_read_the_catalog_once_per_request() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let folder = root.path().join("Design");
+        fs::create_dir(&folder).unwrap();
+        let project = library
+            .create_project(&folder, Some("Design work"), true)
+            .unwrap();
+        let chat = library
+            .create_session(Some(&project.id), Some("Listed chat"))
+            .unwrap();
+        mercury_engine::restore_conversation(
+            &chat.directory,
+            json!({"version":1,"turns":[turn("hello")]}),
+        )
+        .unwrap();
+        let config = Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let mut gateway_config = GatewayConfig::new(root.path(), config);
+        gateway_config.manual_memory_capture = true;
+        let gateway = Gateway::start(gateway_config).await.unwrap();
+        let root = gateway.shared.library.root().to_path_buf();
+        let get = async |path: &str| {
+            reqwest::Client::new()
+                .get(format!("{}{path}", gateway.http_url()))
+                .bearer_auth(gateway.token())
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+
+        mercury_library::reset_catalog_read_count(&root);
+        let page = get("/api/sessions").await;
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["sessions"][0]["id"], chat.id);
+        assert_eq!(
+            mercury_library::catalog_read_count(&root),
+            1,
+            "session list"
+        );
+
+        mercury_library::reset_catalog_read_count(&root);
+        let sidebar = get("/api/profiles/sessions/sidebar").await;
+        assert_eq!(sidebar["recents"]["sessions"][0]["id"], chat.id);
+        assert_eq!(
+            mercury_library::catalog_read_count(&root),
+            1,
+            "sidebar"
+        );
+
+        mercury_library::reset_catalog_read_count(&root);
+        let archived = get("/api/sessions?archived=only").await;
+        assert_eq!(archived["total"], 0);
+        assert_eq!(
+            mercury_library::catalog_read_count(&root),
+            2,
+            "archived rows and active pins"
+        );
         gateway.shutdown().await.unwrap();
     }
 

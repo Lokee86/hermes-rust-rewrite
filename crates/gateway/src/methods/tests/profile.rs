@@ -628,6 +628,52 @@ async fn projects_delete_and_project_sessions_match_the_stored_state() {
 }
 
 #[tokio::test]
+async fn project_sessions_reads_the_catalog_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let mut gateway_config = GatewayConfig::new(dir.path().join("data"), config);
+    gateway_config.manual_memory_capture = true;
+    let gateway = Gateway::start(gateway_config).await.unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let folder = dir.path().join("Design");
+    fs::create_dir(&folder).unwrap();
+    let made = call(
+        "projects.create",
+        json!({"name":"Design work","folders":[folder],"use":true}),
+    )
+    .await
+    .unwrap();
+    let id = made["project"]["id"].as_str().unwrap().to_owned();
+    shared.library.create_session(Some(&id), Some("Project chat")).unwrap();
+    let root = shared.library.root().to_path_buf();
+    let reads = |root: &std::path::Path| mercury_library::catalog_read_count(root);
+
+    mercury_library::reset_catalog_read_count(&root);
+    let node = call("projects.project_sessions", json!({"project_id":id}))
+        .await
+        .unwrap()["project"]
+        .clone();
+    assert_eq!(node["id"], id);
+    assert_eq!(node["sessionCount"].as_u64(), Some(1));
+    assert_eq!(reads(&root), 1, "projects.project_sessions");
+
+    mercury_library::reset_catalog_read_count(&root);
+    let missing = call("projects.project_sessions", json!({"project_id":"project-missing"}))
+        .await
+        .unwrap();
+    assert_eq!(missing["project"], json!(null));
+    assert_eq!(reads(&root), 1, "unknown project");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn projects_archive_and_restore_match_the_stored_state() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
