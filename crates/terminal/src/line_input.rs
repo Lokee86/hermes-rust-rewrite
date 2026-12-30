@@ -1383,6 +1383,7 @@ mod tests {
             assert!(!errors.contains("\x1b["), "{errors}");
             let text = String::from_utf8_lossy(&result.stdout);
             assert!(text.contains("test-palette"));
+            assert!(text.contains("Show plugins"), "{text}");
             assert!(text.contains("Session: live-session"), "{text}");
             assert!(text.contains("Esc to interrupt"), "{text}");
             assert!(text.contains("--prompt-id fixture --generation 3"));
@@ -1428,6 +1429,7 @@ mod tests {
         .unwrap();
         assert_eq!(lock().editor.commands, ["/test-palette"]);
         assert!(command("/palette").unwrap());
+        assert!(lock().editor.text.is_empty());
         status("first").unwrap();
         assert_eq!(lock().status, "first");
         lock().status.clear();
@@ -1469,6 +1471,15 @@ mod tests {
         session("live-session");
         busy(true).unwrap();
         busy(false).unwrap();
+        set_commands(vec![SlashCommand {
+            name: "/plugins".into(),
+            description: "Show plugins".into(),
+        }])
+        .unwrap();
+        assert!(command("/palette").unwrap());
+        assert_eq!(lock().editor.text, "/");
+        assert_eq!(accept(Event::Key(key(KeyCode::Tab))).unwrap(), None);
+        assert_eq!(lock().editor.text, "/plugins ");
         drop(Restore);
         assert!(!lock().active);
     }
