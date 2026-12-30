@@ -9,6 +9,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use mercury_library::StorageMark;
 use tokio::time::timeout;
 
 const INTERVAL: Duration = Duration::from_secs(15);
@@ -74,6 +75,7 @@ pub(super) struct Readiness {
     unsaved: Mutex<BTreeMap<&'static str, FailedWrites>>,
     admissions: Mutex<BTreeMap<&'static str, FailedWrites>>,
     local_running: Arc<AtomicBool>,
+    validated_store: Arc<Mutex<Option<StorageMark>>>,
 }
 impl Readiness {
     pub(super) fn new() -> Self {
@@ -242,6 +244,7 @@ impl Readiness {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
         let library = shared.library.clone();
+        let validated_store = shared.readiness.validated_store.clone();
         // A timed-out local read can finish after shutdown. The clone has no owner lock.
         let task = tokio::task::spawn_blocking(move || {
             struct Clear(Arc<AtomicBool>);
@@ -251,8 +254,12 @@ impl Readiness {
                 }
             }
             let _clear = Clear(running);
+            let store_ok = {
+                let mut validated = crate::lock(&validated_store);
+                library.probe_storage(&mut validated).is_ok()
+            };
             (
-                library.projects().is_ok(),
+                store_ok,
                 fs2::available_space(library.root()),
             )
         });

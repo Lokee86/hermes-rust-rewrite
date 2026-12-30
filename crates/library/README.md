@@ -128,6 +128,16 @@ reads with one snapshot over 1,000 local conversation folders, run
 The measurement covers catalog I/O, validation and projection. It excludes
 gateway startup and window rendering.
 
+`Library::probe_storage(&mut validated)` is the bounded store check used by periodic
+readiness samples. It reads the catalog revision, opens the catalog lock file for
+write access and stamps the sessions directory without loading the catalog, and
+loads and validates the catalog (including its chat directory checks) only when
+that mark changed or `validated` is empty; a failed check drops `validated` so a
+later sample validates again. Run
+`cargo test --locked -p mercury-library --lib storage_probe::tests`, and
+`cargo test --locked -p mercury-library --lib measure_readiness_store_probe -- --ignored --nocapture`
+to print catalog reads, directory checks, lock time and latency at 1, 100 and 500 chats.
+
 An original one-conversation Rust `conversation.json` at the library root is
 copied into the catalog once. Its source file is retained unchanged.
 
