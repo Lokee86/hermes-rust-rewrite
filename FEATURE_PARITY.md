@@ -64,15 +64,15 @@ Where Iced differs from the browser the port adjusts rather than drops:
 
 ## Gateway contract inventory
 
-The [pinned Hermes v0.23.5 OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) is compared with the default gateway including Reliquary, before role and scope filtering. The table groups regular names by namespace. The canonical-only lists follow it so every stock name appears once. [Comparison method and runtime filters](API_PARITY_REPORT.md#advertised-methods)
+The [pinned Hermes v1.1.2 OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/d8778557d325ba4ad5c7da02ec9717c7e7b72e66/apps/shared/src/gateway-contract.openrpc.json) is compared with the default gateway including Reliquary, before role and scope filtering. The table groups regular names by namespace. The canonical-only lists follow it so every stock name appears once. [Comparison method and runtime filters](API_PARITY_REPORT.md#advertised-methods)
 
 <!-- gateway-inventory:begin -->
-The stock contract lists **265** regular and **54** canonical methods. **25** appear in both lists, giving **294** unique names. Mercury declares **269** static methods in the default build. **180** match names in the pinned contract and **89** fall outside its two lists.
+The stock contract lists **277** regular and **67** canonical methods. **28** appear in both lists, giving **316** unique names. Mercury declares **269** static methods in the default build. **187** match names in the pinned contract and **82** fall outside its two lists.
 
 | Regular namespace | In Mercury's static tables | Absent |
 | --- | --- | --- |
 | agents | `agents.list` | — |
-| approval | `approval.pending`, `approval.received`, `approval.respond` | — |
+| approval | `approval.pending`, `approval.received`, `approval.respond` | `approval.save_rule` |
 | billing | — | `billing.auto_reload`, `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`, `billing.state`, `billing.step_up` |
 | bot_delivery | `bot_delivery.list` | — |
 | bot_relay | `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync` | — |
@@ -94,7 +94,7 @@ The stock contract lists **265** regular and **54** canonical methods. **25** ap
 | file | `file.attach` | — |
 | free_tier | `free_tier.ack_notice`, `free_tier.challenge_result`, `free_tier.provision`, `free_tier.status` | `free_tier.claim_nudge` |
 | gateway | `gateway.capabilities` | — |
-| groups | `groups.capabilities`, `groups.create`, `groups.list` | `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.context`, `groups.continue`, `groups.demote`, `groups.disband`, `groups.discard`, `groups.log`, `groups.peer.invite`, `groups.peer.register`, `groups.peer.revoke`, `groups.promote`, `groups.rename`, `groups.replica_state`, `groups.replicate`, `groups.retry`, `groups.send`, `groups.state`, `groups.stop` |
+| groups | `groups.capabilities`, `groups.create`, `groups.list`, `groups.list_all` | `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.context`, `groups.continue`, `groups.demote`, `groups.disband`, `groups.discard`, `groups.log`, `groups.members.update`, `groups.peer.invite`, `groups.peer.reachable`, `groups.peer.register`, `groups.peer.revoke`, `groups.peer.seat`, `groups.promote`, `groups.rename`, `groups.replica_state`, `groups.replicate`, `groups.retry`, `groups.send`, `groups.state`, `groups.stop` |
 | handoff | — | `handoff.fail`, `handoff.request`, `handoff.state` |
 | i18n | `i18n.catalog`, `i18n.languages` | — |
 | image | `image.attach`, `image.attach_bytes`, `image.detach` | `image.generate`, `image.render` |
@@ -104,6 +104,7 @@ The stock contract lists **265** regular and **54** canonical methods. **25** ap
 | llm | `llm.oneshot` | — |
 | machine | `machine.facts` | — |
 | mcp | `mcp.catalog`, `mcp.servers.add`, `mcp.servers.list`, `mcp.servers.oauth.callback`, `mcp.servers.oauth.cancel`, `mcp.servers.oauth.poll`, `mcp.servers.oauth.start`, `mcp.servers.remove`, `mcp.servers.set_api_key`, `mcp.servers.status`, `mcp.servers.test` | — |
+| media | `media.attach`, `media.attach_bytes` | — |
 | message | — | `message.react` |
 | model | `model.disconnect`, `model.options`, `model.save_key` | — |
 | onboarding | `onboarding.state` | `onboarding.set_run`, `onboarding.skip`, `onboarding.start` |
@@ -116,14 +117,15 @@ The stock contract lists **265** regular and **54** canonical methods. **25** ap
 | process | `process.kill`, `process.list`, `process.stop` | — |
 | profiles | `profiles.configure`, `profiles.create`, `profiles.describe`, `profiles.get_asset`, `profiles.list`, `profiles.set_asset` | — |
 | project | `project.facts` | — |
-| projects | `projects.add_folder`, `projects.archive`, `projects.create`, `projects.delete`, `projects.discover_repos`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.project_sessions`, `projects.record_repos`, `projects.remove_folder`, `projects.set_active`, `projects.set_primary`, `projects.tree`, `projects.update` | — |
+| projects | `projects.add_folder`, `projects.archive`, `projects.create`, `projects.delete`, `projects.discover_repos`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.project_sessions`, `projects.record_repos`, `projects.remove_folder`, `projects.set_active`, `projects.set_primary`, `projects.tree`, `projects.update` | `projects.set_agents` |
 | prompt | `prompt.background`, `prompt.btw`, `prompt.submit` | — |
+| provider | — | `provider.auth.refresh`, `provider.auth.status` |
 | reload | `reload.env`, `reload.mcp` | — |
 | request | `request.answer` | — |
 | rollback | `rollback.diff`, `rollback.list`, `rollback.restore` | — |
 | session | `session.activate`, `session.active_list`, `session.archive`, `session.branch`, `session.branch_stored`, `session.branch_whole`, `session.close`, `session.compress`, `session.context_breakdown`, `session.control`, `session.control.read`, `session.create`, `session.cwd.set`, `session.delete`, `session.events.since`, `session.events.stats`, `session.history`, `session.interrupt`, `session.list`, `session.most_recent`, `session.redirect`, `session.resume`, `session.save`, `session.set_hidden`, `session.status`, `session.steer`, `session.title`, `session.undo`, `session.usage`, `session.workspace.move` | `session.foreign.import`, `session.foreign.list`, `session.foreign.preview` |
 | setup | `setup.runtime_check`, `setup.status` | — |
-| shared_metrics | — | `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`, `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`, `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`, `shared_metrics.set`, `shared_metrics.slash_command`, `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run` |
+| shared_metrics | — | `shared_metrics.desktop_connections`, `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`, `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`, `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`, `shared_metrics.set`, `shared_metrics.slash_command`, `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run` |
 | shell | `shell.exec` | — |
 | skills | `skills.reload` | `skills.manage` |
 | slash | `slash.exec` | — |
@@ -135,16 +137,16 @@ The stock contract lists **265** regular and **54** canonical methods. **25** ap
 | tools | `tools.configure`, `tools.list`, `tools.show` | — |
 | toolsets | `toolsets.list` | — |
 | usage | `usage.bars` | — |
-| vault | — | `vault.add`, `vault.list`, `vault.lock`, `vault.preview.fill`, `vault.remove`, `vault.source.set`, `vault.sources`, `vault.unlock` |
+| vault | — | `vault.add`, `vault.list`, `vault.lock`, `vault.preview.fill`, `vault.remove`, `vault.source.set`, `vault.sources`, `vault.unlock`, `vault.update` |
 | verification | `verification.status` | — |
 | voice | — | `voice.record`, `voice.toggle`, `voice.tts` |
 | wake | — | `wake.feed`, `wake.pause`, `wake.resume`, `wake.start`, `wake.status`, `wake.stop` |
 
-**Canonical-only names present (25).** `bot_relay.cancel`, `bot_relay.settle`, `clarify.respond`, `cron.cancel`, `cron.recover`, `cron.status`, `cron.submit`, `prompt.cancel`, `prompt.receipt`, `prompt.replace_queued`, `prompt.resolve_unknown`, `prompt.steer_queued`, `rollback.session_diff`, `runtime.describe`, `session.account_usage`, `session.detach`, `session.export`, `session.info`, `session.mutate`, `session.prune`, `session.stats`, `session.transcript`, `worker.adopt`, `worker.persist`, `worker.register`.
+**Canonical-only names present (29).** `bot_relay.cancel`, `bot_relay.settle`, `clarify.respond`, `client.hello`, `cron.cancel`, `cron.recover`, `cron.status`, `cron.submit`, `inbox.list`, `inbox.read`, `prompt.cancel`, `prompt.receipt`, `prompt.replace_queued`, `prompt.resolve_unknown`, `prompt.resume_queue`, `prompt.steer_queued`, `rollback.session_diff`, `runtime.describe`, `session.account_usage`, `session.detach`, `session.export`, `session.info`, `session.mutate`, `session.prune`, `session.stats`, `session.transcript`, `worker.adopt`, `worker.persist`, `worker.register`.
 
-**Canonical-only names absent (4).** `a2a.forward`, `command.observe`, `kanban.run`, `session.automation`.
+**Canonical-only names absent (10).** `a2a.forward`, `command.observe`, `kanban.run`, `prompt.history.add`, `prompt.history.list`, `prompt.recheck_detached_hold`, `rollback.file_history`, `rollback.file_restore`, `session.automation`, `session.worktrees`.
 
-**Mercury static names outside both stock lists (89).** `bots.create`, `bots.delete`, `bots.list`, `bots.open`, `bots.update`, `catalog.archive_inactive`, `catalog.bot.delete`, `catalog.session.delete`, `catalog.session.move`, `catalog.session.move_pin`, `catalog.session.set`, `client.hello`, `command.complete`, `cron.chat`, `cron.trigger`, `delegation.cancel`, `delegation.list`, `gateway.ping`, `groups.delete`, `groups.get`, `groups.list_all`, `groups.open`, `groups.update`, `inbox.list`, `inbox.read`, `media.attach`, `media.attach_bytes`, `memory.notes`, `memory.provider.set`, `memory.providers`, `messaging.bind_conversation`, `messaging.bind_provisioned_destination`, `messaging.profile.enable`, `messaging.profile.enrollment_begin`, `messaging.profile.enrollment_complete`, `messaging.profile.pair`, `messaging.profile.pending_pairings`, `messaging.profile.policy`, `messaging.profile.settings`, `messaging.profile.unpair`, `messaging.resolve_delivery`, `messaging.restore_route`, `messaging.send`, `messaging.status`, `messaging.wake_target`, `peer.cancel`, `peer.result`, `peer.submit`, `plugins.memory.archive_search`, `plugins.memory.source_read`, `plugins.memory.sync`, `prompt.resume_parked`, `prompt.resume_queue`, `provider.get`, `provider.set`, `provider.usage`, `room.handoff`, `rpc.discover`, `session.context.refresh`, `session.handoff`, `session.rewind.preview`, `session.route`, `session.search`, `session.search.rebuild`, `skill.curator.configure`, `skill.curator.consolidate`, `skill.curator.pause`, `skill.curator.pin`, `skill.curator.restore`, `skill.curator.resume`, `skill.curator.status`, `skill.learning.graph`, `skill.protect`, `skill.review.approve`, `skill.review.get`, `skill.review.list`, `skill.review.reject`, `skill.rollback`, `teams.apply`, `teams.audit`, `teams.initialize`, `teams.pending`, `teams.policy`, `teams.status`, `telegram.connect`, `telegram.disconnect`, `telegram.resolve_delivery`, `telegram.send`, `telegram.status`.
+**Mercury static names outside both stock lists (82).** `bots.create`, `bots.delete`, `bots.list`, `bots.open`, `bots.update`, `catalog.archive_inactive`, `catalog.bot.delete`, `catalog.session.delete`, `catalog.session.move`, `catalog.session.move_pin`, `catalog.session.set`, `command.complete`, `cron.chat`, `cron.trigger`, `delegation.cancel`, `delegation.list`, `gateway.ping`, `groups.delete`, `groups.get`, `groups.open`, `groups.update`, `memory.notes`, `memory.provider.set`, `memory.providers`, `messaging.bind_conversation`, `messaging.bind_provisioned_destination`, `messaging.profile.enable`, `messaging.profile.enrollment_begin`, `messaging.profile.enrollment_complete`, `messaging.profile.pair`, `messaging.profile.pending_pairings`, `messaging.profile.policy`, `messaging.profile.settings`, `messaging.profile.unpair`, `messaging.resolve_delivery`, `messaging.restore_route`, `messaging.send`, `messaging.status`, `messaging.wake_target`, `peer.cancel`, `peer.result`, `peer.submit`, `plugins.memory.archive_search`, `plugins.memory.source_read`, `plugins.memory.sync`, `prompt.resume_parked`, `provider.get`, `provider.set`, `provider.usage`, `room.handoff`, `rpc.discover`, `session.context.refresh`, `session.handoff`, `session.rewind.preview`, `session.route`, `session.search`, `session.search.rebuild`, `skill.curator.configure`, `skill.curator.consolidate`, `skill.curator.pause`, `skill.curator.pin`, `skill.curator.restore`, `skill.curator.resume`, `skill.curator.status`, `skill.learning.graph`, `skill.protect`, `skill.review.approve`, `skill.review.get`, `skill.review.list`, `skill.review.reject`, `skill.rollback`, `teams.apply`, `teams.audit`, `teams.initialize`, `teams.pending`, `teams.policy`, `teams.status`, `telegram.connect`, `telegram.disconnect`, `telegram.resolve_delivery`, `telegram.send`, `telegram.status`.
 <!-- gateway-inventory:end -->
 
 ### Teams scopes and Group Chats

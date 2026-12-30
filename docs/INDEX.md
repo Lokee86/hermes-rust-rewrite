@@ -24,7 +24,7 @@ Start with the [release roadmap](https://github.com/itsflownium/mercury-hermes-r
 
 The [original workflow tracker](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/326) and [backend plan](../BACKEND_PARITY_PLAN.md) record the Hermes 1.0 baseline and migration checks.
 
-- [Client feature coverage](../FEATURE_PARITY.md), [desktop comparisons](../crates/desktop/FEATURE_PARITY.md) and [gateway method inventory](../API_PARITY_REPORT.md) record different baselines. Check the comparison version before relying on a method count.
+- [Client feature coverage](../FEATURE_PARITY.md), [desktop comparisons](../crates/desktop/FEATURE_PARITY.md) and [versioned gateway inventory and client checks](../API_PARITY_REPORT.md#versioned-gateway-support-matrix) record different baselines. Check the comparison version before relying on a method count.
 - [Messaging rollout](../BACKEND_PARITY_PLAN.md#messaging-implementation-order) covers bundled transports and proposed additions. [Package migration](../crates/library/README.md#review-messaging-connections) covers existing catalog and Labs connections separately.
 - [CLIProxyAPI qualification](../crates/providers/cliproxyapi/PARITY_SPEC.md#open-plugin-acceptance) distinguishes local fixtures from live vendor and billing checks.
 - [Upstream comparisons](../upstream/README.md) record source changes. [The catch-up tracker](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/407) links specific work remaining at the 56b897886c checkpoint.

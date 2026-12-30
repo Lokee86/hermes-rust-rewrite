@@ -146,7 +146,9 @@ MERCURY_UPDATE_GATEWAY_REPORTS=1 cargo test --locked -p mercury-gateway-core --f
 git diff -- API_PARITY_REPORT.md FEATURE_PARITY.md
 ```
 
-The test checks a digest of the [pinned method names](../crates/gateway/src/gateway_inventory/pinned.rs) offline. To verify them against the [original OpenRPC file](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json), set `MERCURY_OPENRPC` to the file's absolute path before running the check.
+The offline check verifies separate digests of the four sorted name lists in [both pins](../crates/gateway/src/gateway_inventory/pinned.rs). For an upstream comparison, set `MERCURY_OPENRPC_100` to the absolute path of the [1.0.0 contract](https://github.com/NousResearch/hermes-agent/blob/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/apps/shared/src/gateway-contract.openrpc.json) and `MERCURY_OPENRPC` to the [1.1.2 contract](https://github.com/NousResearch/hermes-agent/blob/d8778557d325ba4ad5c7da02ec9717c7e7b72e66/apps/shared/src/gateway-contract.openrpc.json). Run the same inventory test. Review the differences for each list separately. Only the regular and canonical client methods count towards static matches.
+
+At release time, rerun the check for the tagged source and record the package digest, OS, architecture, role, client revision, enabled adapters, provider, observed discovery and recovery outcome in the [client checks](../API_PARITY_REPORT.md#versioned-gateway-support-matrix). Keep source-only comparisons separate from package and live runs. Link [performance results](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1033) for the same build when available.
 
 ## Cut a named release
 

@@ -1,6 +1,6 @@
 # Mercury gateway and storage parity report
 
-Mercury v0.3.1 at `e2fef0cd094131d88420f9357e7dacefcb65ad79` is the source baseline. The [method inventory](FEATURE_PARITY.md#gateway-contract-inventory) compares it with the [Hermes Agent v0.23.5 OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json). Historical dispatch, storage and Windows comparisons retain their original revisions.
+Mercury v0.3.1 at `e2fef0cd094131d88420f9357e7dacefcb65ad79` is the historical source baseline. The [method inventory](FEATURE_PARITY.md#gateway-contract-inventory) compares the current default build with the [Hermes Agent v1.1.2 OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/d8778557d325ba4ad5c7da02ec9717c7e7b72e66/apps/shared/src/gateway-contract.openrpc.json). Historical dispatch, storage and Windows comparisons retain their original revisions.
 
 ## Current headless contract
 
@@ -21,6 +21,23 @@ Attached native callers can replace a queued prompt, steer or redirect an active
 Mercury stores its catalog, turns, receipts and routines in `mercury.db`. A [manual import](crates/library/README.md#manual-hermes-import) copies a selected stock conversation from a read-only snapshot. [Reviewed profile import](crates/library/README.md#import-a-reviewed-profile) can also transfer project links, supported attachments, settings, notes, skills for review and paused routines. [Native backup restore](crates/library/src/native_backup.rs) creates detached chats with new IDs and keeps queued work as inactive recovery copies. A restored chat starts without the original gateway receipts.
 
 The [HTTP Runs API](crates/gateway/src/http_runs.rs) accepts submissions, approvals and clarifications. Follow a run by polling its snapshot with `last_sequence` and `replay_epoch`. Continuous HTTP event streaming and the stock OpenAI-compatible gateway routes remain [parity work](BACKEND_PARITY_PLAN.md#native-gateway-and-service-parity). The [signed-in landing page](crates/gateway/src/auth.rs) serves the browser workspace for profile choice, conversation history, chat turns, attachments, approvals, routines and Inbox access. See the [published gateway](crates/gateway/README.md#published-gateway) and its [verification rows](docs/verification.md).
+
+## Versioned gateway support matrix
+
+The [source inventory](#advertised-methods) uses the default build at `27ab3ca9`. The package rows below use [Mercury v0.5.0-main.2811](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.5.0-main.2811) at `3d9fd346`. The SHA-256 of `Mercury-macOS.zip` was `20c0fb4b730149f7c5ebb346ffd545449a7647d9c75c96927c955eed3728a08b`.
+
+Both stock clients used CPython 3.13.14 and websockets 15.0.1 on macOS 27.0.1 arm64. A private local owner issued a one-use ticket for `/api/ws` with `hermes-gateway-v1`. The packaged gateway used a fresh profile, manual approval, bundled adapters and a loopback model fixture. Each row counts unique client method names returned by `rpc.discover`. A match checks spelling only.
+
+| Stock GatewayClient | Advertised | Match that pin | Missing from discovery | Outside that pin | Observed workflows |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1.0.0 at `2e0157dd` | 279 | 183 | 119 | 96 | Package and fixture passed approval handoff, retry, restart and local groups |
+| 1.1.2 at `d8778557` | 279 | 186 | 130 | 93 | Package and fixture passed the same checks with a direct control socket |
+
+Compared with the 269 static registrations, each connection omitted `pdf.attach`, `peer.submit`, `peer.result`, `peer.cancel` and `room.handoff`. The package advertised 15 additional profile methods, namely create, list and update for each of Discord, Slack, Telegram, WhatsApp and WhatsApp Cloud. Discovery provides no evidence of live delivery. A missing PDF component removes its method. Peer methods depend on the connection and permissions.
+
+After a disconnect the second client resumed a pending approval and answered once. Retrying returned the original admission. After a process restart, the previous replay epoch required a snapshot. The same submission still produced four history messages with one clock result. A local two-member round completed through `prompt.submit`. Hosted `groups.send`, `groups.retry` and `groups.replicate` returned `-32601`. Hermes 1.1.2 refused Mercury's fallback pointer on a long Unix socket path. [Client follow-up](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1060)
+
+The [migration milestone](https://github.com/itsflownium/mercury-hermes-rust-rewrite/milestone/1) still needs an installed populated-profile import, workspace remap, supervised restart and one activated routine delivery. A fresh profile cannot establish those results. Keep [1.0 external client qualification](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1065) and [performance measurements](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1033) tied to their own builds. [Refresh procedure](docs/development.md#refresh-the-gateway-inventory)
 
 ## Gateway client checks, revision 1
 
@@ -93,18 +110,25 @@ A shared caller gets `4403` from the two private methods. No optional plugin ser
 
 The default gateway combines the [gateway](crates/gateway/src/lib.rs), [profile](crates/gateway/src/methods.rs), [Teams](crates/gateway/src/teams.rs), [roster](crates/gateway/src/roster_sessions.rs) and [governed memory](crates/gateway/src/governed_memory.rs) tables. This includes the Reliquary method `plugins.memory.source_read`. The four-table comparison at `e2fef0cd09` counted 209 distinct names before adding that conditional registration.
 
+The detailed counts use Hermes 1.1.2. The version table also checks the [Hermes 1.0.0 migration baseline](https://github.com/NousResearch/hermes-agent/blob/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/apps/shared/src/gateway-contract.openrpc.json). Server requests and notifications travel in the other direction. Their columns count upstream contract entries only and do not claim Mercury implements those events.
+
 <!-- gateway-inventory:begin -->
-Mercury declares **269** static methods in the default build. **180** match names in the pinned contract and **89** fall outside its two lists.
+Mercury declares **269** static methods in the default build. **187** match names in the pinned contract and **82** fall outside its two lists.
 
 | Stock list | Unique names | In Mercury's static tables | Absent |
 | --- | ---: | ---: | ---: |
-| `methods` | 265 | 155 | 110 |
-| `x-canonical-methods` | 54 | 41 | 13 |
-| In both | 25 | 16 | 9 |
-| Either list | 294 | 180 | 114 |
+| `methods` | 277 | 158 | 119 |
+| `x-canonical-methods` | 67 | 46 | 21 |
+| In both | 28 | 17 | 11 |
+| Either list | 316 | 187 | 129 |
+
+| Upstream version | Unique client methods | Static matches | Absent | Mercury-only | Server requests | Notifications |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1.0.0 | 302 | 184 | 118 | 85 | 20 | 80 |
+| 1.1.2 | 316 | 187 | 129 | 82 | 21 | 83 |
 <!-- gateway-inventory:end -->
 
-The [Rust inventory check](docs/development.md#refresh-the-gateway-inventory) compares exact, case-sensitive names in the OpenRPC arrays with the compiled registrations. The last row counts each shared name once. A name match still requires validation of the payload, events, permissions, retries and side effects. [Full inventory](FEATURE_PARITY.md#gateway-contract-inventory)
+The [Rust inventory check](docs/development.md#refresh-the-gateway-inventory) compares exact, case-sensitive names in the OpenRPC arrays with the compiled registrations. The combined totals count each shared name once. A name match still requires validation of the payload, events, permissions, retries and side effects. [Full inventory](FEATURE_PARITY.md#gateway-contract-inventory)
 
 For actual availability, call `rpc.discover` on the intended connection. Discovery can add [registered adapter methods](crates/gateway/src/bundled.rs) and filters by client role and scope. The gateway checks the resolved session, project, bot registration or group at the effect boundary. [Gateway API](crates/gateway/README.md) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
 

@@ -11,9 +11,17 @@ use std::{
     path::Path,
 };
 
-const REVISION: &str = "a428f5344f777ccafe389c79d5b09384abef1437";
-// SHA-256 of the compact JSON pair [sorted regular names, sorted native names].
-const DIGEST: &str = "015317429c92abff1b2809aedbe51d08fd1367e7bf75fd53bd3a0fe14b757abc";
+const REVISION: &str = "d8778557d325ba4ad5c7da02ec9717c7e7b72e66";
+const BASELINE: &str = "2e0157dd930767521e3f9ed1a7f61a7b59a0576d";
+// SHA-256 of the four sorted name arrays as compact JSON in KEYS order.
+const DIGEST: &str = "e0522c86b99dfe90d57bf48cfe517c625c0a37c9401f5e10341eb0b2d78d0758";
+const BASELINE_DIGEST: &str = "a9f801403a81979a16613e8dc599941e40d9a860d5199e640f021fc8ac110c26";
+const KEYS: [&str; 4] = [
+    "methods",
+    "x-canonical-methods",
+    "x-notifications",
+    "x-server-requests",
+];
 const BEGIN: &str = "<!-- gateway-inventory:begin -->";
 const END: &str = "<!-- gateway-inventory:end -->";
 type Names<'a> = BTreeSet<&'a str>;
@@ -26,8 +34,38 @@ fn unique<'a>(methods: impl IntoIterator<Item = &'a str>) -> Result<Names<'a>> {
     Ok(names)
 }
 
-fn verify_pin() -> Result<()> {
-    let lists = [pinned::REGULAR, pinned::NATIVE];
+type Contract = [Names<'static>; 4];
+
+fn contracts() -> Result<(Contract, Contract)> {
+    use pinned::*;
+    let names = [REGULAR, NATIVE, NOTIFICATIONS, SERVER_REQUESTS];
+    let additions = [
+        ADDED_REGULAR,
+        ADDED_NATIVE,
+        ADDED_NOTIFICATIONS,
+        ADDED_SERVER_REQUESTS,
+    ];
+    let mut current = Contract::default();
+    let mut baseline = Contract::default();
+    for i in 0..KEYS.len() {
+        current[i] = unique(names[i].iter().copied())?;
+        let added = unique(additions[i].iter().copied())?;
+        ensure!(
+            added.is_subset(&current[i]),
+            "unexpected addition in {}",
+            KEYS[i]
+        );
+        baseline[i] = &current[i] - &added;
+    }
+    Ok((baseline, current))
+}
+
+fn verify_pin(
+    lists: &Contract,
+    revision: &str,
+    expected_digest: &str,
+    variable: &str,
+) -> Result<()> {
     let bytes = serde_json::to_vec(&lists)?;
     let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
     let hex = digest
@@ -36,12 +74,12 @@ fn verify_pin() -> Result<()> {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     ensure!(
-        hex == DIGEST,
-        "review the OpenRPC method names at {REVISION}"
+        hex == expected_digest,
+        "review the OpenRPC contract names at {revision}"
     );
-    if let Some(path) = env::var_os("MERCURY_OPENRPC") {
+    if let Some(path) = env::var_os(variable) {
         let contract: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
-        for (key, expected) in ["methods", "x-canonical-methods"].into_iter().zip(lists) {
+        for (key, expected) in KEYS.into_iter().zip(lists) {
             let mut names: Vec<_> = contract[key]
                 .as_array()
                 .ok_or_else(|| anyhow::anyhow!("missing {key}"))?
@@ -53,10 +91,35 @@ fn verify_pin() -> Result<()> {
                 })
                 .collect::<Result<_>>()?;
             names.sort_unstable();
-            ensure!(names == expected, "expected {key} from {REVISION}");
+            ensure!(
+                names.into_iter().eq(expected.iter().copied()),
+                "expected {key} from {revision}"
+            );
         }
     }
     Ok(())
+}
+
+fn version_matrix(baseline: &Contract, current: &Contract, mercury: &Names<'_>) -> String {
+    let mut rows = String::from(
+        "| Upstream version | Unique client methods | Static matches | Absent | Mercury-only | Server requests | Notifications |\n\
+         | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    );
+    for (version, contract) in [("1.0.0", baseline), ("1.1.2", current)] {
+        let methods = &contract[0] | &contract[1];
+        write!(
+            rows,
+            "\n| {version} | {} | {} | {} | {} | {} | {} |",
+            methods.len(),
+            methods.intersection(mercury).count(),
+            methods.difference(mercury).count(),
+            mercury.difference(&methods).count(),
+            contract[3].len(),
+            contract[2].len()
+        )
+        .unwrap();
+    }
+    rows
 }
 
 fn display<'a>(names: impl Iterator<Item = &'a &'a str>) -> String {
@@ -174,13 +237,16 @@ fn replace_block(text: &str, block: &str) -> Result<String> {
 
 #[test]
 fn reports_are_current() -> Result<()> {
-    verify_pin()?;
+    let (baseline, current) = contracts()?;
+    verify_pin(&baseline, BASELINE, BASELINE_DIGEST, "MERCURY_OPENRPC_100")?;
+    verify_pin(&current, REVISION, DIGEST, "MERCURY_OPENRPC")?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let regular = unique(pinned::REGULAR.iter().copied())?;
-    let native = unique(pinned::NATIVE.iter().copied())?;
     let mercury = unique(super::static_methods())?;
+    let matrix = version_matrix(&baseline, &current, &mercury);
     let mut changes = Vec::new();
-    for (name, section) in reports(&regular, &native, &mercury) {
+    let [mut summary, detail] = reports(&current[0], &current[1], &mercury);
+    write!(summary.1, "\n\n{matrix}").unwrap();
+    for (name, section) in [summary, detail] {
         let current = fs::read_to_string(root.join(name))?;
         let updated = replace_block(&current, &section)?;
         if current != updated {
@@ -243,4 +309,23 @@ fn replacements_preserve_history_and_require_an_unambiguous_pin() {
             assert!(replace_block(&invalid, "replacement").is_err());
         }
     }
+}
+
+#[test]
+fn server_requests_and_notifications_are_not_client_methods() {
+    let earlier = [
+        Names::from(["a"]),
+        Names::from(["a"]),
+        Names::from(["b"]),
+        Names::from(["c"]),
+    ];
+    let later = [
+        Names::from(["a", "b"]),
+        Names::from(["d"]),
+        Names::from(["b", "c", "d"]),
+        Names::from(["a"]),
+    ];
+    let matrix = version_matrix(&earlier, &later, &Names::from(["a", "b", "extra"]));
+    assert!(matrix.contains("| 1.0.0 | 1 | 1 | 0 | 2 | 1 | 1 |"));
+    assert!(matrix.contains("| 1.1.2 | 3 | 2 | 1 | 1 | 1 | 3 |"));
 }
