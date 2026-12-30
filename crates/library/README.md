@@ -131,6 +131,11 @@ changes become visible. Writes and recovery still go through the live library.
 directory without scanning every other chat; use it before acting on a snapshot
 summary that may be stale.
 
+`Library::scoped_sessions(origin)` returns the active, visible, non-bot chats in
+`origin`'s project, bot and roster scope in the same order as `sessions`. It reads
+only the catalog head, matching session records and their folders, so a prompt
+hook candidate lookup does not decode, validate or check unrelated chats.
+
 Run `cargo test --locked -p mercury-library --lib catalog_snapshot::tests`
 for selection, filter and missing-folder checks. To compare six separate
 reads with one snapshot over 1,000 local conversation folders, run

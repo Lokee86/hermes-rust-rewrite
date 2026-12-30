@@ -467,6 +467,57 @@ pub(crate) fn edit_document<T>(
     Ok(result)
 }
 
+/// A JSON body field condition for [`read_document_matching`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordFilter {
+    /// The field is absent or null.
+    Null,
+    /// The field is the given JSON string.
+    Text(String),
+    /// The field is a boolean, treating an absent or null field as `false`.
+    Bool(bool),
+}
+
+/// Read a document's head and the records of one kind whose JSON body matches
+/// every field condition, in stored order. Other records are not loaded.
+pub fn read_document_matching(
+    db: &mut Connection,
+    name: &str,
+    kind: &str,
+    filter: &[(&str, RecordFilter)],
+) -> Result<Option<(String, Vec<(String, String)>)>> {
+    let read = db.transaction()?;
+    let Some(body) = document_body(&read, name)? else { return Ok(None) };
+    let mut sql = String::from("SELECT id, body FROM records WHERE document = ?1 AND kind = ?2");
+    let mut values = vec![
+        rusqlite::types::Value::Text(name.to_owned()),
+        rusqlite::types::Value::Text(kind.to_owned()),
+    ];
+    for (field, expected) in filter {
+        ensure!(
+            !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+            "Invalid record filter field"
+        );
+        match expected {
+            RecordFilter::Null => sql.push_str(&format!(" AND json_extract(body, '$.{field}') IS NULL")),
+            RecordFilter::Text(text) => {
+                values.push(rusqlite::types::Value::Text(text.clone()));
+                sql.push_str(&format!(" AND json_extract(body, '$.{field}') = ?{}", values.len()));
+            }
+            RecordFilter::Bool(value) => {
+                values.push(rusqlite::types::Value::Integer(i64::from(*value)));
+                sql.push_str(&format!(" AND coalesce(json_extract(body, '$.{field}'), 0) = ?{}", values.len()));
+            }
+        }
+    }
+    sql.push_str(" ORDER BY position");
+    let mut statement = read.prepare(&sql)?;
+    let records = statement
+        .query_map(rusqlite::params_from_iter(values), |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some((body, records)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,6 +584,49 @@ mod tests {
         let twice = Document { body: "{}".into(), records: vec![row("a", "1", "x"), row("a", "1", "x")] };
         assert!(write_document(&mut db, "d", Some(&second), &twice).is_err());
         assert_eq!(read_document(&mut db, "d").unwrap(), Some(second));
+    }
+
+    #[test]
+    fn matching_records_load_only_the_selected_kind_and_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let row = |kind: &str, id: &str, body: &str| (kind.to_owned(), id.to_owned(), body.to_owned());
+        let document = Document {
+            body: "{\"version\":1}".into(),
+            records: vec![
+                row("project", "p1", r#"{"id":"p1"}"#),
+                row("session", "a", r#"{"id":"a","project_id":"p1","bot":null,"archived":false,"hidden":false}"#),
+                row("session", "b", r#"{"id":"b","project_id":"p1","bot":"group:g","archived":false,"hidden":false}"#),
+                row("session", "c", r#"{"id":"c","project_id":"p1","archived":true,"hidden":false}"#),
+                row("session", "d", r#"{"id":"d","project_id":"p2","archived":false,"hidden":false}"#),
+                row("session", "e", r#"{"id":"e","project_id":null,"archived":false,"hidden":true}"#),
+                row("session", "f", r#"{"id":"f","archived":false}"#),
+            ],
+        };
+        let mut db = open(dir.path()).unwrap();
+        assert!(read_document_matching(&mut db, "catalog", "session", &[]).unwrap().is_none());
+        write_document(&mut db, "catalog", None, &document).unwrap();
+        let (body, rows) = read_document_matching(&mut db, "catalog", "session", &[
+            ("project_id", RecordFilter::Text("p1".into())),
+            ("bot", RecordFilter::Null),
+            ("archived", RecordFilter::Bool(false)),
+            ("hidden", RecordFilter::Bool(false)),
+        ]).unwrap().unwrap();
+        assert_eq!(body, "{\"version\":1}");
+        assert_eq!(rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a"]);
+        let (_, rows) = read_document_matching(&mut db, "catalog", "project", &[]).unwrap().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "p1");
+        let (_, rows) = read_document_matching(&mut db, "catalog", "session", &[
+            ("project_id", RecordFilter::Null),
+            ("hidden", RecordFilter::Bool(false)),
+        ]).unwrap().unwrap();
+        assert_eq!(rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["f"]);
+        let (_, rows) = read_document_matching(&mut db, "catalog", "session", &[
+            ("archived", RecordFilter::Bool(true)),
+            ("hidden", RecordFilter::Bool(false)),
+        ]).unwrap().unwrap();
+        assert_eq!(rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["c"]);
+        assert!(read_document_matching(&mut db, "catalog", "session", &[("bad-field", RecordFilter::Null)]).is_err());
     }
 
     #[test]

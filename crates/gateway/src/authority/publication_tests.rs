@@ -1162,6 +1162,84 @@ async fn an_operators_prompt_never_joins_a_members_delegated_result() {
 }
 
 #[tokio::test]
+async fn hook_candidates_keep_scope_order_limit_and_grant_permissions() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    let other_workspace = home.path().join("other");
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(&other_workspace).unwrap();
+    let config = Config {
+        kind: Default::default(),
+        commandcode_env_zdr: None,
+        cliproxyapi: None,
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: String::new(),
+    };
+    let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
+    let shared = &gateway.shared;
+    let library = &shared.library;
+    let project = library.add_project(&workspace).unwrap();
+    let other_project = library.add_project(&other_workspace).unwrap();
+    let origin = library.create_session(Some(&project.id), Some("Origin")).unwrap();
+    let pinned = library.create_session(Some(&project.id), Some("Pinned")).unwrap();
+    library.set_pinned(&pinned.id, true).unwrap();
+    let first = library.create_session(Some(&project.id), Some("Chat 00")).unwrap();
+    for index in 1..55 {
+        library.create_session(Some(&project.id), Some(&format!("Chat {index:02}"))).unwrap();
+    }
+    library.create_session(Some(&other_project.id), Some("Other project")).unwrap();
+    let archived = library.create_session(Some(&project.id), Some("Archived")).unwrap();
+    library.set_archived(&archived.id, true).unwrap();
+    let hidden = library.create_session(Some(&project.id), Some("Hidden")).unwrap();
+    library.set_hidden(&hidden.id, true).unwrap();
+    let bot = library.create_bot("Ada", "", "", "").unwrap();
+    let bot_chat = library.bot_chat(&bot.name).unwrap();
+    let origin_summary = library.session(&origin.id).unwrap();
+    let expected: Vec<String> = library
+        .sessions(Some(&project.id))
+        .unwrap()
+        .into_iter()
+        .filter(|row| {
+            row.id != origin.id
+                && row.project_id == origin_summary.project_id
+                && row.bot == origin_summary.bot
+                && row.roster_audience == origin_summary.roster_audience
+        })
+        .take(50)
+        .map(|row| row.id)
+        .collect();
+    let candidates = shared.hook_candidate_sessions(&origin_summary, None, false);
+    let ids: Vec<String> = candidates
+        .iter()
+        .map(|row| row["session_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, expected);
+    assert_eq!(ids.len(), 50);
+    assert_eq!(ids[0], pinned.id);
+    assert!(ids.iter().all(|id| id != &origin.id && id != &archived.id && id != &hidden.id && id != &bot_chat.id));
+
+    let scoped = Peer {
+        principal: Some(Principal::scoped(
+            shared.profile_id.clone(),
+            SessionGrant {
+                actor: "scoped".into(),
+                sessions: [pinned.id.clone(), first.id.clone(), archived.id.clone(), "missing".into()].into(),
+                operations: [SessionOperation::Submit].into(),
+            },
+        )),
+        ..local_operator()
+    };
+    let scoped_ids: Vec<String> = shared
+        .hook_candidate_sessions(&origin_summary, Some(&scoped), false)
+        .iter()
+        .map(|row| row["session_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(scoped_ids, [pinned.id, first.id]);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_operators_own_coordinated_result_still_joins_its_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config {

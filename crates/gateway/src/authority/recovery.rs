@@ -490,13 +490,13 @@ impl Shared {
         })
     }
 
-    fn hook_candidate_sessions(
+    pub(super) fn hook_candidate_sessions(
         &self,
         origin_summary: &SessionSummary,
         peer: Option<&Peer>,
         has_attachments: bool,
     ) -> Vec<Value> {
-        let Ok(rows) = self.library.sessions(origin_summary.project_id.as_deref()) else {
+        let Ok(rows) = self.library.scoped_sessions(origin_summary) else {
             return Vec::new();
         };
         rows.into_iter()

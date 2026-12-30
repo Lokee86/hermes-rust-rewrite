@@ -84,41 +84,45 @@ impl CatalogSnapshot {
     }
 
     pub fn list_sessions(&self, query: &SessionQuery) -> Result<Vec<SessionSummary>> {
-        let pin_order: HashMap<_, _> = self
-            .catalog
-            .pinned_order
-            .iter()
-            .enumerate()
-            .map(|(index, id)| (id.as_str(), index))
-            .collect();
-        let rank = |session: &SessionSummary| {
-            pin_order
-                .get(session.id.as_str())
-                .copied()
-                .unwrap_or(usize::MAX)
-        };
         let mut sessions: Vec<_> = self
             .library
             .matching_sessions(&self.catalog, query)?
             .map(|record| self.library.summary(record))
             .collect();
-        sessions.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| {
-                    // The first comparison already established equal pin status.
-                    if a.pinned {
-                        rank(a).cmp(&rank(b))
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .then_with(|| b.recency().cmp(a.recency()))
-                .then_with(|| b.created_at.cmp(&a.created_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        sort_sessions(&mut sessions, &self.catalog.pinned_order);
         Ok(sessions)
     }
+}
+
+/// Order summaries like the session list: pinned first in durable pin order,
+/// then by recency, creation time and identity.
+pub(super) fn sort_sessions(sessions: &mut [SessionSummary], pinned_order: &[String]) {
+    let pin_order: HashMap<_, _> = pinned_order
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.as_str(), index))
+        .collect();
+    let rank = |session: &SessionSummary| {
+        pin_order
+            .get(session.id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    };
+    sessions.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| {
+                // The first comparison already established equal pin status.
+                if a.pinned {
+                    rank(a).cmp(&rank(b))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| b.recency().cmp(a.recency()))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 #[cfg(any(test, feature = "test-support"))]
