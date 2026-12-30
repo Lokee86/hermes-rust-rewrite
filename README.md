@@ -75,6 +75,10 @@ On macOS, use the DMG to install `Mercury.app` alongside `Hermes.app`. The legac
 
 [Python plugins and catalog policy](docs/configuration-reference.md#python-plugins)
 
+## Terminal chat
+
+Run `mercury-cli` or `mercury-cli chat` in a terminal to open the full-screen Rust interface. Type `/` to find commands from the current profile, including plugin commands. Chat, approvals and plugins use the same native gateway as Desktop. See the [terminal guide](crates/terminal/README.md) for installation, keyboard shortcuts and scripting. Use `mercury-cli setup` to select a provider and create the optional `mercury` shortcut when the name is free.
+
 ## Build from source
 
 Follow the [platform build instructions](docs/configuration-reference.md#build-from-source), then see the [contributor guide](CONTRIBUTING.md) for focused tests and standards checks.

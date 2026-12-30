@@ -4,6 +4,7 @@ members = [
     "crates/native-speech",
     "crates/engine",
     "crates/desktop",
+    "crates/terminal",
     "crates/library",
     "crates/gateway",
     "crates/gateway/core",

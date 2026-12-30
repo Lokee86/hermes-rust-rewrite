@@ -4,6 +4,8 @@ Start with the [dependency rules](../../docs/architecture.md#dependency-directio
 
 ## Crate direction
 
+The [terminal host](../../crates/terminal/README.md) owns command parsing and screen rendering. Keep it in the terminal area of `semantic.json` so the cycle check covers both interfaces. Engine, storage and gateway core must stay independent of the terminal.
+
 From the repo root, run:
 
 ```sh

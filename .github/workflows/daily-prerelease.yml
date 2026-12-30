@@ -55,6 +55,16 @@ jobs:
               macOS) suffixes=(macOS.dmg macOS.zip) ;;
               Windows) suffixes=(windows-AMD64-setup.exe windows-AMD64.zip) ;;
             esac
+            case $platform in
+              Linux) terminal=Linux-x86_64; extension= ;;
+              macOS) terminal=Darwin-arm64; extension= ;;
+              Windows) terminal=Windows-x86_64; extension=.exe ;;
+            esac
+            directory="$RUNNER_TEMP/prerelease/Mercury-$platform"
+            for asset in "mercury-install-$terminal$extension" "Mercury-cli-$terminal.tar.gz"; do
+              (cd "$directory" && sha256sum --check "$asset.sha256")
+              packages+=("$directory/$asset" "$directory/$asset.sha256")
+            done
             for suffix in "${suffixes[@]}"; do
               for name in Mercury Hermes; do
                 file="$RUNNER_TEMP/prerelease/Mercury-$platform/$name-$suffix"
