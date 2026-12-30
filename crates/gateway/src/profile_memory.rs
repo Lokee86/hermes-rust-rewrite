@@ -79,6 +79,11 @@ impl NativeSlot {
     }
 
     fn slot_for_summary(self: &Arc<Self>, summary: &SessionSummary) -> Result<Option<Arc<Self>>> {
+        // An ordinary chat's summary already carries what the catalog read would
+        // return, so selecting its profile slot takes no catalog lock.
+        if summary.bot.is_none() && summary.roster_audience.is_none() {
+            return Ok(Some(self.clone()));
+        }
         self.slot_for_audience(self.library.roster_audience(&summary.id)?.as_ref())
     }
 
@@ -347,6 +352,7 @@ impl Shared {
         let summary = summary.clone();
         let root = self.memory.clone();
         tokio::task::spawn_blocking(move || {
+            let _catalog = stage_timings::stage(StageName::CatalogWait);
             let native = root.slot_for_summary(&summary).ok().flatten().and_then(|slot| slot.with_selected(Arc::clone));
             Selected { native }
         }).await.unwrap_or_default()
@@ -513,5 +519,48 @@ impl Selected {
             .then(|| self.ego(library, session))
             .and_then(|access| access.ok().flatten());
         target.set_native_ego(ego);
+    }
+}
+
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    fn slot(root: &Path) -> Arc<NativeSlot> {
+        let library = Library::open(root).unwrap();
+        let provider = Arc::new(StdMutex::new(provider::ProviderState {
+            config: Config::default(),
+            route: NativeRoute::default(),
+            source: provider::Source::Profile,
+        }));
+        NativeSlot::new(library, "fixture", provider)
+    }
+
+    #[test]
+    fn an_ordinary_chat_selects_the_profile_slot_without_a_catalog_read() {
+        let temporary = tempfile::tempdir().unwrap();
+        let library = Library::open(temporary.path()).unwrap();
+        let session = library.create_session(None, None).unwrap();
+        let slot = slot(temporary.path());
+        assert!(Arc::ptr_eq(&slot.slot_for_summary(&session).unwrap().unwrap(), &slot));
+        // A catalog read would refuse this id; the ordinary path never asks for one.
+        let mut unknown = session.clone();
+        unknown.id = "not-in-the-catalog".into();
+        assert!(Arc::ptr_eq(&slot.slot_for_summary(&unknown).unwrap().unwrap(), &slot));
+    }
+
+    #[test]
+    fn a_roster_chat_still_reads_its_current_catalog_audience() {
+        let temporary = tempfile::tempdir().unwrap();
+        let library = Library::open(temporary.path()).unwrap();
+        library.create_bot("Fixture Bot", "", "", "").unwrap();
+        let mut chat = library.bot_chat("fixture-bot").unwrap();
+        let slot = slot(temporary.path());
+        // A summary naming a bot never falls back to the profile slot, even when
+        // its own audience field is missing: the catalog decides.
+        chat.roster_audience = None;
+        let selected = slot.slot_for_summary(&chat).unwrap();
+        assert!(selected.is_none_or(|selected| !Arc::ptr_eq(&selected, &slot)));
     }
 }

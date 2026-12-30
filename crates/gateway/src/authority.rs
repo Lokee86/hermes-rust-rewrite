@@ -1182,6 +1182,7 @@ impl Shared {
 
     #[allow(clippy::too_many_arguments)]
     async fn admit(self: &Arc<Self>, session: Arc<LiveSession>, text:String, attachments:Vec<Attachment>, input:Option<String>, queue: bool, interrupt: &super::turn_control::Interrupting, origin: AdmissionOrigin<'_>, fence: Option<SubmissionFence>, routing: Option<receipt::RouteMetadata>) -> RpcResult {
+        let _admission = stage_timings::stage(StageName::Admission);
         let channel = matches!(origin, AdmissionOrigin::Channel);
         let telegram = matches!(origin, AdmissionOrigin::Telegram);
         let (session_is_channel, session_is_telegram) = {
@@ -1286,7 +1287,7 @@ impl Shared {
             routing,
         };
         let started = {
-            let _admissions = lock(&self.admissions);
+            let _admissions = stage_timings::time(StageName::AdmissionLock, || lock(&self.admissions));
             let settings = lock(&session.settings);
             let mut config = lock(&session.config);
             let mut view = lock(&session.view);

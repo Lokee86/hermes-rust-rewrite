@@ -379,6 +379,10 @@ async fn run_owner(
     // Failure-only supervisors leave clean drains alone. Request a fresh
     // generation only after the outgoing owner has completed its teardown.
     ensure!(!supervisor.requested(), "Gateway drained for a supervised restart");
+    let timings = mercury_engine::stage_timings::global();
+    if let Some(line) = mercury_engine::stage_timings::summary_line(timings) {
+        eprintln!("{line}");
+    }
     Ok(())
 }
 

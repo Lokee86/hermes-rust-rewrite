@@ -1,4 +1,4 @@
-use crate::{Entry, History, Status, ToolCall, cliproxyapi};
+use crate::{Entry, History, Status, ToolCall, cliproxyapi, stage_timings::{StageName, stage}};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::StreamExt;
 use reqwest::{Client, RequestBuilder, Response, Url, header::HeaderValue};
@@ -577,6 +577,7 @@ pub(crate) fn messages(history: &History, directory: &std::path::Path) -> Result
 pub(crate) const SYSTEM_PROMPT: &str = "You are Mercury, a helpful desktop agent. Use available tools when needed to answer accurately or complete the user's request. Report actual tool results. Respect a tool denial and do not request the denied action again in the same turn. Do not claim to have read or changed files without a successful tool result.";
 
 pub(crate) fn conversation_messages(history: &History, directory: &std::path::Path, route: Option<&str>) -> Result<Vec<Value>> {
+    let _prepare = stage(StageName::HistoryPrepare);
     let mut messages = vec![
         json!({"role":"system","content":SYSTEM_PROMPT}),
     ];

@@ -1,4 +1,4 @@
-use crate::db;
+use crate::{db, stage_timings::{StageName, stage, time}};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -619,7 +619,8 @@ impl Store {
         &self, history: Option<&History>, authority: Option<&Value>, refresh_prompt: bool,
         before_commit: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<()> {
-        let mut saved = self.saved.lock().expect("conversation writer poisoned");
+        let mut saved = time(StageName::DatabaseWait, || self.saved.lock().expect("conversation writer poisoned"));
+        let _persist = stage(StageName::Persistence);
         let Saved { db, record } = &mut *saved;
         let next = NativeRecord {
             history: history.or(record.as_ref().map(|record| &record.history)).cloned().unwrap_or_default(),
