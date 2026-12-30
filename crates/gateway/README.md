@@ -1168,6 +1168,8 @@ In Desktop, `/archive <query>` searches the current General or project Archive. 
 
 Archiving or restoring a chat keeps its accepted knowledge available. The private profile client's `session.mutate` rewind and `catalog.session.delete` report committed removals to Reliquary. A rewind retires the copied suffix and leaves the surviving prefix available for further capture. Delete retires the whole copy. The response's `memory_synced` indicates acknowledgment by Core. Pending work survives restart in the native chat authority or the catalog deletion journal. While a source is syncing, saved copy references for that source are fenced. A chat can be deleted at any time, including while memory is off or a copy was interrupted. Removing a chat or turns never sends their text to a model: an import that was not extracted yet is stopped, and the removal stays pending until Core can close that import. Core cannot cancel an import at the pinned revision, and until it can, that General or project REL takes no new copies. A rewind still waits for a copy that is being staged. During upgrade, the adapter clears a legacy archive fence after it verifies that the chat still exists and that Core's accepted copy remains live, or that no copy was ever accepted. Current delete notices have their own durable fence.
 
+Each idle memory-worker pass reads and validates the catalog once for pending deletions, projects and chat summaries. It selects chats with saved memory ownership before loading their history, then rechecks the current catalog record, directory and settings before staging a capture or committing a receipt. Unbound chats therefore do not cause per-chat catalog scans.
+
 
 
 ### Governed Reliquary service

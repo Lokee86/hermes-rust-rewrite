@@ -48,6 +48,28 @@ impl CatalogSnapshot {
         Some(self.library.summary(record))
     }
 
+    /// Every validated catalog chat, including archived, hidden and roster chats.
+    pub fn authority_sessions(&self) -> Vec<SessionSummary> {
+        self.catalog
+            .sessions
+            .iter()
+            .map(|record| self.library.summary(record))
+            .collect()
+    }
+
+    /// Chat removals whose memory fence has not been acknowledged yet.
+    pub fn pending_memory_deletions(&self) -> &[String] {
+        &self.catalog.pending_memory_deletions
+    }
+
+    pub fn memory_deletion_source(&self, id: &str) -> MemoryDeletionSource {
+        self.catalog
+            .memory_deletion_sources
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn active_session(&self) -> Option<SessionSummary> {
         self.session(self.catalog.active_session.as_deref()?)
     }
@@ -99,9 +121,40 @@ impl CatalogSnapshot {
     }
 }
 
-#[cfg(test)]
-std::thread_local! {
-    pub(super) static CATALOG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+#[cfg(any(test, feature = "test-support"))]
+fn catalog_reads()
+-> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>> {
+    static READS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>>,
+    > = std::sync::OnceLock::new();
+    READS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn record_catalog_read(root: &std::path::Path) {
+    *catalog_reads()
+        .lock()
+        .expect("catalog read counter poisoned")
+        .entry(root.to_owned())
+        .or_default() += 1;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn catalog_read_count(root: &std::path::Path) -> usize {
+    catalog_reads()
+        .lock()
+        .expect("catalog read counter poisoned")
+        .get(root)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_catalog_read_count(root: &std::path::Path) {
+    catalog_reads()
+        .lock()
+        .expect("catalog read counter poisoned")
+        .remove(root);
 }
 
 #[cfg(test)]

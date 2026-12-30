@@ -1,9 +1,8 @@
 use super::*;
 
-fn reads() -> usize { crate::catalog_snapshot::CATALOG_READS.with(|count| count.get()) }
 fn checks() -> usize { DIRECTORY_CHECKS.with(|count| count.get()) }
-fn reset() {
-    crate::catalog_snapshot::CATALOG_READS.with(|count| count.set(0));
+fn reset(library: &Library) {
+    reset_catalog_read_count(library.root());
     DIRECTORY_CHECKS.with(|count| count.set(0));
 }
 fn seeded(root: &Path, count: usize) -> Library {
@@ -24,14 +23,14 @@ fn seeded(root: &Path, count: usize) -> Library {
 fn routine_probe_stays_bounded_on_a_large_unchanged_profile() {
     let temp = tempfile::tempdir().unwrap();
     let library = seeded(temp.path(), 256);
-    reset();
+    reset(&library);
     let mut validated = None;
     library.probe_storage(&mut validated).unwrap();
-    assert_eq!((reads(), checks()), (1, 256), "the first sample validates the catalog and every chat directory");
+    assert_eq!((catalog_read_count(library.root()), checks()), (1, 256), "the first sample validates the catalog and every chat directory");
     assert!(validated.is_some());
-    reset();
+    reset(&library);
     library.probe_storage(&mut validated).unwrap();
-    assert_eq!((reads(), checks()), (0, 0), "an unchanged store needs no catalog load or directory checks");
+    assert_eq!((catalog_read_count(library.root()), checks()), (0, 0), "an unchanged store needs no catalog load or directory checks");
     assert!(validated.is_some(), "a successful routine sample keeps the validation");
 }
 
@@ -44,15 +43,15 @@ fn a_catalog_change_between_samples_revalidates_once() {
     }
     let mut validated = None;
     library.probe_storage(&mut validated).unwrap();
-    reset();
+    reset(&library);
     let other = Library::open(temp.path()).unwrap();
     other.create_session(None, Some("Four")).unwrap();
-    reset();
+    reset(&library);
     library.probe_storage(&mut validated).unwrap();
-    assert_eq!((reads(), checks()), (1, 4), "a catalog change from another handle loads the catalog once");
-    reset();
+    assert_eq!((catalog_read_count(library.root()), checks()), (1, 4), "a catalog change from another handle loads the catalog once");
+    reset(&library);
     library.probe_storage(&mut validated).unwrap();
-    assert_eq!((reads(), checks()), (0, 0));
+    assert_eq!((catalog_read_count(library.root()), checks()), (0, 0));
 }
 
 #[test]
@@ -65,20 +64,20 @@ fn a_directory_change_between_samples_revalidates_and_reports_a_missing_chat() {
     library.probe_storage(&mut validated).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(60));
     fs::remove_dir(&victim.directory).unwrap();
-    reset();
+    reset(&library);
     library.probe_storage(&mut validated).unwrap();
-    assert_eq!((reads(), checks()), (1, 2), "a removed chat directory revalidates the store");
-    reset();
+    assert_eq!((catalog_read_count(library.root()), checks()), (1, 2), "a removed chat directory revalidates the store");
+    reset(&library);
     library.probe_storage(&mut validated).unwrap();
-    assert_eq!((reads(), checks()), (0, 0));
+    assert_eq!((catalog_read_count(library.root()), checks()), (0, 0));
     let snapshot = library.catalog_snapshot().unwrap();
     assert!(snapshot.session(&victim.id).is_none(), "the damaged chat stays reported as unavailable");
     assert!(snapshot.session(&healthy.id).is_some());
     std::thread::sleep(std::time::Duration::from_millis(60));
     fs::create_dir(temp.path().join("sessions").join("unlisted")).unwrap();
-    reset();
+    reset(&library);
     library.probe_storage(&mut validated).unwrap();
-    assert_eq!((reads(), checks()), (1, 2), "an extra chat directory revalidates the store");
+    assert_eq!((catalog_read_count(library.root()), checks()), (1, 2), "an extra chat directory revalidates the store");
 }
 
 #[test]
@@ -97,9 +96,9 @@ fn an_unreadable_store_fails_and_repairs_with_a_fresh_validation() {
     assert!(validated.is_none(), "a failed probe drops the validated mark");
     fs::remove_file(&sessions).unwrap();
     fs::rename(&parked, &sessions).unwrap();
-    reset();
+    reset(&library);
     library.probe_storage(&mut validated).unwrap();
-    assert_eq!((reads(), checks()), (1, 1), "repair requires a fresh catalog validation");
+    assert_eq!((catalog_read_count(library.root()), checks()), (1, 1), "repair requires a fresh catalog validation");
 
     let lock = temp.path().join("library.lock");
     fs::remove_file(&lock).unwrap();
@@ -108,9 +107,9 @@ fn an_unreadable_store_fails_and_repairs_with_a_fresh_validation() {
     assert!(validated.is_none());
     fs::remove_dir(&lock).unwrap();
     fs::write(&lock, b"").unwrap();
-    reset();
+    reset(&library);
     library.probe_storage(&mut validated).unwrap();
-    assert_eq!((reads(), checks()), (1, 1));
+    assert_eq!((catalog_read_count(library.root()), checks()), (1, 1));
 
     let original = fs::metadata(&lock).unwrap().permissions();
     let mut readonly = original.clone();
@@ -119,9 +118,9 @@ fn an_unreadable_store_fails_and_repairs_with_a_fresh_validation() {
     assert!(library.probe_storage(&mut validated).is_err(), "a read-only lock file needs write access");
     assert!(validated.is_none());
     fs::set_permissions(&lock, original).unwrap();
-    reset();
+    reset(&library);
     library.probe_storage(&mut validated).unwrap();
-    assert_eq!((reads(), checks()), (1, 1));
+    assert_eq!((catalog_read_count(library.root()), checks()), (1, 1));
 
     let db = temp.path().join("mercury.db");
     let saved = temp.path().join("mercury.saved");
@@ -132,15 +131,15 @@ fn an_unreadable_store_fails_and_repairs_with_a_fresh_validation() {
     assert!(library.probe_storage(&mut validated).is_err(), "a directory at the database path is unreadable");
     fs::remove_dir(&db).unwrap();
     fs::rename(&saved, &db).unwrap();
-    reset();
+    reset(&library);
     library.probe_storage(&mut validated).unwrap();
-    assert_eq!((reads(), checks()), (1, 1));
+    assert_eq!((catalog_read_count(library.root()), checks()), (1, 1));
 
     fs::remove_file(&lock).unwrap();
-    reset();
+    reset(&library);
     library.probe_storage(&mut validated).unwrap();
     assert!(lock.is_file(), "a missing lock file is recreated by the probe");
-    assert_eq!(reads(), 0, "an unchanged store with a recreated lock file keeps its validation");
+    assert_eq!(catalog_read_count(library.root()), 0, "an unchanged store with a recreated lock file keeps its validation");
 }
 
 #[test]
@@ -170,9 +169,9 @@ fn a_wal_edit_without_a_revision_bump_invalidates_readiness() {
     assert!(validated.is_none());
     db.execute("UPDATE records SET body = ?1 WHERE document = 'catalog' AND kind = 'session'", [body]).unwrap();
     library.probe_storage(&mut validated).unwrap();
-    reset();
+    reset(&library);
     library.probe_storage(&mut validated).unwrap();
-    assert_eq!((reads(), checks()), (0, 0));
+    assert_eq!((catalog_read_count(library.root()), checks()), (0, 0));
 }
 
 #[test]
@@ -189,9 +188,9 @@ fn a_damaged_catalog_is_refused_and_recovered_after_repair() {
     assert!(validated.is_none());
     database.execute("UPDATE documents SET body = ?1, revision = revision + 1 WHERE name = 'catalog'", [&body]).unwrap();
     drop(database);
-    reset();
+    reset(&library);
     library.probe_storage(&mut validated).unwrap();
-    assert_eq!((reads(), checks()), (1, 1), "repair validates the catalog again");
+    assert_eq!((catalog_read_count(library.root()), checks()), (1, 1), "repair validates the catalog again");
 
     let database = rusqlite::Connection::open(temp.path().join("mercury.db")).unwrap();
     database.execute("DELETE FROM documents WHERE name = 'catalog'", []).unwrap();
@@ -207,26 +206,26 @@ fn measure_readiness_store_probe() {
     for count in [1usize, 100, 500] {
         let temp = tempfile::tempdir().unwrap();
         let library = seeded(temp.path(), count);
-        reset();
+        reset(&library);
         let started = Instant::now();
         library.holding_catalog(|| Ok(())).unwrap();
         let lock_us = started.elapsed().as_micros();
-        reset();
+        reset(&library);
         let started = Instant::now();
         library.projects().unwrap();
         let projects_us = started.elapsed().as_micros();
-        let projects_counts = (reads(), checks());
-        reset();
+        let projects_counts = (catalog_read_count(library.root()), checks());
+        reset(&library);
         let mut validated = None;
         let started = Instant::now();
         library.probe_storage(&mut validated).unwrap();
         let first_us = started.elapsed().as_micros();
-        let first_counts = (reads(), checks());
-        reset();
+        let first_counts = (catalog_read_count(library.root()), checks());
+        reset(&library);
         let started = Instant::now();
         library.probe_storage(&mut validated).unwrap();
         let routine_us = started.elapsed().as_micros();
-        let routine_counts = (reads(), checks());
+        let routine_counts = (catalog_read_count(library.root()), checks());
         eprintln!("sessions={count} lock={lock_us}us projects={projects_us}us first={first_us}us routine={routine_us}us projects_reads_checks={projects_counts:?} first_reads_checks={first_counts:?} routine_reads_checks={routine_counts:?}");
     }
 }
