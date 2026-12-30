@@ -8,7 +8,7 @@
 //! project-linked sessions; no disk scan runs here (`scan` is accepted and
 //! ignored, as the scan is the client's job).
 use super::*;
-use mercury_library::{DiscoveredRepo, Project, SessionSummary};
+use mercury_library::{CatalogSnapshot, DiscoveredRepo, Project, SessionQuery, SessionSummary};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -278,9 +278,12 @@ fn discovered_rows(
 impl Shared {
     pub(super) async fn projects_list(&self, params: &Value, peer: &Peer) -> RpcResult {
         let library = self.library.clone();
-        let (revision, mut projects, mut active) = blocking(move || {
-            Ok((library.catalog_revision(), library.projects()?, library.selected_project()?))
+        let (revision, snapshot) = blocking(move || {
+            let revision = library.catalog_revision();
+            Ok((revision, library.catalog_snapshot()?))
         }).await?;
+        let mut projects = snapshot.projects().to_vec();
+        let mut active = snapshot.selected_project().cloned();
         if let Some(actor) = peer.member {
             projects.retain(|project| self.member_views_project(&actor, &project.id));
             active = active.filter(|project| projects.iter().any(|shown| shown.id == project.id));
@@ -291,18 +294,24 @@ impl Shared {
             "active_id": active.map(|p| p.id),
         });
         if let Some(id) = optional_string(params, "workspace_session_id")? {
-            result["workspace"] = self.chat_workspace_status(id, peer, &projects).await?;
+            result["workspace"] = self.chat_workspace_status(id, peer, &projects, &snapshot).await?;
         }
         Ok(result)
     }
 
     /// Resolve on the chat's host even if the workspace prevents resume.
     /// Check the source scope before reading its saved directory.
-    async fn chat_workspace_status(&self, id: &str, peer: &Peer, projects: &[Project]) -> RpcResult {
+    async fn chat_workspace_status(
+        &self,
+        id: &str,
+        peer: &Peer,
+        projects: &[Project],
+        snapshot: &CatalogSnapshot,
+    ) -> RpcResult {
         if !peer.local_native && peer.member.is_none() {
             return Err(crate::teams::denied());
         }
-        let summary = self.library.session(id).map_err(|_| crate::teams::denied())?;
+        let summary = snapshot.session(id).ok_or_else(crate::teams::denied)?;
         if let Some(actor) = &peer.member {
             self.authorize_member_session(actor, &summary, &["view_session", "set_session_cwd"])?;
         }
@@ -332,10 +341,11 @@ impl Shared {
             .and_then(|limit| usize::try_from(limit).ok());
         let library = self.library.clone();
         let (mut projects, all_sessions, active) = blocking(move || {
+            let snapshot = library.catalog_snapshot()?;
             Ok((
-                library.projects()?,
-                library.sessions(None)?,
-                library.selected_project()?,
+                snapshot.projects().to_vec(),
+                snapshot.list_sessions(&SessionQuery::default())?,
+                snapshot.selected_project().cloned(),
             ))
         })
         .await?;
@@ -449,10 +459,11 @@ impl Shared {
     pub(super) async fn projects_discover_repos(&self, _params: &Value, peer: &Peer) -> RpcResult {
         let library = self.library.clone();
         let (recorded, projects, mut sessions) = blocking(move || {
+            let snapshot = library.catalog_snapshot()?;
             Ok((
-                library.discovered_repos()?,
-                library.projects()?,
-                library.sessions(None)?,
+                snapshot.discovered_repos().to_vec(),
+                snapshot.projects().to_vec(),
+                snapshot.list_sessions(&SessionQuery::default())?,
             ))
         })
         .await?;
@@ -511,7 +522,9 @@ impl Shared {
         let library = self.library.clone();
         let rows = blocking(move || {
             let recorded = library.record_discovered_repos(repos)?;
-            Ok(discovered_rows(&recorded, &library.projects()?, &library.sessions(None)?, None))
+            let snapshot = library.catalog_snapshot()?;
+            let sessions = snapshot.list_sessions(&SessionQuery::default())?;
+            Ok(discovered_rows(&recorded, snapshot.projects(), &sessions, None))
         }).await?;
         Ok(json!({"repos": rows, "discovery_policy": policy, "accepted": true}))
     }

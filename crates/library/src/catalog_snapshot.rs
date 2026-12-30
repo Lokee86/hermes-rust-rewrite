@@ -30,6 +30,10 @@ impl CatalogSnapshot {
         &self.catalog.projects
     }
 
+    pub fn discovered_repos(&self) -> &[DiscoveredRepo] {
+        &self.catalog.discovered_repos
+    }
+
     pub fn selected_project(&self) -> Option<&Project> {
         let id = self.catalog.selected_project.as_deref()?;
         self.catalog

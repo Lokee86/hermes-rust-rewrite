@@ -1650,3 +1650,78 @@ async fn mobile_token_can_read_project_tree_but_cannot_change_profile_state() {
     assert!(gateway.shared.dispatch("projects.tree", &json!({}), &restricted).await.is_err());
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn projects_rpcs_read_the_catalog_once_per_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let mut gateway_config = GatewayConfig::new(dir.path().join("data"), config);
+    gateway_config.manual_memory_capture = true;
+    let gateway = Gateway::start(gateway_config).await.unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let site = dir.path().join("Site");
+    fs::create_dir(&site).unwrap();
+    let made = call(
+        "projects.create",
+        json!({"name":"Site work","folders":[site],"use":true}),
+    )
+    .await
+    .unwrap();
+    let id = made["project"]["id"].as_str().unwrap().to_owned();
+    let chat = shared
+        .library
+        .create_session(Some(&id), Some("Project chat"))
+        .unwrap();
+    shared.library.touch_session(&chat.id).unwrap();
+    let root = shared.library.root().to_path_buf();
+    let reads = |root: &std::path::Path| mercury_library::catalog_read_count(root);
+
+    mercury_library::reset_catalog_read_count(&root);
+    call("projects.list", json!({})).await.unwrap();
+    assert_eq!(reads(&root), 1, "projects.list");
+
+    mercury_library::reset_catalog_read_count(&root);
+    call("projects.list", json!({"workspace_session_id":chat.id}))
+        .await
+        .unwrap();
+    assert_eq!(reads(&root), 1, "projects.list with workspace_session_id");
+
+    mercury_library::reset_catalog_read_count(&root);
+    call("projects.tree", json!({})).await.unwrap();
+    assert_eq!(reads(&root), 1, "projects.tree");
+
+    mercury_library::reset_catalog_read_count(&root);
+    call("projects.discover_repos", json!({})).await.unwrap();
+    assert_eq!(reads(&root), 1, "projects.discover_repos");
+
+    let elsewhere = dir.path().join("Elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    mercury_library::reset_catalog_read_count(&root);
+    call(
+        "projects.record_repos",
+        json!({"repos":[{"root":elsewhere,"label":"Side work"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reads(&root), 2, "projects.record_repos writes once and reads once");
+
+    mercury_library::reset_catalog_read_count(&root);
+    let repos = call("projects.discover_repos", json!({})).await.unwrap();
+    assert_eq!(reads(&root), 1, "projects.discover_repos after recording");
+    let elsewhere_root = elsewhere.canonicalize().unwrap();
+    assert!(
+        repos["repos"].as_array().unwrap().iter().any(|row| {
+            row["root"].as_str() == Some(elsewhere_root.to_string_lossy().as_ref())
+                && row["label"].as_str() == Some("Side work")
+        }),
+        "a recorded repo outside every project folder comes back from discover_repos"
+    );
+    gateway.shutdown().await.unwrap();
+}

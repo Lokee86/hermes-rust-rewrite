@@ -286,6 +286,10 @@ fn folder_mutators_keep_one_primary_and_the_stored_path_in_sync() {
             .unwrap(),
         recorded
     );
+    assert_eq!(
+        library.catalog_snapshot().unwrap().discovered_repos(),
+        recorded.as_slice()
+    );
 }
 
 #[test]
