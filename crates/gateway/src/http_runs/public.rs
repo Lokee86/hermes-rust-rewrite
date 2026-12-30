@@ -141,7 +141,7 @@ pub(super) fn status(snapshot: &Value) -> &'static str {
             Some("interrupted") => "interrupted",
             _ => "failed",
         },
-        Some("unknown") => "interrupted",
+        Some("unknown") => "unknown",
         Some("parked") => "parked",
         Some("queued") => "queued",
         _ if snapshot["open_requests"][0]["kind"] == "clarification" => "waiting_for_clarification",
@@ -168,9 +168,17 @@ pub(super) fn view(id: &str, snapshot: Value) -> Value {
         .get("error")
         .filter(|v| !v.is_null())
         .or_else(|| result.get("reason"));
+    let recovery = (receipt["status"] == "unknown").then(|| {
+        json!({
+            "required":true,"interface":"native_gateway","method":"prompt.resolve_unknown",
+            "params":{"session_id":receipt["ref"]["session_id"],
+                "admission_id":receipt["admission_id"],
+                "execution_generation":receipt["execution_generation"]}
+        })
+    });
     json!({"object":"hermes.run","run_id":id,"session_id":receipt["ref"]["session_id"],
         "admission_id":receipt["admission_id"],"model":snapshot["model"],"status":status(&snapshot),
-        "output":result["text"],"error":error,"receipt":receipt,"pending_controls":snapshot["open_requests"],
+        "output":result["text"],"error":error,"receipt":receipt,"recovery":recovery,"pending_controls":snapshot["open_requests"],
         "messages":snapshot["messages"],"last_sequence":snapshot["last_sequence"],
         "replay_epoch":snapshot["replay_epoch"],"snapshot_required":snapshot["snapshot_required"]})
 }
@@ -315,3 +323,7 @@ async fn clarify(
         )
         .await)
 }
+
+#[cfg(test)]
+#[path = "public_tests.rs"]
+mod tests;

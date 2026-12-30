@@ -26,6 +26,7 @@ async fn capabilities(
     let tool_policy_enforceable = approval_mode == "manual";
     let value = json!({"profile_id":shared.profile_id,"runs":true,"sessions":true,
         "run_events":true,"resume_header":"Last-Event-ID","run_stop":true,
+        "features":{"run_unknown_resolution":false},
         "run_approval":true,"run_clarify":true,"approval_mode":approval_mode,
         "tool_policy_enforceable":tool_policy_enforceable,"skills":true,"toolsets":true,
         "jobs":jobs,"job_control_requires_private_ticket":local});

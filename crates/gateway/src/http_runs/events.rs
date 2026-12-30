@@ -110,6 +110,7 @@ pub(super) async fn watch(
         cursor,
         frames: VecDeque::new(),
         finished: false,
+        recovery_reported: false,
     };
     state.enqueue(first);
     let stream = futures_util::stream::unfold(state, |mut state| async move {
@@ -139,6 +140,7 @@ struct Stream {
     cursor: Cursor,
     frames: VecDeque<Frame>,
     finished: bool,
+    recovery_reported: bool,
 }
 
 fn wire_event(shared: &Shared, kind: &str, mut event: Value) -> Value {
@@ -185,6 +187,18 @@ impl Stream {
         let status = public::status(&snapshot);
         let end = public::end_event(status);
         let events = snapshot["events"].take();
+        if status == "unknown" {
+            if !self.recovery_reported {
+                self.push(
+                    "run.snapshot",
+                    seq,
+                    false,
+                    public::view(&self.run_id, snapshot),
+                );
+                self.recovery_reported = true;
+            }
+            return;
+        }
         if snapshot["snapshot_required"] == true && end.is_none() {
             self.push(
                 "run.snapshot",
