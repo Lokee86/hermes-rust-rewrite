@@ -1,9 +1,10 @@
 # Linux D-Bus dependencies
 
-Mercury uses zbus 6.9 from crates.io for notifications, desktop preferences
-and Secret Service. The file picker uses rfd 0.18, which talks to the portal
-through system libdbus directly. Earlier zbus versions are affected by
-[RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724).
+Mercury requires zbus 6.10 or later in the 6.x series for notifications,
+desktop preferences and Secret Service. This minimum includes the fixes for
+[RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724) and
+[RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740).
+The file picker uses rfd 0.18, which talks to the portal through system libdbus directly.
 Two consumers still require their old public APIs. The workspace patches those
 consumers while their upstream dependency constraints catch up.
 
@@ -14,7 +15,7 @@ consumers while their upstream dependency constraints catch up.
   (MIT or Apache-2.0). Its production Rust code is unchanged. Tests use generated credentials,
   preserve empty and non-ASCII cases and omit credential values from failure
   messages. The manifest selects
-  secret-service 6 and zbus 6.9. Both patches map the existing async-io feature
+  secret-service 6 and the same zbus minimum as Desktop. Both patches map the existing async-io feature
   to the default zbus runtime.
 
 The directories contain the crates.io library sources, manifests, licenses,
