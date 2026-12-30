@@ -863,42 +863,40 @@ impl Shared {
 
     fn recover_python_work(&self) -> Result<()> {
         let summaries = self.library.authority_sessions()?;
+        let mut authorities = mercury_engine::AuthorityReader::open(self.library.root());
         let configured = self.configured_python();
         let existing = summaries
             .iter()
             .map(|summary| summary.id.clone())
             .collect::<BTreeSet<_>>();
         for summary in summaries {
-            let Ok(Some(record)) = CommittedRecord::read(&summary.directory) else {
+            let Ok(Some(authority)) = authorities.read(&summary.directory) else {
+                continue;
+            };
+            let Ok(authority) = serde_json::from_value::<Authority>(authority) else {
                 continue;
             };
             if let Some(selection) = &configured
-                && record.authority.as_ref().is_some_and(|authority| {
-                    authority.receipts.iter().any(|receipt| {
-                        receipt.python_selection.as_ref() == Some(selection)
-                            && receipt.python_delivery == Some(PythonDelivery::Uncertain)
-                    })
+                && authority.receipts.iter().any(|receipt| {
+                    receipt.python_selection.as_ref() == Some(selection)
+                        && receipt.python_delivery == Some(PythonDelivery::Uncertain)
                 })
             {
                 *lock(&self.python_memory.delivery_warning) = Some(selection.clone());
             }
             if summary.archived
-                && record.authority.as_ref().is_some_and(|authority| {
-                    authority
-                        .receipts
-                        .iter()
-                        .any(|receipt| receipt.python_selection.is_some())
-                })
+                && authority
+                    .receipts
+                    .iter()
+                    .any(|receipt| receipt.python_selection.is_some())
                 && !self.python_source_ended(&summary.id)
             {
                 self.record_python_fence(&summary.id, TerminalReason::Archive)?;
             }
-            if record.authority.is_some_and(|authority| {
-                authority.receipts.iter().any(|receipt| {
-                    receipt
-                        .python_delivery
-                        .is_some_and(PythonDelivery::needs_work)
-                })
+            if authority.receipts.iter().any(|receipt| {
+                receipt
+                    .python_delivery
+                    .is_some_and(PythonDelivery::needs_work)
             }) {
                 lock(&self.python_memory.pending).insert(summary.id);
             }

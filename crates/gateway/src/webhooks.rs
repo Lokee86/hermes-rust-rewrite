@@ -501,7 +501,7 @@ async fn recover_chat(shared: &Arc<Shared>, hook: &mercury_library::webhooks::We
     // The display log keeps only the newest deliveries; the chat's own admissions name every
     // one still outstanding, so an older queued turn still gets its reply delivered.
     if let Ok(directory) = shared.library.session_dir(id)
-        && let (_, Some(authority)) = mercury_engine::read_conversation(&directory)?
+        && let Some(authority) = mercury_engine::saved_authority(&directory)?
     {
         let authority: super::Authority = serde_json::from_value(authority)?;
         let prefix = format!("webhook:{}:", hook.name);

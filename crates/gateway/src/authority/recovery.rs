@@ -90,11 +90,13 @@ async fn inspect_queues(
     hosted_rooms: bool,
 ) -> Result<Vec<(String, Result<bool>)>> {
     tokio::task::spawn_blocking(move || {
-        Ok(library
-            .authority_sessions()?
+        let summaries = library.authority_sessions()?;
+        let mut authorities = mercury_engine::AuthorityReader::open(library.root());
+        Ok(summaries
             .into_iter()
             .map(|summary| {
-                let queued = needs_recovery(&summary.directory, hosted_rooms);
+                let authority = authorities.read(&summary.directory);
+                let queued = needs_recovery(&summary.directory, authority, hosted_rooms);
                 (summary.id, queued)
             })
             .collect())
@@ -102,18 +104,19 @@ async fn inspect_queues(
     .await?
 }
 
-fn needs_recovery(directory: &Path, hosted_rooms: bool) -> Result<bool> {
+fn needs_recovery(
+    directory: &Path,
+    authority: Result<Option<Value>>,
+    hosted_rooms: bool,
+) -> Result<bool> {
     let settings = Settings::read(directory)?;
     if settings.channel_route.is_some() || settings.is_telegram_session() {
         return Ok(false);
     }
-    let (_, authority) = mercury_engine::read_conversation(directory)?;
-    let Some(authority) = authority
-        .map(serde_json::from_value::<Authority>)
-        .transpose()?
-    else {
+    let Some(authority) = authority? else {
         return Ok(false);
     };
+    let authority: Authority = serde_json::from_value(authority)?;
     let Some(head) = authority.next_receipt() else {
         return Ok(false);
     };
@@ -137,6 +140,130 @@ fn needs_recovery(directory: &Path, hosted_rooms: bool) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn receipt(id: &str, status: &str) -> Value {
+        json!({
+            "id": id, "input_id": null, "text": "saved", "attachments": [],
+            "model": "fixture", "options": {}, "sequence": 1, "generation": 0,
+            "status": status, "outcome": null, "result": null, "turn_index": null,
+            "admitted_ns": 1
+        })
+    }
+
+    fn authority(receipts: Vec<Value>) -> Value {
+        json!({"version": 1, "generation": 0, "receipts": receipts})
+    }
+
+    fn write_authority(summary: &SessionSummary, authority: &Value, turns: usize) {
+        let (writer, mut history) = ConversationWriter::open(&summary.directory).unwrap();
+        for index in 0..turns {
+            history.turns.push(mercury_engine::Turn {
+                attachments: vec![],
+                prompt: format!("prompt {index} {}", "x".repeat(200)),
+                context: String::new(),
+                model: "fixture".into(),
+                entries: vec![],
+                status: mercury_engine::Status::Complete,
+                message_times: vec![],
+            });
+        }
+        writer.commit(Some(&history), authority).unwrap();
+    }
+
+    fn corrupt(profile: &Path, sql: &str, id: &str) {
+        rusqlite::Connection::open(profile.join("mercury.db"))
+            .unwrap()
+            .execute(sql, [format!("sessions/{id}")])
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_inspection_covers_hidden_bot_group_and_reports_damaged_chats() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let normal = library.create_session(None, Some("Normal")).unwrap();
+        let hidden = library
+            .create_client_session(None, "Hidden", None, true, |_, _| Ok(()))
+            .unwrap();
+        let ada = library.create_bot("Ada", "", "", "").unwrap();
+        let bot = library.bot_chat(&ada.name).unwrap();
+        let grace = library.create_bot("Grace", "", "", "").unwrap();
+        let group = library
+            .create_group("Review", &[ada.name, grace.name])
+            .unwrap();
+        let group_chat = library.group_chat(&group.id).unwrap();
+        let terminal = library.create_session(None, Some("Done")).unwrap();
+        let parked = library.create_session(None, Some("Parked")).unwrap();
+        let channel = library.create_session(None, Some("Channel")).unwrap();
+        let plain = library.create_session(None, Some("Plain")).unwrap();
+        let damaged = library.create_session(None, Some("Damaged")).unwrap();
+        let obsolete = library.create_session(None, Some("Obsolete")).unwrap();
+        let hosted = library.create_session(None, Some("Hosted")).unwrap();
+
+        let queued = authority(vec![receipt("queued-receipt", "queued")]);
+        for summary in [&normal, &hidden, &bot, &group_chat] {
+            write_authority(summary, &queued, 3);
+        }
+        write_authority(&terminal, &authority(vec![receipt("done", "terminal")]), 2);
+        write_authority(&parked, &authority(vec![receipt("parked", "parked")]), 1);
+        write_authority(&channel, &queued, 1);
+        Settings {
+            channel_route: Some("channel:test".into()),
+            ..Default::default()
+        }
+        .save(&channel.directory)
+        .unwrap();
+        write_authority(&obsolete, &queued, 1);
+        write_authority(&hosted, &queued, 1);
+        corrupt(
+            root.path(),
+            "UPDATE conversations SET authority = '{\"version\":1,\"generation\":1,\"route\":{\"generation\":2},\"receipts\":null}' WHERE id = ?1",
+            &obsolete.id,
+        );
+        corrupt(
+            root.path(),
+            "UPDATE conversations SET authority = '{\"version\":1,\"generation\":0,\"route\":{\"generation\":1,\"hosted_room\":{\"expires_at_ms\":0}},\"receipts\":null}' WHERE id = ?1",
+            &hosted.id,
+        );
+        corrupt(
+            root.path(),
+            "UPDATE conversations SET authority = '{' WHERE id = ?1",
+            &damaged.id,
+        );
+        corrupt(
+            root.path(),
+            "UPDATE turns SET body = '{' WHERE conversation = ?1",
+            &hidden.id,
+        );
+        corrupt(
+            root.path(),
+            "UPDATE turns SET body = '{' WHERE conversation = ?1",
+            &terminal.id,
+        );
+
+        let rows: std::collections::HashMap<_, _> = inspect_queues(library, false)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        for summary in [&normal, &hidden, &bot, &group_chat, &hosted] {
+            assert!(
+                matches!(rows.get(&summary.id), Some(Ok(true))),
+                "{} should need recovery: {:?}",
+                summary.title,
+                rows.get(&summary.id).as_ref().map(|row| row.as_ref().map_err(|e| e.to_string()))
+            );
+        }
+        for summary in [&terminal, &parked, &channel, &plain] {
+            assert!(
+                matches!(rows.get(&summary.id), Some(Ok(false))),
+                "{} should not need recovery",
+                summary.title
+            );
+        }
+        assert!(matches!(rows.get(&damaged.id), Some(Err(_))));
+        assert!(matches!(rows.get(&obsolete.id), Some(Err(_))));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn catalog_contention_during_recovery_yields_the_gateway_thread() {

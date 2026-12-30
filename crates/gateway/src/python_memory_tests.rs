@@ -495,3 +495,100 @@ async fn restart_delivers_a_committed_pending_handoff_once() {
     assert_eq!(handoffs(home.path()).len(), 1);
     model.abort();
 }
+
+#[tokio::test]
+async fn recovery_identifies_python_work_without_decoding_unrelated_transcripts() {
+    let home = TempDir::new().unwrap();
+    ProfileSettings::update(
+        home.path(),
+        json!({"memory_provider":"off","mcp_tools":false})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    let config = Config {
+        kind: Default::default(),
+        commandcode_env_zdr: None,
+        cliproxyapi: None,
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture-model".into(),
+        api_key: String::new(),
+    };
+    let gateway = Gateway::start(GatewayConfig::new(home.path(), config))
+        .await
+        .unwrap();
+    let library = gateway.shared.library.clone();
+    let pending = library.create_session(None, Some("Pending")).unwrap();
+    let unrelated = library.create_session(None, Some("Unrelated")).unwrap();
+    let damaged = library.create_session(None, Some("Damaged")).unwrap();
+    let receipt = |status: &str| {
+        json!({
+            "id": "python-receipt", "input_id": null, "text": "saved", "attachments": [],
+            "model": "fixture", "options": {}, "sequence": 1, "generation": 0,
+            "status": status, "outcome": "complete", "result": null, "turn_index": 0,
+            "admitted_ns": 1
+        })
+    };
+    let mut pending_receipt = receipt("terminal");
+    pending_receipt["python_delivery"] = json!("pending");
+    let (writer, mut history) = ConversationWriter::open(&pending.directory).unwrap();
+    history.turns.push(mercury_engine::Turn {
+        attachments: vec![],
+        prompt: "pending prompt".into(),
+        context: String::new(),
+        model: "fixture".into(),
+        entries: vec![],
+        status: mercury_engine::Status::Complete,
+        message_times: vec![],
+    });
+    writer
+        .commit(
+            Some(&history),
+            &json!({"version": 1, "generation": 0, "receipts": [pending_receipt]}),
+        )
+        .unwrap();
+    let (writer, mut history) = ConversationWriter::open(&unrelated.directory).unwrap();
+    history.turns.push(mercury_engine::Turn {
+        attachments: vec![],
+        prompt: "long unrelated transcript".into(),
+        context: String::new(),
+        model: "fixture".into(),
+        entries: vec![],
+        status: mercury_engine::Status::Complete,
+        message_times: vec![],
+    });
+    writer
+        .commit(
+            Some(&history),
+            &json!({"version": 1, "generation": 0, "receipts": [receipt("terminal")]}),
+        )
+        .unwrap();
+    let (writer, _) = ConversationWriter::open(&damaged.directory).unwrap();
+    writer
+        .commit(
+            None,
+            &json!({"version": 1, "generation": 0, "receipts": [receipt("terminal")]}),
+        )
+        .unwrap();
+    let db = rusqlite::Connection::open(home.path().join("mercury.db")).unwrap();
+    db.execute(
+        "UPDATE turns SET body = '{' WHERE conversation = ?1",
+        [format!("sessions/{}", unrelated.id)],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE conversations SET authority = '{' WHERE id = ?1",
+        [format!("sessions/{}", damaged.id)],
+    )
+    .unwrap();
+
+    lock(&gateway.shared.python_memory.pending).clear();
+    gateway.shared.recover_python_work().unwrap();
+    {
+        let pending_ids = lock(&gateway.shared.python_memory.pending);
+        assert!(pending_ids.contains(&pending.id), "{pending_ids:?}");
+        assert!(!pending_ids.contains(&unrelated.id), "{pending_ids:?}");
+        assert!(!pending_ids.contains(&damaged.id), "{pending_ids:?}");
+    }
+    gateway.shutdown().await.unwrap();
+}

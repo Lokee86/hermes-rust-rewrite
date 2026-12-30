@@ -229,6 +229,50 @@ pub fn saved_conversation(dir: &Path) -> Result<Option<(History, Option<Value>)>
     Ok(read_record(dir)?.map(|record| (record.history, record.authority)))
 }
 
+/// The saved gateway state for a conversation, without decoding its transcript or prompt snapshots.
+pub fn saved_authority(dir: &Path) -> Result<Option<Value>> {
+    let (root, _) = db::place(dir);
+    AuthorityReader::open(&root).read(dir)
+}
+
+/// Reads saved gateway state for conversations in one profile through one database connection.
+pub struct AuthorityReader {
+    root: PathBuf,
+    db: Option<rusqlite::Connection>,
+}
+
+impl AuthorityReader {
+    pub fn open(root: &Path) -> Self {
+        Self { root: root.to_owned(), db: None }
+    }
+
+    fn database(&mut self) -> Result<Option<&mut rusqlite::Connection>> {
+        if self.db.is_none() {
+            self.db = db::open_existing(&self.root)?;
+        }
+        Ok(self.db.as_mut())
+    }
+
+    /// The conversation's saved gateway state, without decoding its transcript or prompt snapshots.
+    pub fn read(&mut self, dir: &Path) -> Result<Option<Value>> {
+        let (root, id) = db::place(dir);
+        ensure!(root == self.root, "Conversation does not belong to this profile");
+        if let Some(db) = self.database()?
+            && let Some(authority) = load_authority(db, &id)?
+        {
+            return Ok(authority);
+        }
+        if let Some(authority) = read_legacy_authority(dir)? {
+            return Ok(authority);
+        }
+        // Its owner may have moved it into the database in between.
+        match self.database()? {
+            Some(db) => Ok(load_authority(db, &id)?.flatten()),
+            None => Ok(None),
+        }
+    }
+}
+
 pub fn has_conversation(dir: &Path) -> Result<bool> {
     let (root, id) = db::place(dir);
     if let Some(db) = db::open_existing(&root)? && stored(&db, &id)? {
@@ -349,14 +393,59 @@ fn load_record(db: &mut rusqlite::Connection, id: &str) -> Result<Option<NativeR
             prompt_snapshots.insert(scope, serde_json::from_str(&body).context(DAMAGED)?);
         }
     }
+    let authority = load_authority_in(&read, id, authority)?;
+    Ok(Some(NativeRecord { history: History { version, turns, summary }, authority, prompt_snapshots }))
+}
+
+fn load_authority_in(read: &rusqlite::Connection, id: &str, authority: Option<String>) -> Result<Option<Value>> {
+    const DAMAGED: &str = "Could not read the saved conversation";
     let mut authority: Option<Value> = authority.map(|text| serde_json::from_str(&text)).transpose().context(DAMAGED)?;
     if let Some(Value::Object(authority)) = &mut authority
         && authority.get("receipts").is_some_and(Value::is_null)
     {
-        let receipts = bodies("receipts")?.iter().map(|body| serde_json::from_str(body)).collect::<serde_json::Result<_>>().context(DAMAGED)?;
+        let bodies = read
+            .prepare("SELECT body FROM receipts WHERE conversation = ?1 ORDER BY position")?
+            .query_map([id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let receipts = bodies
+            .iter()
+            .map(|body| serde_json::from_str(body))
+            .collect::<serde_json::Result<Vec<Value>>>()
+            .context(DAMAGED)?;
         authority.insert("receipts".into(), Value::Array(receipts));
     }
-    Ok(Some(NativeRecord { history: History { version, turns, summary }, authority, prompt_snapshots }))
+    Ok(authority)
+}
+
+/// The conversation's authority from the database, or `None` when it has no row there.
+fn load_authority(db: &mut rusqlite::Connection, id: &str) -> Result<Option<Option<Value>>> {
+    // One transaction, so that the state and its receipts belong to the same save.
+    let read = db.transaction()?;
+    let Some(authority) = read
+        .query_row("SELECT authority FROM conversations WHERE id = ?1", [id], |row| {
+            row.get::<_, Option<String>>(0)
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(load_authority_in(&read, id, authority)?))
+}
+
+fn read_legacy_authority(dir: &Path) -> Result<Option<Option<Value>>> {
+    #[derive(Deserialize)]
+    struct Saved {
+        #[serde(default)]
+        authority: Option<Value>,
+    }
+    let file = match File::open(dir.join(LEGACY)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("Could not open the saved conversation"),
+    };
+    let saved: Saved = serde_json::from_reader(std::io::BufReader::new(file))
+        .context("Could not read the saved conversation")?;
+    Ok(Some(saved.authority))
 }
 
 /// The authority without its receipts, which are stored one by one.
@@ -1129,6 +1218,136 @@ mod storage_tests {
         let stale = Checkpoint { revision: 1, index: 0, turn: running("stale") };
         fs::write(dir.join(LEGACY_CHECKPOINT), serde_json::to_vec(&stale).unwrap()).unwrap();
         assert_eq!(Store::open(&dir).unwrap().1, history);
+    }
+
+    #[test]
+    fn authority_reader_finds_database_created_after_first_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions/new");
+        let mut reader = AuthorityReader::open(root.path());
+        assert_eq!(reader.read(&dir).unwrap(), None);
+        let (store, history) = Store::open(&dir).unwrap();
+        let authority = json!({"version":1, "receipts":[{"id":"later","status":"queued"}]});
+        store.commit(Some(&history), &authority).unwrap();
+        assert_eq!(reader.read(&dir).unwrap(), Some(authority));
+    }
+
+    #[test]
+    fn authority_reader_skips_transcripts_and_snapshots_and_keeps_split_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions/chat");
+        let (store, mut history) = Store::open(&dir).unwrap();
+        history.turns.push(running("long transcript"));
+        let authority = json!({
+            "version": 1,
+            "generation": 3,
+            "receipts": [{"id": "first", "status": "queued"}, {"id": "second", "status": "terminal"}]
+        });
+        store.commit(Some(&history), &authority).unwrap();
+        let snapshot = PromptSnapshot {
+            system: "pinned".into(),
+            host_system: None,
+            plugin_prompt: String::new(),
+            plugin_references: vec![],
+            tools: vec![json!({"name": "tool"})],
+            owners: BTreeMap::new(),
+        };
+        store.pin_prompt_snapshot("native", snapshot).unwrap();
+        drop(store);
+        let (profile, id) = db::place(&dir);
+        let db = db::open(&profile).unwrap();
+        db.execute("UPDATE turns SET body = '{' WHERE conversation = ?1", [&id]).unwrap();
+        db.execute(
+            "UPDATE conversation_prompt_snapshots SET body = '{' WHERE conversation = ?1",
+            [&id],
+        )
+        .unwrap();
+        assert!(read_conversation(&dir).is_err());
+        assert_eq!(saved_authority(&dir).unwrap(), Some(authority.clone()));
+        let mut reader = AuthorityReader::open(&profile);
+        assert_eq!(reader.read(&dir).unwrap(), Some(authority));
+    }
+
+    #[test]
+    fn legacy_authority_propagates_open_errors_other_than_missing_files() {
+        // An embedded NUL fails before filesystem access, even for privileged test users.
+        let error = read_legacy_authority(Path::new("invalid\0chat")).unwrap_err();
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn authority_reader_falls_back_to_legacy_and_reports_damaged_chats_apart() {
+        let root = tempfile::tempdir().unwrap();
+        let authority = json!({"version": 1, "receipts": [{"id": "old", "status": "queued"}]});
+        let legacy_dir = root.path().join("sessions/legacy");
+        legacy(&legacy_dir, &History::default(), Some(authority.clone()), 1);
+        let empty_dir = root.path().join("sessions/empty");
+        create_conversation(&empty_dir, &History::default()).unwrap();
+        // A row without authority does not fall back to a leftover legacy file.
+        legacy(&empty_dir, &History::default(), Some(authority.clone()), 1);
+        let plain_dir = root.path().join("sessions/plain");
+        let (store, mut history) = Store::open(&plain_dir).unwrap();
+        history.turns.push(running("x"));
+        store.commit(Some(&history), &json!({"version": 1, "receipts": []})).unwrap();
+        drop(store);
+        let inline_dir = root.path().join("sessions/inline");
+        let (store, history) = Store::open(&inline_dir).unwrap();
+        store.commit(Some(&history), &json!({"version": 1, "generation": 2})).unwrap();
+        drop(store);
+        let damaged_dir = root.path().join("sessions/damaged");
+        create_conversation(&damaged_dir, &History::default()).unwrap();
+        let broken_dir = root.path().join("sessions/broken");
+        fs::create_dir_all(&broken_dir).unwrap();
+        fs::write(broken_dir.join(LEGACY), b"{").unwrap();
+        let (profile, damaged_id) = db::place(&damaged_dir);
+        db::open(&profile)
+            .unwrap()
+            .execute(
+                "UPDATE conversations SET authority = '{' WHERE id = ?1",
+                [&damaged_id],
+            )
+            .unwrap();
+
+        let mut reader = AuthorityReader::open(&profile);
+        assert_eq!(reader.read(&legacy_dir).unwrap(), Some(authority.clone()));
+        assert_eq!(reader.read(&empty_dir).unwrap(), None);
+        assert_eq!(
+            reader.read(&plain_dir).unwrap(),
+            Some(json!({"version": 1, "receipts": []}))
+        );
+        assert_eq!(
+            reader.read(&inline_dir).unwrap(),
+            Some(json!({"version": 1, "generation": 2}))
+        );
+        assert!(reader.read(&damaged_dir).is_err());
+        assert!(reader.read(&broken_dir).is_err());
+        assert!(
+            saved_authority(&damaged_dir)
+                .unwrap_err()
+                .to_string()
+                .contains("Could not read the saved conversation")
+        );
+        let other = tempfile::tempdir().unwrap();
+        let other_dir = other.path().join("sessions/other");
+        create_conversation(&other_dir, &History::default()).unwrap();
+        assert!(reader.read(&other_dir).is_err(), "another profile is refused");
+
+        let legacy_only = tempfile::tempdir().unwrap();
+        let old = legacy_only.path().join("sessions/old");
+        legacy(&old, &History::default(), Some(authority.clone()), 1);
+        assert_eq!(saved_authority(&old).unwrap(), Some(authority.clone()));
+        assert_eq!(
+            saved_authority(&legacy_only.path().join("sessions/missing")).unwrap(),
+            None
+        );
+        let mut legacy_reader = AuthorityReader::open(legacy_only.path());
+        assert_eq!(legacy_reader.read(&old).unwrap(), Some(authority));
+        assert_eq!(
+            legacy_reader
+                .read(&legacy_only.path().join("sessions/missing"))
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

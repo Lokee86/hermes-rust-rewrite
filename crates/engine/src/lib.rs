@@ -102,7 +102,7 @@ pub mod petgen;
 pub mod media_tools;
 pub mod stage_timings;
 
-pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_may_have_turns, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
+pub use history::{AuthorityReader, Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_may_have_turns, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_authority, saved_conversation};
 pub mod cliproxyapi;
 pub mod fallback;
 pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, GOOGLE_AI_STUDIO, MARTLLM, HARYAI, TRUSTEDROUTER, CLIPROXYAPI, OPENCODE_GO, COMMANDCODE};
