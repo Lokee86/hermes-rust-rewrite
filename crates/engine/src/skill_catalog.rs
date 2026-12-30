@@ -1,6 +1,7 @@
 //! First-party text skills and the user's explicitly installed documents.
 //! Catalog IDs are opaque map keys, never filesystem paths or shell commands.
 use anyhow::{Context,Result,ensure};
+use brotli_decompressor::Decompressor;
 use flate2::read::GzDecoder;
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
@@ -34,8 +35,9 @@ pub fn can_install(id:&str)->bool{DOCUMENTS.contains_key(id)||raw_url(id).is_som
 /// One row of the published skills snapshot (`docs/api/skills.json`).
 #[derive(Clone,Debug)]
 pub struct Entry{pub id:String,pub name:String,pub description:String,pub category:String,pub source:String,pub author:String,pub version:String,pub docs:String,pub platforms:Vec<String>,pub featured:usize}
+/// The bundled snapshot is Brotli-compressed (`brotli -q 11`) to keep the executable smaller.
 static ENTRIES:LazyLock<Vec<Entry>>=LazyLock::new(||{
-    let rows:Vec<Vec<Value>>=serde_json::from_reader(GzDecoder::new(include_bytes!("../assets/catalog/skills.json.gz").as_slice())).unwrap_or_default();
+    let rows:Vec<Vec<Value>>=serde_json::from_reader(Decompressor::new(include_bytes!("../assets/catalog/skills.json.br").as_slice(),4096)).unwrap_or_default();
     let text=|v:Option<&Value>|v.and_then(Value::as_str).unwrap_or_default().to_owned();
     workspace::entries(rows).into_iter().map(|r|{
         let id=text(r.first());
