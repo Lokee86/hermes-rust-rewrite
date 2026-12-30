@@ -140,3 +140,143 @@ impl Welcome {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card() -> Welcome {
+        let mut info = Info::default();
+        info.model = "chat".into();
+        info.loaded = true;
+        Welcome {
+            info,
+            profile: "default".into(),
+            session: None,
+            expanded: [true, false, false],
+        }
+    }
+
+    #[test]
+    fn compact_card_and_wordmark_fit_at_their_minimum_dimensions() {
+        let card = card();
+        for (w, h) in [(27, 20), (80, 8)] {
+            assert_eq!(
+                card.rows(w, h),
+                [short(&title(), w), "/help for commands".to_owned()]
+            );
+        }
+        assert!(card.rows(28, 9).join("\n").contains("╭"));
+        assert!(card.rows(48, 9).last().unwrap().contains("Welcome"));
+        let mut resumed = self::card();
+        resumed.session = Some("existing".into());
+        assert!(!resumed.rows(48, 9).join("\n").contains("Welcome"));
+        let width = LOGO[0].width() + 2;
+        for (w, h, logo) in [
+            (width - 1, 19, false),
+            (width, 18, false),
+            (width, 19, true),
+        ] {
+            assert_eq!(card.rows(w, h)[0].contains("██"), logo);
+        }
+        let art = card.rows(width, 24);
+        if std::env::var_os("NO_COLOR").is_none() {
+            for (line, rgb) in art.iter().zip([
+                "255;215;0",
+                "255;215;0",
+                "255;191;0",
+                "255;191;0",
+                "205;127;50",
+                "205;127;50",
+            ]) {
+                assert!(line.contains(rgb));
+            }
+        }
+        assert!(art[7].is_empty());
+        assert!(card.rows(width, 23)[7].contains("╭"));
+    }
+
+    #[test]
+    fn wide_layout_reserves_a_column_for_profile_details() {
+        let mut card = card();
+        for (w, h, wide) in [
+            (75, 21, false),
+            (76, 20, false),
+            (76, 21, true),
+            (90, 24, true),
+        ] {
+            let rows = card.rows(w, h);
+            assert_eq!(
+                rows.iter().any(|row| row.contains(MARK9[0])),
+                wide,
+                "{w}x{h}"
+            );
+            if wide {
+                let tools = rows.iter().find(|r| r.contains("Available Tools")).unwrap();
+                let (left, _) = tools.split_once('▾').unwrap();
+                let mut vt = vt100::Parser::new(2, 100, 0);
+                vt.process(left.as_bytes());
+                assert_eq!(
+                    usize::from(vt.screen().cursor_position().1),
+                    5 + (w * 2 / 5).min(36)
+                );
+            }
+        }
+        card.info
+            .tools
+            .insert("example".into(), vec!["a".repeat(48)]);
+        let content = card.rows(76, 21).join("\n");
+        assert!(content.contains("example: "));
+        assert!(content.contains(&format!("{}…", "a".repeat(28))));
+        assert!(!content.contains(&"a".repeat(29)));
+    }
+
+    #[test]
+    fn sections_share_the_available_space_across_open_panels() {
+        let mut card = card();
+        for i in 0..12 {
+            card.info
+                .tools
+                .insert(format!("g{i:02}"), vec!["cmd".into()]);
+            card.info
+                .skills
+                .insert(format!("s{i:02}"), vec!["skill".into()]);
+            card.info.servers.push(format!("server{i:02}"));
+        }
+        card.expanded = [true; 3];
+        let lines = |height| {
+            card.sections(60, height, true)
+                .into_iter()
+                .map(|row| row.to_string())
+                .collect::<Vec<_>>()
+        };
+        let rows = lines(14);
+        for part in [
+            "▾ Available Tools (12)  F2",
+            "▾ Available Skills (12)  F3",
+            "▾ MCP Servers (12)  F4",
+            "g00: cmd",
+            "(and 11 more toolsets...)",
+            "(and 11 more categories...)",
+            "server01",
+        ] {
+            assert!(rows.iter().any(|row| row == part), "{part} {rows:?}");
+        }
+        assert_eq!(rows.len(), 14);
+        assert_eq!(lines(13).len(), 11);
+        assert_eq!(lines(17).len(), 17);
+        card.info.servers.clear();
+        card.expanded = [true, false, true];
+        let rows = card.sections(60, 12, true);
+        assert_eq!(rows.len(), 12);
+        assert!(
+            rows.iter()
+                .any(|row| row.to_string() == "(and 5 more toolsets...)")
+        );
+        assert!(rows.iter().any(|row| row.to_string() == "g06: cmd"));
+        assert!(
+            rows.iter()
+                .any(|row| row.to_string() == "▸ Available Skills (12)  F3")
+        );
+    }
+}

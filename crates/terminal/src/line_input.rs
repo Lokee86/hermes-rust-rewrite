@@ -153,6 +153,10 @@ pub fn clear() -> io::Result<()> {
     out.flush()
 }
 
+fn inline_requested(setting: Option<std::ffi::OsString>, term: Option<std::ffi::OsString>) -> bool {
+    setting.is_some_and(|v| v == "1") || term.is_some_and(|v| v == "dumb")
+}
+
 /// Enter the screen before delivering startup history or a seeded prompt.
 pub fn start(
     info: crate::banner::Info,
@@ -160,8 +164,10 @@ pub fn start(
     session: Option<&str>,
 ) -> io::Result<Restore> {
     context(&info.model, profile);
-    let inline = std::env::var_os("MERCURY_TUI_INLINE").is_some_and(|v| v == "1")
-        || std::env::var_os("TERM").is_some_and(|v| v == "dumb");
+    let inline = inline_requested(
+        std::env::var_os("MERCURY_TUI_INLINE"),
+        std::env::var_os("TERM"),
+    );
     if inline {
         crate::banner::print(&info, profile, session);
     }
@@ -1345,6 +1351,14 @@ mod tests {
     }
 
     #[test]
+    fn inline_mode_is_opt_in_except_on_dumb_terminals() {
+        assert!(!inline_requested(None, None));
+        assert!(!inline_requested(Some("0".into()), Some("xterm".into())));
+        assert!(inline_requested(None, Some("dumb".into())));
+        assert!(inline_requested(Some("1".into()), Some("xterm".into())));
+    }
+
+    #[test]
     fn live_input_preserves_the_draft_through_paste_resize_and_notices() {
         // Keep real stdout and process-wide display state private to this test.
         if std::env::var_os("MERCURY_LINE_INPUT_CHILD").is_none() {
@@ -1369,6 +1383,8 @@ mod tests {
             assert!(!errors.contains("\x1b["), "{errors}");
             let text = String::from_utf8_lossy(&result.stdout);
             assert!(text.contains("test-palette"));
+            assert!(text.contains("Session: live-session"), "{text}");
+            assert!(text.contains("Esc to interrupt"), "{text}");
             assert!(text.contains("--prompt-id fixture --generation 3"));
             assert!(text.contains("\x1b[2J"));
             return;
@@ -1443,6 +1459,16 @@ mod tests {
         .unwrap();
         clear().unwrap();
         assert_eq!(lock().editor.text, "draft");
+        lock().editor = Editor::default();
+        lock().size = Some((80, 22));
+        lock().screen = Some(screen::Screen::new(
+            crate::banner::Info::default(),
+            "default",
+            None,
+        ));
+        session("live-session");
+        busy(true).unwrap();
+        busy(false).unwrap();
         drop(Restore);
         assert!(!lock().active);
     }

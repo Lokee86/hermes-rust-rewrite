@@ -100,6 +100,7 @@ mod tests {
     use super::*;
     #[test]
     fn wrap_keeps_unicode_cursor_on_the_right_row() {
+        assert_eq!(wrapped("界a", 3, 1).lines, ["a"]);
         let text = "a界b\n🍓c";
         let c = wrapped(text, 4, 3);
         assert_eq!(c.lines, ["a界", "b", "🍓c"]);

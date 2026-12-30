@@ -4,26 +4,32 @@ use anyhow::{Context, Result, bail, ensure};
 use mercury_gateway::client::GatewayClient;
 use serde_json::{Value, json};
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-pub fn desktop_host() -> Option<PathBuf> {
-    if mercury_engine::environment::var_os("MERCURY_PYTHON_HOST").is_some()
-        || mercury_engine::plugins::python_host().is_some()
-    {
-        return None;
+// Desktop is a fallback only. An explicit setting wins even when the
+// configured file is unavailable, so an invalid override cannot select a
+// different interpreter.
+pub fn desktop_host(
+    configured: Option<OsString>,
+    bundled: Option<PathBuf>,
+    installed: Option<PathBuf>,
+) -> Option<PathBuf> {
+    match (configured, bundled) {
+        (None, None) => installed
+            .filter(|p| p.is_absolute())
+            .filter(|p| usable_host(p)),
+        _ => None,
     }
-    // Only the standard package locations. Never search cwd or PATH for a host.
-    let path = installed_host()?;
-    usable_host(&path).then_some(path)
 }
 
 // An incomplete Desktop installation can stall in the loader before the
 // plugin protocol starts. Don't let it block discovery on every conversation.
 fn usable_host(path: &Path) -> bool {
-    if !path.is_absolute() || !path.is_file() {
+    if !path.is_file() {
         return false;
     }
     let Ok(mut child) = Command::new(path)
@@ -36,10 +42,10 @@ fn usable_host(path: &Path) -> bool {
         return false;
     };
     let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => std::thread::sleep(remaining.min(Duration::from_millis(20))),
             Err(_) => break,
         }
     }
@@ -48,26 +54,18 @@ fn usable_host(path: &Path) -> bool {
     false
 }
 
-#[cfg(target_os = "macos")]
-fn installed_host() -> Option<PathBuf> {
-    Some(PathBuf::from(
-        "/Applications/Mercury.app/Contents/MacOS/mercury-python-host",
-    ))
-}
-#[cfg(target_os = "linux")]
-fn installed_host() -> Option<PathBuf> {
-    Some(PathBuf::from("/opt/mercury/bin/mercury-python-host"))
-}
-#[cfg(windows)]
-fn installed_host() -> Option<PathBuf> {
-    Some(
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("Programs/Mercury/mercury-python-host.exe"),
-    )
-}
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn installed_host() -> Option<PathBuf> {
-    None
+// Only standard package locations. Never search cwd or PATH for a host.
+pub fn installed_host(os: &str, local_app_data: Option<OsString>) -> Option<PathBuf> {
+    match os {
+        "macos" => Some(PathBuf::from(
+            "/Applications/Mercury.app/Contents/MacOS/mercury-python-host",
+        )),
+        "linux" => Some(PathBuf::from("/opt/mercury/bin/mercury-python-host")),
+        "windows" => {
+            Some(PathBuf::from(local_app_data?).join("Programs/Mercury/mercury-python-host.exe"))
+        }
+        _ => None,
+    }
 }
 
 fn request(text: &str) -> Result<Option<Value>> {
@@ -154,8 +152,43 @@ pub fn report(installed: &Value, manifest: &Value) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn host_probe_requires_an_absolute_executable() {
-        assert!(!usable_host(Path::new("mercury-python-host")));
+    fn package_locations_use_the_desktop_host_for_each_platform() {
+        assert_eq!(
+            installed_host("linux", None).unwrap(),
+            Path::new("/opt/mercury/bin/mercury-python-host")
+        );
+        assert_eq!(
+            installed_host("macos", None).unwrap(),
+            Path::new("/Applications/Mercury.app/Contents/MacOS/mercury-python-host")
+        );
+        assert_eq!(
+            installed_host("windows", Some("Local".into())).unwrap(),
+            Path::new("Local/Programs/Mercury/mercury-python-host.exe")
+        );
+        assert_eq!(installed_host("windows", None), None);
+        assert_eq!(installed_host("other", None), None);
+    }
+
+    #[test]
+    fn explicit_and_bundled_hosts_take_precedence_over_desktop() {
+        // Cargo is a known working executable that accepts --version.
+        let executable = std::fs::canonicalize(env!("CARGO")).unwrap();
+        let installed = Some(executable);
+        assert_eq!(desktop_host(None, None, installed.clone()), installed);
+        assert_eq!(
+            desktop_host(Some("missing".into()), None, installed.clone()),
+            None
+        );
+        assert_eq!(desktop_host(None, Some("sibling".into()), installed), None);
+        assert_eq!(
+            desktop_host(None, None, Some("mercury-python-host".into())),
+            None
+        );
+        assert_eq!(desktop_host(None, None, None), None);
+    }
+
+    #[test]
+    fn host_probe_requires_an_executable() {
         let dir = tempfile::tempdir().unwrap();
         assert!(!usable_host(dir.path()));
         assert!(!usable_host(&dir.path().join("missing")));
@@ -207,5 +240,10 @@ mod tests {
         let empty = report(&json!({"plugins":[]}), &Value::Null);
         assert!(empty.contains("No plugins installed"));
         assert!(!empty.contains("Plugin commands"));
+        let single = report(
+            &json!({"plugins":[{"name":"one","commands":1}]}),
+            &Value::Null,
+        );
+        assert!(single.contains("1 command\n"));
     }
 }

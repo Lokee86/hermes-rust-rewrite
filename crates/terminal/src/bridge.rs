@@ -262,6 +262,17 @@ fn gateway_aliases_and_local_actions_are_safe() {
         "Model"
     );
     assert_eq!(rows.iter().filter(|c| c.name == "/quit").count(), 1);
+    let plugins = catalog(
+        &serde_json::json!({"canon":{"/greet":"/greet"},"commands":{"/greet":{"category":"Plugin commands","args_hint":"NAME","description":"Say hi"}}}),
+    );
+    assert_eq!(
+        plugins
+            .iter()
+            .find(|row| row.name == "/greet")
+            .unwrap()
+            .description,
+        "Plugin · NAME  Say hi"
+    );
     assert!(!rows.iter().any(|c| c.name.contains('\n')));
     assert_eq!(
         Command::interactive(" /m".into()),

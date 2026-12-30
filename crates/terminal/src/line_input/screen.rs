@@ -15,8 +15,13 @@ use crate::{
     display::Display as Preferences,
 };
 use crossterm::event::MouseEventKind;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
+
+fn spinner(elapsed: Duration) -> char {
+    const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    FRAMES[(elapsed.as_millis() / 120 % FRAMES.len() as u128) as usize]
+}
 
 struct Theme<'a> {
     skin: &'a str,
@@ -157,7 +162,7 @@ impl Screen {
             KeyCode::Enter
                 if key
                     .modifiers
-                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+                    .intersects(KeyModifiers::ALT.union(KeyModifiers::SHIFT)) =>
             {
                 editor.insert("\n");
                 self.palette.clear();
@@ -219,9 +224,8 @@ impl Screen {
             status
         };
         let activity = if let Some(start) = self.started {
-            let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
             let elapsed = start.elapsed();
-            let frame = frames[(elapsed.as_millis() / 120 % 10) as usize];
+            let frame = spinner(elapsed);
             let verb = if label == "Ready" || label.starts_with("Turn ") {
                 "Working"
             } else {

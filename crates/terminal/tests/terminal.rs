@@ -19,6 +19,23 @@ async fn model(Json(request): Json<Value>) -> ([(header::HeaderName, &'static st
     let messages = request["messages"].as_array().unwrap();
     let last = messages.last().unwrap();
     let text = last["content"].as_str().unwrap();
+    // The gateway asks a separate question to decide whether a goal is done.
+    // A normal chat reply here would keep the goal running for all 20 turns.
+    if let Some(payload) = text.strip_prefix("Evaluate this session goal.\n") {
+        let goal: Value = serde_json::from_str(payload).unwrap();
+        let met: Vec<_> = goal["criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| json!({"criterion":item["criterion"],"evidence":"Hello goal result"}))
+            .collect();
+        let verdict = json!({"verdict":"complete","revision":goal["revision"],"met":met,"reason":"Fixture objective met"});
+        let frame = json!({"choices":[{"index":0,"delta":{"content":verdict.to_string()},"finish_reason":"stop"}]});
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!("data: {frame}\n\ndata: [DONE]\n\n"),
+        );
+    }
     if text == "simulate provider error" {
         let frame = json!({"error":{"message":"fixture rejected"}});
         return (
@@ -254,9 +271,11 @@ fn chat_pty(root: &Path, url: &str, bare: bool, seed: bool) -> Result<()> {
             ("fixture-model (openai-compatible)", "/timestamps on\r"),
             ("timestamps (UTC) on", "/insights 7\r"),
             ("days                 7", "from terminal\r"),
-            ("Hello terminal", "/goal fixture objective\r"),
-            ("Hello goal result", "/title MercuryFixture\r"),
-            ("Title set to MercuryFixture", "\x11"),
+            // Title edits require a stable revision. A goal can advance the
+            // revision after its first reply while the judge is still working.
+            ("Hello terminal", "/title MercuryFixture\r"),
+            ("Title set to MercuryFixture", "/goal fixture objective\r"),
+            ("Hello goal result", "\x11"),
         ],
     )
 }

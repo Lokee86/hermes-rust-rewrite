@@ -84,7 +84,11 @@ async fn profile_plugin_runs_from_the_palette_and_refreshes_after_toggle() -> Re
                 ("❯", "/plugins\r"),
                 ("Local greeting", "/fixture-gre"),
                 ("Plugin ·", "\tAda\r"),
-                ("From plugin: Ada", "/plugins disable fixture-command\r"),
+                ("From plugin: Ada", "/reload plugins\r"),
+                (
+                    "Plugin commands refreshed",
+                    "/plugins disable fixture-command\r",
+                ),
                 ("disabled  ·  0 commands", "/fixture-greet Ada\r"),
                 ("No enabled plugin", "/plugins enable fixture-command\r"),
                 ("Enabled fixture-command", "/fixture-greet Lin\r"),

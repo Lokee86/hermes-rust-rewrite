@@ -686,3 +686,33 @@ fn the_stored_answer_fills_in_whatever_was_not_streamed() {
     assert_eq!(unstreamed_text("Hello", ""), Some("Hello"));
     assert_eq!(unstreamed_text("", ""), None);
 }
+
+#[test]
+fn routed_stream_only_resumes_the_matching_active_reply() {
+    let mut routed = active();
+    let snapshot = json!({"running":true});
+    let (mut ui, backend) = bridge::pair("default".into(), None);
+    routed.streamed = "hello".into();
+    assert!(!publish_routed_stream(
+        &routed, "stale", &snapshot, &backend
+    ));
+    routed.running = false;
+    assert!(!publish_routed_stream(
+        &routed, "current", &snapshot, &backend
+    ));
+    assert!(ui.events.try_recv().is_err());
+    routed.running = true;
+    assert!(publish_routed_stream(
+        &routed, "current", &snapshot, &backend
+    ));
+    assert_eq!(ui.events.try_recv().unwrap(), Event::Delta("hello".into()));
+    assert_eq!(ui.events.try_recv().unwrap(), Event::Requests(vec![]));
+    assert_eq!(ui.events.try_recv().unwrap(), Event::Busy(true));
+    routed.streamed.clear();
+    assert!(publish_routed_stream(
+        &routed, "current", &snapshot, &backend
+    ));
+    assert_eq!(ui.events.try_recv().unwrap(), Event::Requests(vec![]));
+    assert_eq!(ui.events.try_recv().unwrap(), Event::Busy(true));
+    assert!(ui.events.try_recv().is_err());
+}

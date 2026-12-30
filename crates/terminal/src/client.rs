@@ -1013,6 +1013,24 @@ async fn submit_text(
     Ok(())
 }
 
+// A resumed session can already be idle or processing a different turn.
+// Its partial text belongs to this submission only while its admission is active.
+fn publish_routed_stream(
+    routed: &Session,
+    admission: &str,
+    snapshot: &Value,
+    backend: &Backend,
+) -> bool {
+    if !routed.running || routed.admission.as_deref() != Some(admission) {
+        return false;
+    }
+    if !routed.streamed.is_empty() {
+        emit(backend, Event::Delta(routed.streamed.clone()));
+    }
+    publish_requests(backend, snapshot);
+    true
+}
+
 // A profile hook can redirect an accepted submission. Subscribe to the new
 // replay epoch without resubmitting or replaying unrelated history to stdout.
 async fn follow_routed(
@@ -1040,12 +1058,7 @@ async fn follow_routed(
         backend,
         Event::Notice(format!("Plugin routed this turn to {target}")),
     );
-    if routed.running && routed.admission.as_deref() == Some(admission) {
-        if !routed.streamed.is_empty() {
-            emit(backend, Event::Delta(routed.streamed.clone()));
-        }
-        publish_requests(backend, &snapshot);
-    } else {
+    if !publish_routed_stream(&routed, admission, &snapshot, backend) {
         // A fast reply can finish between the submit acknowledgement and resume.
         // Only the receipt for this admission owns the answer.
         let result = turn_result(connection, target, admission)

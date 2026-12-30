@@ -39,12 +39,18 @@ fn main() -> std::process::ExitCode {
     // SAFETY: like the Desktop entry point, this runs before starting any threads.
     unsafe {
         mercury_gateway::capture_report_environment(gateway);
-        if gateway && let Some(host) = plugins::desktop_host() {
-            std::env::set_var("MERCURY_PYTHON_HOST", host);
+        if gateway {
+            let installed =
+                plugins::installed_host(std::env::consts::OS, std::env::var_os("LOCALAPPDATA"));
+            let configured = mercury_engine::environment::var_os("MERCURY_PYTHON_HOST");
+            let bundled = mercury_engine::plugins::python_host();
+            if let Some(host) = plugins::desktop_host(configured, bundled, installed) {
+                std::env::set_var("MERCURY_PYTHON_HOST", host);
+            }
         }
     }
     mercury_cliproxyapi_plugin::register();
-    match run() {
+    match run(gateway) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Mercury: {}", cli::terminal_text(&error.to_string()));
@@ -53,7 +59,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run() -> std::io::Result<()> {
+fn run(gateway: bool) -> std::io::Result<()> {
     // The shared dispatcher prints dependency notices and exits before CLI parsing.
     if std::env::args_os()
         .nth(1)
@@ -70,9 +76,6 @@ fn run() -> std::io::Result<()> {
         std::process::exit(code);
     }
     // The gateway runs separately. Terminal I/O only needs one executor thread.
-    let gateway = std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "gateway");
     let mut builder = if gateway {
         tokio::runtime::Builder::new_multi_thread()
     } else {
