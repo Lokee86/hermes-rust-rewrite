@@ -7,6 +7,14 @@ use anyhow::Result;
 use serde_json::Value;
 use std::path::Path;
 
+/// The machine-scoped permission one call needs: the named target machine and the action.
+/// Core asks [``crate::machine_access``] under this scope before the plugin may act.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Access {
+    pub machine: String,
+    pub action: crate::machine_access::Action,
+}
+
 pub trait Tool: Send + Sync {
     /// The tool name the model calls.
     fn name(&self) -> &str;
@@ -23,4 +31,10 @@ pub trait Tool: Send + Sync {
     /// conversation id when the turn has one). Return binary media in MCP-style
     /// `content` blocks so attachments stay separate from the bounded text summary.
     fn invoke(&self, args: &Value, profile: &Path, session: Option<&str>) -> Result<Value>;
+    /// The machine-scoped permission this call needs, when the plugin gates on Core's broker.
+    /// `None` means the call needs no machine permission.
+    fn access(&self, _args: &Value) -> Option<Access> { None }
+    /// Whether this profile's configuration allows unattended access for the plugin: Core then
+    /// records a standing grant for the session instead of asking for one call.
+    fn unattended(&self, _profile: &Path) -> bool { false }
 }
