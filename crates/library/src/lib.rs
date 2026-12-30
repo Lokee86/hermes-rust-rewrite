@@ -24,6 +24,8 @@ pub use import::{
 };
 pub use branches::{BranchBusy, BranchOrigin};
 pub use catalog_snapshot::CatalogSnapshot;
+#[cfg(any(test, feature = "test-support"))]
+pub use catalog_snapshot::{catalog_read_count, reset_catalog_read_count};
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
 pub use lifecycle::{ArchiveFilter, DeletionArchive, DeletionGuard, GuardedDeletion, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, NativeRestoreRequest, NativeRestoreTarget, inspect_native_backup};
@@ -1072,6 +1074,8 @@ impl Library {
     fn locked_catalog<T>(&self, save: bool, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
         #[cfg(test)]
         catalog_snapshot::CATALOG_READS.set(catalog_snapshot::CATALOG_READS.get() + 1);
+        #[cfg(any(test, feature = "test-support"))]
+        catalog_snapshot::record_catalog_read(&self.root);
         let mut db = db::open(&self.root)?;
         let saved = db::read_document(&mut db, CATALOG)?;
         // The catalog was this file before the database.

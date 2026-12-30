@@ -134,6 +134,10 @@ reads with one snapshot over 1,000 local conversation folders, run
 The measurement covers catalog I/O, validation and projection. It excludes
 gateway startup and window rendering.
 
+The `test-support` feature exposes `catalog_read_count(root)` and
+`reset_catalog_read_count(root)` for tests that count full catalog reads per
+profile, including calls made on blocking worker threads.
+
 An original one-conversation Rust `conversation.json` at the library root is
 copied into the catalog once. Its source file is retained unchanged.
 

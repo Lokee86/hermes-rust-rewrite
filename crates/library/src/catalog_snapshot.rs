@@ -104,5 +104,41 @@ std::thread_local! {
     pub(super) static CATALOG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn catalog_reads()
+-> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>> {
+    static READS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>>,
+    > = std::sync::OnceLock::new();
+    READS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn record_catalog_read(root: &std::path::Path) {
+    *catalog_reads()
+        .lock()
+        .expect("catalog read counter poisoned")
+        .entry(root.to_owned())
+        .or_default() += 1;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn catalog_read_count(root: &std::path::Path) -> usize {
+    catalog_reads()
+        .lock()
+        .expect("catalog read counter poisoned")
+        .get(root)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_catalog_read_count(root: &std::path::Path) {
+    catalog_reads()
+        .lock()
+        .expect("catalog read counter poisoned")
+        .remove(root);
+}
+
 #[cfg(test)]
 mod tests;
