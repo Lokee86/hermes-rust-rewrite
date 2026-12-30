@@ -559,10 +559,10 @@ impl Shared {
         let id = required_string(params, "id")?.to_owned();
         let known = {
             let library = self.library.clone();
-            blocking(move || library.projects())
+            let id = id.clone();
+            blocking(move || library.project(&id))
                 .await?
-                .iter()
-                .any(|project| project.id == id)
+                .is_some()
         };
         if !known {
             return Err(RpcError::new(4004, "not_found", "Project not found"));

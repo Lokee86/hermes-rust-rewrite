@@ -49,7 +49,9 @@ deleted. It is readable only by the user's account.
 
 A follow-up turn's chat lookup, folder lookup, workspace lookup and activity update read or rewrite
 only that chat's own catalog record and check only its own folder. They do not decode, validate or
-check every other chat. A profile whose catalog is still `library.json` uses the full catalog path.
+check every other chat. `Library::project(id)` likewise reads only that project's record, without
+decoding chats or checking their folders. A profile whose catalog is still `library.json` uses the
+full catalog path.
 An update advances the catalog revision and keeps record positions, pins, archives and unavailable
 chats untouched, so another window still sees its concurrent moves and a restart sees the same list.
 

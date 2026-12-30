@@ -323,8 +323,7 @@ impl Shared {
                 }
                 let workspace = match &destination {
                     Some(project) => Some(
-                        self.library.projects().map_err(RpcError::internal)?
-                            .into_iter().find(|candidate| &candidate.id == project)
+                        self.library.project(project).map_err(RpcError::internal)?
                             .ok_or_else(|| RpcError::new(4004, "not_found", "Project not found"))?
                             .path,
                     ),

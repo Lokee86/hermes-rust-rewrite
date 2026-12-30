@@ -1480,6 +1480,59 @@ fn a_follow_up_turn_reads_only_its_own_catalog_record() {
 }
 
 #[test]
+fn a_project_lookup_reads_only_its_own_catalog_record() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let workspace = temporary.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let project = library.add_project(&workspace).unwrap();
+    let expected = library.projects().unwrap().into_iter().find(|p| p.id == project.id).unwrap();
+    for index in 0..99 {
+        library.create_session(None, Some(&format!("Unrelated {index}"))).unwrap();
+    }
+    let reset = |root: &Path| {
+        reset_catalog_read_count(root);
+        catalog_probe::reset();
+    };
+    reset(temporary.path());
+    assert_eq!(library.project(&project.id).unwrap(), Some(expected.clone()));
+    assert_eq!(catalog_read_count(temporary.path()), 0, "project lookup touched the full catalog");
+    assert_eq!(catalog_probe::RECORD_LOADS.with(|c| c.get()), 1);
+    assert_eq!(catalog_probe::DIRECTORY_CHECKS.with(|c| c.get()), 0);
+    assert_eq!(catalog_probe::DB_OPENS.with(|c| c.get()), 1);
+    reset(temporary.path());
+    assert!(library.project("project-missing").unwrap().is_none());
+    assert_eq!(catalog_read_count(temporary.path()), 0);
+    let other = library.create_session(None, Some("Damaged")).unwrap();
+    db::open(temporary.path())
+        .unwrap()
+        .execute(
+            "UPDATE records SET body = '{' WHERE document = 'catalog' AND kind = 'session' AND id = ?1",
+            [&other.id],
+        )
+        .unwrap();
+    assert!(library.projects().is_err(), "the damaged record breaks a full catalog read");
+    assert_eq!(library.project(&project.id).unwrap(), Some(expected));
+
+    let legacy = tempfile::tempdir().unwrap();
+    let library = Library::open(legacy.path()).unwrap();
+    let workspace = legacy.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let project = library.add_project(&workspace).unwrap();
+    let file = legacy.path().join("library.json");
+    atomic_json(&file, &catalog_as_file(legacy.path())).unwrap();
+    // A catalog stored only in library.json predates the database document.
+    db::open(legacy.path())
+        .unwrap()
+        .execute("DELETE FROM documents WHERE name = ?1", [CATALOG])
+        .unwrap();
+    reset(library.root());
+    assert_eq!(library.project(&project.id).unwrap().unwrap().id, project.id);
+    assert_eq!(catalog_read_count(library.root()), 1, "the catalog file uses the full path");
+    assert_eq!(catalog_probe::RECORD_LOADS.with(|c| c.get()), 0);
+}
+
+#[test]
 fn activity_updates_leave_other_chat_order_pins_archives_and_unavailable_rows_intact() {
     let temporary = tempfile::tempdir().unwrap();
     let library = Library::open(temporary.path()).unwrap();

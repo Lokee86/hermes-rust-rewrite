@@ -12,6 +12,7 @@ mod pdf_attach;
 mod plugins_catalog;
 mod plugins_manage;
 mod profile;
+mod project_lookup;
 mod prompt_history_tests;
 mod prune;
 mod request_answer;

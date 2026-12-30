@@ -828,17 +828,21 @@ impl Library {
 
     /// One workspace record, read without decoding the rest of the catalog.
     fn one_project(&self, db_handle: &Connection, id: &str) -> Result<Project> {
+        self.project_record(db_handle, id)?.context("Workspace does not exist in this library")
+    }
+
+    fn project_record(&self, db_handle: &Connection, id: &str) -> Result<Option<Project>> {
         #[cfg(test)]
         catalog_probe::bump(&catalog_probe::RECORD_LOADS);
         let Some(body) = db::read_record(db_handle, CATALOG, "project", id)? else {
-            return Err(anyhow::anyhow!("Workspace does not exist in this library"));
+            return Ok(None);
         };
         let mut project: Project = serde_json::from_str(&body)
             .context("Could not read the native conversation catalog")?;
         ensure!(project.id == id, "Workspace does not exist in this library");
-        project.path = project.primary_path();
+        migrate_project(&mut project);
         validate_projects(std::slice::from_ref(&project))?;
-        Ok(project)
+        Ok(Some(project))
     }
 
     pub fn active_session(&self) -> Result<Option<SessionSummary>> {
@@ -864,6 +868,19 @@ impl Library {
 
     pub fn projects(&self) -> Result<Vec<Project>> {
         self.with_catalog(false, |catalog| Ok(catalog.projects.clone()))
+    }
+
+    /// One workspace record, read without decoding or checking the rest of the catalog.
+    /// A profile whose catalog is still `library.json` (or has none) uses the full path.
+    pub fn project(&self, id: &str) -> Result<Option<Project>> {
+        self.holding_catalog(|| {
+            let Some(db_handle) = self.catalog_database()? else {
+                return self.locked_catalog(false, |catalog| {
+                    Ok(catalog.projects.iter().find(|project| project.id == id).cloned())
+                });
+            };
+            self.project_record(&db_handle, id)
+        })
     }
 
     pub fn add_project(&self, path: &Path) -> Result<Project> {
@@ -1180,19 +1197,23 @@ impl Catalog {
 /// primary folder. Idempotent; runs on every catalog load.
 fn migrate_project_folders(catalog: &mut Catalog) {
     for project in &mut catalog.projects {
-        if project.folders.is_empty() {
-            project.folders.push(ProjectFolder {
-                path: project.path.clone(),
-                label: None,
-                is_primary: true,
-                added_at: None,
-            });
-        }
-        if !project.folders.iter().any(|folder| folder.is_primary) {
-            project.folders[0].is_primary = true;
-        }
-        project.path = project.primary_path();
+        migrate_project(project);
     }
+}
+
+fn migrate_project(project: &mut Project) {
+    if project.folders.is_empty() {
+        project.folders.push(ProjectFolder {
+            path: project.path.clone(),
+            label: None,
+            is_primary: true,
+            added_at: None,
+        });
+    }
+    if !project.folders.iter().any(|folder| folder.is_primary) {
+        project.folders[0].is_primary = true;
+    }
+    project.path = project.primary_path();
 }
 
 fn validate_version(version: u32) -> Result<()> {

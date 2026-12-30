@@ -928,7 +928,7 @@ impl Shared {
             "projects.list" => self.projects_list(params, peer).await,
             "projects.get" => {
                 let id = required_string(params, "id")?.to_owned();
-                let found = blocking(move || library.projects()).await?.into_iter().find(|p| p.id == id);
+                let found = blocking(move || library.project(&id)).await?;
                 found.map(|p| json!({"project":project(&p)})).ok_or_else(|| RpcError::new(4004, "not_found", "Project not found"))
             }
             "projects.create" => {
@@ -997,7 +997,7 @@ impl Shared {
             "projects.archive" => {
                 let id = required_string(params, "id")?.to_owned();
                 let restore = params["restore"].as_bool().unwrap_or(false);
-                let known = blocking({ let library = library.clone(); move || library.projects() }).await?.iter().any(|p| p.id == id);
+                let known = blocking({ let library = library.clone(); let id = id.clone(); move || library.project(&id) }).await?.is_some();
                 if !known {
                     return Err(RpcError::new(4004, "not_found", "Project not found"));
                 }
@@ -1013,7 +1013,7 @@ impl Shared {
             }
             "projects.delete" => {
                 let id = required_string(params, "id")?.to_owned();
-                let known = blocking({ let library = library.clone(); move || library.projects() }).await?.iter().any(|p| p.id == id);
+                let known = blocking({ let library = library.clone(); let id = id.clone(); move || library.project(&id) }).await?.is_some();
                 if !known {
                     return Err(RpcError::new(4004, "not_found", "Project not found"));
                 }

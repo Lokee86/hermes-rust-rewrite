@@ -512,10 +512,8 @@ impl Shared {
             ScopeKind::General => return Err(denied()),
             ScopeKind::Project => self
                 .library
-                .projects()
+                .project(registration)
                 .map_err(RpcError::internal)?
-                .into_iter()
-                .find(|project| project.id == registration)
                 .map(|project| (project.id, project.name))
                 .ok_or_else(denied)?,
             ScopeKind::Bot => {
