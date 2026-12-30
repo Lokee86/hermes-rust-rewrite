@@ -139,6 +139,10 @@ summary that may be stale.
 only the catalog head, matching session records and their folders, so a prompt
 hook candidate lookup does not decode, validate or check unrelated chats.
 
+Opening a profile reads and validates the catalog once. Pending session deletion
+cleanup runs only when the catalog journal has entries, so an ordinary open does
+not read and validate the catalog a second time.
+
 Run `cargo test --locked -p mercury-library --lib catalog_snapshot::tests`
 for selection, filter and missing-folder checks. To compare six separate
 reads with one snapshot over 1,000 local conversation folders, run

@@ -336,7 +336,7 @@ impl Library {
             );
         }
         fs::create_dir_all(&sessions)?;
-        library.with_catalog(true, |catalog| {
+        let pending_deletion = library.with_catalog(true, |catalog| {
             // Upgrade the original one-conversation Rust build by copying its
             // transcript. The old conversation and lock file remain untouched.
             if catalog.sessions.is_empty() && !library.has_catalog()? {
@@ -384,9 +384,11 @@ impl Library {
             {
                 bots::release_group_chats(catalog, &groups);
             }
-            Ok(())
+            Ok(!catalog.pending_deletion.is_empty())
         })?;
-        library.finish_deletions()?;
+        if pending_deletion {
+            library.finish_deletions()?;
+        }
         // A rename binds the projection after it moves the folder. One interrupted in between
         // leaves the profile named by its old folder, which the memory host refuses; the repair
         // must not stop a profile from opening when the projection is damaged.
