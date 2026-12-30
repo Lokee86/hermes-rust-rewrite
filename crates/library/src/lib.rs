@@ -36,6 +36,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use fs2::FileExt;
 use mercury_engine::{History, db};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -722,9 +723,8 @@ impl Library {
     }
 
     pub fn touch_session(&self, id: &str) -> Result<SessionSummary> {
-        self.with_catalog(true, |catalog| {
-            let session = find_session_mut(catalog, id)?;
-            let (history, _) = mercury_engine::saved_conversation(&self.checked_directory(id)?)?
+        self.with_session_record(id, true, |session, directory| {
+            let (history, _) = mercury_engine::saved_conversation(directory)?
                 .context("Could not refresh the conversation title")?;
             if session.title == "New chat" && let Some(title) = title_from_history(&history) {
                 session.title = title;
@@ -737,68 +737,105 @@ impl Library {
     }
 
     pub fn session(&self, id: &str) -> Result<SessionSummary> {
-        self.with_catalog(
-            false,
-            |catalog| Ok(self.summary(find_session(catalog, id)?)),
-        )
-    }
-
-    /// Resolve one chat's current catalog metadata and validate its directory
-    /// without reading or validating every other chat in the catalog.
-    pub fn session_current(&self, id: &str) -> Result<SessionSummary> {
-        ensure!(safe_id(id), "Invalid native conversation identifier");
-        self.holding_catalog(|| {
-            let record = match db::read_record(&self.root, CATALOG, "session", id)? {
-                Some(body) => serde_json::from_str(&body)
-                    .context("Could not read the native conversation catalog")?,
-                None => {
-                    if db::document_revision(&self.root, CATALOG)?.is_some() {
-                        return Err(anyhow::anyhow!("Conversation does not exist in this library"));
-                    }
-                    let legacy = self.root.join("library.json");
-                    let mut catalog: Catalog = match File::open(&legacy) {
-                        Ok(file) => serde_json::from_reader(file)
-                            .context("Could not read the native conversation catalog")?,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            Catalog::default()
-                        }
-                        Err(error) => {
-                            return Err(error)
-                                .context("Could not open the native conversation catalog");
-                        }
-                    };
-                    migrate_project_folders(&mut catalog);
-                    validate_catalog(&catalog)?;
-                    catalog
-                        .sessions
-                        .into_iter()
-                        .find(|record| record.id == id)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("Conversation does not exist in this library")
-                        })?
-                }
-            };
-            self.checked_directory(id)?;
-            Ok(self.summary(&record))
-        })
+        self.with_session_record(id, false, |session, _| Ok(self.summary(session)))
     }
 
     pub fn session_dir(&self, id: &str) -> Result<PathBuf> {
-        self.with_catalog(false, |catalog| {
-            find_session(catalog, id)?;
-            self.checked_directory(id)
-        })
+        self.with_session_record(id, false, |_, directory| Ok(directory.to_path_buf()))
     }
 
     pub fn workspace_for_session(&self, id: &str) -> Result<Option<PathBuf>> {
-        self.with_catalog(false, |catalog| {
-            let session = find_session(catalog, id)?;
-            session
-                .project_id
-                .as_deref()
-                .map(|id| ensure_project(catalog, id).map(|project| project.path.clone()))
-                .transpose()
+        self.holding_catalog(|| {
+            let Some(db_handle) = self.catalog_database()? else {
+                return self.locked_catalog(false, |catalog| {
+                    let session = find_session(catalog, id)?;
+                    session
+                        .project_id
+                        .as_deref()
+                        .map(|id| ensure_project(catalog, id).map(|project| project.path.clone()))
+                        .transpose()
+                });
+            };
+            let (session, _) = self.one_session(&db_handle, id)?;
+            let Some(project_id) = session.project_id.as_deref() else { return Ok(None) };
+            Ok(Some(self.one_project(&db_handle, project_id)?.path))
         })
+    }
+
+    /// Apply `f` to one session record taken straight from the database catalog, checking
+    /// only its own folder instead of decoding, validating and checking every other chat.
+    /// A profile whose catalog is still `library.json` (or has none) uses the full path.
+    fn with_session_record<T>(
+        &self,
+        id: &str,
+        save: bool,
+        f: impl FnOnce(&mut SessionRecord, &Path) -> Result<T>,
+    ) -> Result<T> {
+        self.holding_catalog(|| {
+            let Some(mut db_handle) = self.catalog_database()? else {
+                return self.locked_catalog(save, |catalog| {
+                    let session = find_session_mut(catalog, id)?;
+                    let directory = self.checked_directory(&session.id)?;
+                    f(session, &directory)
+                });
+            };
+            let (mut session, directory) = self.one_session(&db_handle, id)?;
+            let result = f(&mut session, &directory)?;
+            if save {
+                let body = serde_json::to_string(&session)?;
+                #[cfg(test)]
+                catalog_probe::bump(&catalog_probe::ROWS_SAVED);
+                db::rewrite_record(&mut db_handle, CATALOG, "session", id, &body)?;
+            }
+            Ok(result)
+        })
+    }
+
+    /// Open the profile's database for one catalog access, never decoding the whole catalog.
+    fn catalog_database(&self) -> Result<Option<Connection>> {
+        #[derive(Deserialize)]
+        struct Header {
+            version: u32,
+        }
+
+        #[cfg(test)]
+        catalog_probe::bump(&catalog_probe::DB_OPENS);
+        let db = db::open(&self.root)?;
+        let Some(body) = db::document_body(&db, CATALOG)? else { return Ok(None) };
+        let header: Header = serde_json::from_str(&body).context("Could not read the native conversation catalog")?;
+        validate_version(header.version)?;
+        Ok(Some(db))
+    }
+
+    /// One session record and its folder, read without decoding the rest of the catalog.
+    fn one_session(&self, db_handle: &Connection, id: &str) -> Result<(SessionRecord, PathBuf)> {
+        #[cfg(test)]
+        catalog_probe::bump(&catalog_probe::RECORD_LOADS);
+        let Some(body) = db::read_record(db_handle, CATALOG, "session", id)? else {
+            return Err(anyhow::anyhow!("Conversation does not exist in this library"));
+        };
+        let record: SessionRecord = serde_json::from_str(&body)
+            .context("Could not read the native conversation catalog")?;
+        ensure!(record.id == id, "Conversation does not exist in this library");
+        match self.checked_directory(&record.id) {
+            Ok(directory) => Ok((record, directory)),
+            Err(_) => Err(anyhow::anyhow!("This conversation's folder is missing or damaged")),
+        }
+    }
+
+    /// One workspace record, read without decoding the rest of the catalog.
+    fn one_project(&self, db_handle: &Connection, id: &str) -> Result<Project> {
+        #[cfg(test)]
+        catalog_probe::bump(&catalog_probe::RECORD_LOADS);
+        let Some(body) = db::read_record(db_handle, CATALOG, "project", id)? else {
+            return Err(anyhow::anyhow!("Workspace does not exist in this library"));
+        };
+        let mut project: Project = serde_json::from_str(&body)
+            .context("Could not read the native conversation catalog")?;
+        ensure!(project.id == id, "Workspace does not exist in this library");
+        project.path = project.primary_path();
+        validate_projects(std::slice::from_ref(&project))?;
+        Ok(project)
     }
 
     pub fn active_session(&self) -> Result<Option<SessionSummary>> {
@@ -975,6 +1012,8 @@ impl Library {
     }
 
     fn checked_directory(&self, id: &str) -> Result<PathBuf> {
+        #[cfg(test)]
+        catalog_probe::bump(&catalog_probe::DIRECTORY_CHECKS);
         ensure!(safe_id(id), "Invalid native conversation identifier");
         let directory = self.root.join("sessions").join(id);
         ensure!(
@@ -1151,14 +1190,14 @@ fn migrate_project_folders(catalog: &mut Catalog) {
     }
 }
 
-fn validate_catalog(catalog: &Catalog) -> Result<()> {
-    ensure!(
-        catalog.version == 1,
-        "Unsupported native catalog format {}",
-        catalog.version
-    );
+fn validate_version(version: u32) -> Result<()> {
+    ensure!(version == 1, "Unsupported native catalog format {version}");
+    Ok(())
+}
+
+fn validate_projects(projects: &[Project]) -> Result<()> {
     let mut ids = HashSet::new();
-    for project in &catalog.projects {
+    for project in projects {
         ensure!(
             safe_id(&project.id) && ids.insert(&project.id),
             "Invalid or duplicate workspace identifier in catalog"
@@ -1183,6 +1222,12 @@ fn validate_catalog(catalog: &Catalog) -> Result<()> {
             "A project catalog entry may have at most one primary folder"
         );
     }
+    Ok(())
+}
+
+fn validate_catalog(catalog: &Catalog) -> Result<()> {
+    validate_version(catalog.version)?;
+    validate_projects(&catalog.projects)?;
     let mut roots = HashSet::new();
     for repo in &catalog.discovered_repos {
         ensure!(
@@ -1190,7 +1235,7 @@ fn validate_catalog(catalog: &Catalog) -> Result<()> {
             "Discovered repo roots in the catalog must be absolute and unique"
         );
     }
-    ids.clear();
+    let mut ids = HashSet::new();
     for session in &catalog.sessions {
         ensure!(
             safe_id(&session.id) && ids.insert(&session.id),
@@ -1363,6 +1408,27 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+/// Test-only counters for the catalog path a follow-up turn takes.
+#[cfg(test)]
+pub(crate) mod catalog_probe {
+    use std::cell::Cell;
+    thread_local! {
+        pub(crate) static RECORD_LOADS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static DIRECTORY_CHECKS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static DB_OPENS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static ROWS_SAVED: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(crate) fn bump(counter: &'static std::thread::LocalKey<Cell<usize>>) {
+        counter.with(|value| value.set(value.get() + 1));
+    }
+    pub(crate) fn reset() {
+        RECORD_LOADS.with(|c| c.set(0));
+        DIRECTORY_CHECKS.with(|c| c.set(0));
+        DB_OPENS.with(|c| c.set(0));
+        ROWS_SAVED.with(|c| c.set(0));
+    }
 }
 
 #[cfg(test)]

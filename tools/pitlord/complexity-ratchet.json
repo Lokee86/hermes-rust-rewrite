@@ -88,7 +88,7 @@
     "crates/gateway/src/lib.rs#dispatch": 263,
     "crates/gateway/src/lib.rs#handle_event": 28,
     "crates/gateway/src/lib.rs#interrupt": 27,
-    "crates/gateway/src/lib.rs#open_session_locked": 41,
+    "crates/gateway/src/lib.rs#open_session_locked": 40,
     "crates/gateway/src/lib.rs#respond": 26,
     "crates/gateway/src/lib.rs#resume": 28,
     "crates/gateway/src/lib.rs#run_turn": 90,

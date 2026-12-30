@@ -673,7 +673,7 @@ impl Shared {
         let library = self.library.clone();
         let id = summary.id.clone();
         let staged = tokio::task::spawn_blocking(move || -> Result<_> {
-            let summary = library.session_current(&id)?;
+            let summary = library.session(&id)?;
             let Some(record) = read_committed(&summary)? else {
                 return Ok(None);
             };
@@ -725,7 +725,7 @@ impl Shared {
             let library = self.library.clone();
             let id = summary.id.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
-                library.session_current(&id)?;
+                library.session(&id)?;
                 let mut view = lock(&session.view);
                 let mut next = view.authority.clone();
                 install_source_update(&mut next, outcome)?;
@@ -741,7 +741,7 @@ impl Shared {
             let id = summary.id.clone();
             let directory = summary.directory.clone();
             let Ok((writer, _)) = (|| {
-                library.session_current(&id)?;
+                library.session(&id)?;
                 ConversationWriter::open(&directory)
             })() else {
                 return;

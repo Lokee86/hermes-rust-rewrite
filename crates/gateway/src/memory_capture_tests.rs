@@ -267,6 +267,7 @@ async fn settled_memory_pass_reads_catalog_once_for_unbound_sessions() {
 async fn newly_eligible_chat_progresses_and_records_one_receipt() {
     let (base_url, server) = start_loopback_memory_provider().await;
     let directory = tempfile::tempdir().unwrap();
+    write_unbound_profile(directory.path(), 20);
     let gateway = start_memory_test_gateway(directory.path(), &base_url).await;
     let shared = &gateway.shared;
     let store = TestMemoryStore::new(false);
@@ -321,6 +322,7 @@ async fn newly_eligible_chat_progresses_and_records_one_receipt() {
 async fn removed_chat_is_rechecked_before_staging() {
     let (base_url, server) = start_loopback_memory_provider().await;
     let directory = tempfile::tempdir().unwrap();
+    write_unbound_profile(directory.path(), 20);
     let gateway = start_memory_test_gateway(directory.path(), &base_url).await;
     let shared = &gateway.shared;
     let store = TestMemoryStore::new(true);
@@ -334,8 +336,9 @@ async fn removed_chat_is_rechecked_before_staging() {
     let library = Library::open(directory.path()).unwrap();
     library.set_archived(&sid, true).unwrap();
     library.delete_archived(&sid).unwrap();
-    assert!(library.session_current(&sid).is_err());
+    assert!(library.session(&sid).is_err());
 
+    assert!(library.pending_memory_deletions().unwrap().contains(&sid));
     let restarted = start_memory_test_gateway(directory.path(), &base_url).await;
     let store = TestMemoryStore::new(true);
     install_test_memory(&restarted.shared, &store);
@@ -345,6 +348,11 @@ async fn removed_chat_is_rechecked_before_staging() {
     restarted.shared.memory_capture_pass().await;
     assert_eq!(store.terminated.lock().unwrap().as_slice(), [sid.as_str()]);
     assert!(restarted.shared.library.pending_memory_deletions().unwrap().is_empty());
+    let profile = restarted.shared.library.root();
+    mercury_library::reset_catalog_read_count(profile);
+    restarted.shared.memory_capture_pass().await;
+    assert_eq!(mercury_library::catalog_read_count(profile), 1);
+    assert_eq!(store.terminated.lock().unwrap().len(), 1);
     restarted.shutdown().await.unwrap();
     server.abort();
 }

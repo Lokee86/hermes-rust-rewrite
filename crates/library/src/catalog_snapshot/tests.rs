@@ -205,14 +205,14 @@ fn current_session_lookup_validates_one_chat_without_a_catalog_scan() {
     let missing = lib.create_session(None, Some("Missing")).unwrap();
     fs::remove_dir_all(&missing.directory).unwrap();
     reset_catalog_read_count(lib.root());
-    assert_eq!(lib.session_current(&keep.id).unwrap().title, "Keep");
+    assert_eq!(lib.session(&keep.id).unwrap().title, "Keep");
     assert_eq!(
         catalog_read_count(lib.root()),
         0,
         "single lookup must not scan the catalog"
     );
-    assert!(lib.session_current(&missing.id).is_err());
-    assert!(lib.session_current("no-such-chat").is_err());
+    assert!(lib.session(&missing.id).is_err());
+    assert!(lib.session("no-such-chat").is_err());
     let snapshot = lib.catalog_snapshot().unwrap();
     assert!(snapshot.session(&missing.id).is_none());
     assert_eq!(snapshot.authority_sessions().len(), 2);

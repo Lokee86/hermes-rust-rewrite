@@ -47,6 +47,12 @@ row, so a reply writes its own rows rather than the whole chat, and a chat's tra
 state are saved in one transaction. The database uses WAL, full syncing, and overwrites what is
 deleted. It is readable only by the user's account.
 
+A follow-up turn's chat lookup, folder lookup, workspace lookup and activity update read or rewrite
+only that chat's own catalog record and check only its own folder. They do not decode, validate or
+check every other chat. A profile whose catalog is still `library.json` uses the full catalog path.
+An update advances the catalog revision and keeps record positions, pins, archives and unavailable
+chats untouched, so another window still sees its concurrent moves and a restart sees the same list.
+
 In **Settings → Backup**, choose **Measure** under **Local chat storage**. The desktop runs [`Library::storage_usage`](src/storage.rs) on a background thread. File counts and logical sizes include the database and journals, chat attachments, usage ledgers, other session files (including governed-memory receipts), locally stored gateway views, profile uploads and session-scoped uploads. Database totals also cover routines. Hard links count once per name. Workspaces, other profiles and files on remote machines are outside the scan.
 
 The report is read-only. It counts regular `web-` files strictly older than seven days as a subset of staged uploads, using the gateway's cleanup rule. The gateway checks those files on the next web upload. The scanner marks a total as partial if it skips links or inaccessible entries, or if a tree exceeds 24 directory levels or the shared 100,000-entry budget.
@@ -121,7 +127,7 @@ for ordered results, `session` for a specific ID, `authority_sessions` for every
 validated chat and `pending_memory_deletions`/`memory_deletion_source` for the
 memory deletion journal. A new refresh takes a new snapshot so another window's
 changes become visible. Writes and recovery still go through the live library.
-`Library::session_current(id)` revalidates one chat's current catalog record and
+`Library::session(id)` revalidates one chat's current catalog record and
 directory without scanning every other chat; use it before acting on a snapshot
 summary that may be stale.
 
