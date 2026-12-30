@@ -144,6 +144,17 @@ fn an_unreadable_store_fails_and_repairs_with_a_fresh_validation() {
 }
 
 #[test]
+fn only_a_missing_wal_counts_as_absent() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mercury.db-wal");
+    assert_eq!(wal_stamp(&path).unwrap(), None);
+    fs::write(&path, b"wal").unwrap();
+    assert_eq!(wal_stamp(&path).unwrap().unwrap().0, 3);
+    let error = wal_stamp(Path::new("invalid\0wal")).unwrap_err();
+    assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
 fn a_wal_edit_without_a_revision_bump_invalidates_readiness() {
     let temp = tempfile::tempdir().unwrap();
     let library = seeded(temp.path(), 1);

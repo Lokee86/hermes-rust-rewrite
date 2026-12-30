@@ -42,18 +42,21 @@ impl Library {
         ensure!(sessions.file_type().is_dir(), "The library sessions directory is missing or damaged");
         // External SQLite writes can change a record without advancing our revision.
         // While a connection remains open, the only new bytes may be in the WAL.
-        let wal = match fs::symlink_metadata(self.root.join("mercury.db-wal")) {
-            Ok(file) => Some((file.len(), file.modified()?)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
         Ok(StorageMark {
             root: self.root.clone(),
             revision,
             database_modified: fs::metadata(self.root.join(db::FILE))?.modified()?,
-            wal,
+            wal: wal_stamp(&self.root.join("mercury.db-wal"))?,
             sessions_modified: sessions.modified()?,
         })
+    }
+}
+
+fn wal_stamp(path: &Path) -> Result<Option<(u64, std::time::SystemTime)>> {
+    match fs::symlink_metadata(path) {
+        Ok(file) => Ok(Some((file.len(), file.modified()?))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
