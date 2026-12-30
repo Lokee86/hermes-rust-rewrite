@@ -177,7 +177,7 @@ fn startup_queries_share_one_catalog_read_for_a_large_profile() {
         Ok(())
     })
     .unwrap();
-    CATALOG_READS.set(0);
+    reset_catalog_read_count(lib.root());
     let view = lib.catalog_snapshot().unwrap();
     let mut scoped = SessionQuery {
         hide_empty: true,
@@ -193,7 +193,56 @@ fn startup_queries_share_one_catalog_read_for_a_large_profile() {
     assert_eq!(view.list_sessions(&scoped).unwrap().len(), 256);
     scoped.archive = ArchiveFilter::Archived;
     assert_eq!(view.list_sessions(&scoped).unwrap().len(), 64);
-    assert_eq!(CATALOG_READS.replace(0), 1, "startup reopened the catalog");
+    assert_eq!(catalog_read_count(lib.root()), 1, "startup reopened the catalog");
+}
+
+#[test]
+fn current_session_lookup_validates_one_chat_without_a_catalog_scan() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = Library::open(root.path()).unwrap();
+    let keep = lib.create_session(None, Some("Keep")).unwrap();
+    let other = lib.create_session(None, Some("Other")).unwrap();
+    let missing = lib.create_session(None, Some("Missing")).unwrap();
+    fs::remove_dir_all(&missing.directory).unwrap();
+    reset_catalog_read_count(lib.root());
+    assert_eq!(lib.session(&keep.id).unwrap().title, "Keep");
+    assert_eq!(
+        catalog_read_count(lib.root()),
+        0,
+        "single lookup must not scan the catalog"
+    );
+    assert!(lib.session(&missing.id).is_err());
+    assert!(lib.session("no-such-chat").is_err());
+    let snapshot = lib.catalog_snapshot().unwrap();
+    assert!(snapshot.session(&missing.id).is_none());
+    assert_eq!(snapshot.authority_sessions().len(), 2);
+    assert!(snapshot.session(&other.id).is_some());
+    assert_eq!(catalog_read_count(lib.root()), 1);
+}
+
+#[test]
+fn snapshot_carries_pending_memory_deletion_and_its_roster_source() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = Library::open(root.path()).unwrap();
+    let bot = lib.create_bot("Ada", "", "", "").unwrap();
+    let chat = lib.bot_chat(&bot.name).unwrap();
+    fs::write(
+        chat.directory.join("gateway.json"),
+        r#"{"memory_binding":{"profile_id":"p","principal_id":"o","project_id":null,"rel_id":"r","phy_id":"y"}}"#,
+    )
+    .unwrap();
+    lib.set_archived(&chat.id, true).unwrap();
+    lib.delete_archived(&chat.id).unwrap();
+    let snapshot = lib.catalog_snapshot().unwrap();
+    assert!(snapshot.pending_memory_deletions().contains(&chat.id));
+    assert!(matches!(
+        snapshot.memory_deletion_source(&chat.id).roster,
+        Some(RosterAudience::Bot { .. })
+    ));
+    assert_eq!(
+        snapshot.memory_deletion_source("missing").roster,
+        None
+    );
 }
 
 #[test]

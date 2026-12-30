@@ -79,12 +79,12 @@ impl NativeSlot {
     }
 
     fn slot_for_summary(self: &Arc<Self>, summary: &SessionSummary) -> Result<Option<Arc<Self>>> {
-        // An ordinary chat's summary already carries what the catalog read would
-        // return, so selecting its profile slot takes no catalog lock.
-        if summary.bot.is_none() && summary.roster_audience.is_none() {
-            return Ok(Some(self.clone()));
-        }
-        self.slot_for_audience(self.library.roster_audience(&summary.id)?.as_ref())
+        let audience = if summary.bot.is_none() {
+            summary.roster_audience.clone()
+        } else {
+            self.library.active_roster_audience(summary)?
+        };
+        self.slot_for_audience(audience.as_ref())
     }
 
     pub(super) fn slot_for_audience(self: &Arc<Self>, audience: Option<&mercury_library::RosterAudience>) -> Result<Option<Arc<Self>>> {
@@ -178,10 +178,18 @@ impl NativeSlot {
 
     /// Refresh assignments once outstanding tool queries release their store.
     pub(super) fn refresh_projects(&self, sync_inactive: bool) -> Result<bool> {
+        self.refresh_projects_from(sync_inactive, || self.library.projects())
+    }
+
+    pub(super) fn refresh_projects_from(
+        &self,
+        sync_inactive: bool,
+        projects: impl FnOnce() -> Result<Vec<mercury_library::Project>>,
+    ) -> Result<bool> {
         let mut mounted = lock(&self.mounted);
         self.open_selected(&mut mounted, sync_inactive)?;
         if let Some(store) = mounted.as_ref()
-            && store.projects_changed(&self.library.projects()?)
+            && store.projects_changed(&projects()?)
         {
             if Arc::strong_count(store) > 1 {
                 return Ok(false);
@@ -339,14 +347,14 @@ impl Shared {
     }
 
     pub(super) fn native_slot_for(&self, summary: &SessionSummary) -> Result<Option<Arc<NativeSlot>>> {
-        if !stock_plugins::has_memory_plugin() || self.requires_governed_memory()? {
+        if self.memory.plugin().is_none() || self.requires_governed_memory()? {
             return Ok(None);
         }
         self.memory.slot_for_summary(summary)
     }
 
     pub(super) async fn selected_memory_for(&self, summary: &SessionSummary) -> Selected {
-        if !stock_plugins::has_memory_plugin() || self.requires_governed_memory().unwrap_or(true) {
+        if self.memory.plugin().is_none() || self.requires_governed_memory().unwrap_or(true) {
             return Selected::default();
         }
         let summary = summary.clone();
@@ -377,7 +385,7 @@ impl Shared {
     }
 
     pub(super) async fn refresh_memory(&self) -> Result<Selected> {
-        if !stock_plugins::has_memory_plugin() || self.requires_governed_memory()? {
+        if self.memory.plugin().is_none() || self.requires_governed_memory()? {
             return Ok(Selected::default());
         }
         let slot = self.memory.clone();

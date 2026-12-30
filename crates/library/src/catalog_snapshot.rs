@@ -48,6 +48,28 @@ impl CatalogSnapshot {
         Some(self.library.summary(record))
     }
 
+    /// Every validated catalog chat, including archived, hidden and roster chats.
+    pub fn authority_sessions(&self) -> Vec<SessionSummary> {
+        self.catalog
+            .sessions
+            .iter()
+            .map(|record| self.library.summary(record))
+            .collect()
+    }
+
+    /// Chat removals whose memory fence has not been acknowledged yet.
+    pub fn pending_memory_deletions(&self) -> &[String] {
+        &self.catalog.pending_memory_deletions
+    }
+
+    pub fn memory_deletion_source(&self, id: &str) -> MemoryDeletionSource {
+        self.catalog
+            .memory_deletion_sources
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn active_session(&self) -> Option<SessionSummary> {
         self.session(self.catalog.active_session.as_deref()?)
     }
@@ -97,11 +119,6 @@ impl CatalogSnapshot {
         });
         Ok(sessions)
     }
-}
-
-#[cfg(test)]
-std::thread_local! {
-    pub(super) static CATALOG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-support"))]

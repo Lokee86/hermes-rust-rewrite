@@ -123,9 +123,13 @@ Version-one catalogs written before these fields existed upgrade additively.
 `Library::catalog_snapshot()` reads and validates the catalog once for related
 views. A snapshot owns its metadata and releases the catalog lock before
 filtering or sorting. Use `has_sessions` for an existence check, `list_sessions`
-for ordered results and `session` for a specific ID. A new refresh takes a new
-snapshot so another window's changes become visible. Writes and recovery still
-go through the live library.
+for ordered results, `session` for a specific ID, `authority_sessions` for every
+validated chat and `pending_memory_deletions`/`memory_deletion_source` for the
+memory deletion journal. A new refresh takes a new snapshot so another window's
+changes become visible. Writes and recovery still go through the live library.
+`Library::session(id)` revalidates one chat's current catalog record and
+directory without scanning every other chat; use it before acting on a snapshot
+summary that may be stale.
 
 Run `cargo test --locked -p mercury-library --lib catalog_snapshot::tests`
 for selection, filter and missing-folder checks. To compare six separate
@@ -134,9 +138,16 @@ reads with one snapshot over 1,000 local conversation folders, run
 The measurement covers catalog I/O, validation and projection. It excludes
 gateway startup and window rendering.
 
-The `test-support` feature exposes `catalog_read_count(root)` and
-`reset_catalog_read_count(root)` for tests that count full catalog reads per
-profile, including calls made on blocking worker threads.
+`Library::probe_storage(&mut validated)` is the bounded store check used by periodic
+readiness samples. It reads the catalog revision, opens the catalog lock file for
+read and write access and checks the sessions directory, database and write-ahead log metadata. It
+loads and validates the catalog (including its chat directory checks) only when
+that mark changes or `validated` is empty. A failed check clears the mark so the
+next sample validates again. External writers must advance the catalog revision.
+Metadata alone cannot detect every change on coarse timestamp filesystems. Run
+`cargo test --locked -p mercury-library --lib storage_probe::tests`, and
+`cargo test --locked -p mercury-library --lib measure_readiness_store_probe -- --ignored --nocapture`
+to print catalog reads, directory checks, lock time and latency at 1, 100 and 500 chats.
 
 An original one-conversation Rust `conversation.json` at the library root is
 copied into the catalog once. Its source file is retained unchanged.

@@ -1440,7 +1440,7 @@ fn a_follow_up_turn_reads_only_its_own_catalog_record() {
     let directory = fs::canonicalize(&root).unwrap().join("sessions").join(&target.id);
     let counts = || {
         (
-            catalog_snapshot::CATALOG_READS.get(),
+            catalog_read_count(library.root()),
             catalog_probe::RECORD_LOADS.with(|c| c.get()),
             catalog_probe::DIRECTORY_CHECKS.with(|c| c.get()),
             catalog_probe::DB_OPENS.with(|c| c.get()),
@@ -1448,7 +1448,7 @@ fn a_follow_up_turn_reads_only_its_own_catalog_record() {
         )
     };
     let reset = || {
-        catalog_snapshot::CATALOG_READS.set(0);
+        reset_catalog_read_count(library.root());
         catalog_probe::reset();
     };
     reset();
@@ -1577,12 +1577,12 @@ fn a_session_access_reads_the_catalog_file_until_it_is_migrated() {
     let file = temporary.path().join("library.json");
     atomic_json(&file, &catalog).unwrap();
     let reset = || {
-        catalog_snapshot::CATALOG_READS.set(0);
+        reset_catalog_read_count(library.root());
         catalog_probe::reset();
     };
     reset();
     assert_eq!(library.session(&chat.id).unwrap().title, "Legacy");
-    assert_eq!(catalog_snapshot::CATALOG_READS.get(), 1, "the catalog file uses the full path");
+    assert_eq!(catalog_read_count(library.root()), 1, "the catalog file uses the full path");
     assert_eq!(catalog_probe::RECORD_LOADS.with(|c| c.get()), 0);
     let missing = library.session("chat-missing").unwrap_err().to_string();
     assert!(missing.contains("Conversation does not exist in this library"), "{missing}");
@@ -1591,16 +1591,16 @@ fn a_session_access_reads_the_catalog_file_until_it_is_migrated() {
         library.session_dir(&chat.id).unwrap(),
         fs::canonicalize(temporary.path()).unwrap().join("sessions").join(&chat.id)
     );
-    assert_eq!(catalog_snapshot::CATALOG_READS.get(), 1);
+    assert_eq!(catalog_read_count(library.root()), 1);
     reset();
     assert_eq!(library.workspace_for_session(&chat.id).unwrap(), Some(fs::canonicalize(&workspace).unwrap()));
-    assert_eq!(catalog_snapshot::CATALOG_READS.get(), 1);
+    assert_eq!(catalog_read_count(library.root()), 1);
     // An activity update on the legacy catalog saves it into the database.
     library.touch_session(&chat.id).unwrap();
     assert!(!file.exists());
     reset();
     assert!(library.session(&chat.id).unwrap().last_active.is_some());
-    assert_eq!(catalog_snapshot::CATALOG_READS.get(), 0, "the saved catalog uses the single-record path");
+    assert_eq!(catalog_read_count(library.root()), 0, "the saved catalog uses the single-record path");
     assert_eq!(catalog_probe::RECORD_LOADS.with(|c| c.get()), 1);
 }
 
