@@ -37,6 +37,26 @@ fn verified_portal_url(raw: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
+/// `auth.json` maps the retired production address to the default Portal when it loads.
+const RETIRED_PORTAL_HOST: &str = "api.nousresearch.com";
+
+fn cli_portal_url(raw: &str) -> Result<reqwest::Url> {
+    let trimmed = raw.trim();
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{}", trimmed.strip_prefix("//").unwrap_or(trimmed))
+    };
+    let url = reqwest::Url::parse(&candidate)?;
+    if matches!(url.scheme(), "http" | "https")
+        && url.host_str() == Some(RETIRED_PORTAL_HOST)
+        && url.username().is_empty() && url.password().is_none() && url.port().is_none()
+    {
+        return verified_portal_url(PORTAL);
+    }
+    verified_portal_url(raw)
+}
+
 fn inference_url(value: &str) -> Result<&str> {
     let value = value.trim_end_matches('/');
     ensure!([INFERENCE, WELCOME].contains(&value), "Unrecognized Nous inference endpoint");
@@ -79,7 +99,7 @@ fn cli_session() -> Option<Tokens> {
     let home = std::env::var_os("HERMES_HOME").map(PathBuf::from).or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".hermes")))?;
     let store: Value = serde_json::from_reader(File::open(home.join("auth.json")).ok()?).ok()?;
     let state = store.pointer("/providers/nous")?;
-    if state.get("portal_base_url").is_some_and(|value| value.as_str().is_none_or(|url| verified_portal_url(url).is_err())) { return None; }
+    if state.get("portal_base_url").is_some_and(|value| value.as_str().is_none_or(|url| cli_portal_url(url).is_err())) { return None; }
     // Only borrow a currently valid access token. The CLI retains ownership of its rotating refresh token.
     let token = Tokens { access_token:state["access_token"].as_str()?.into(), refresh_token:None, grant:None,
         inference_base_url:inference_url(state["inference_base_url"].as_str()?).ok()?.into(),
@@ -489,6 +509,20 @@ mod tests {
     }
 
     #[test]
+    fn retired_production_portal_addresses_are_the_default_portal() {
+        for retired in ["https://api.nousresearch.com", "api.nousresearch.com", "//api.nousresearch.com", " http://api.nousresearch.com "] {
+            assert_eq!(cli_portal_url(retired).unwrap().origin().ascii_serialization(), PORTAL, "{retired}");
+        }
+        for rejected in [
+            "https://api.nousresearch.com.evil.example", "https://portal.example.net", "",
+            "ftp://api.nousresearch.com", "https://user:pass@api.nousresearch.com",
+            "https://api.nousresearch.com:9443", "api.nousresearch.com:9443",
+        ] {
+            assert!(cli_portal_url(rejected).is_err(), "{rejected} must be refused");
+        }
+    }
+
+    #[test]
     fn redacted_request_error_strips_bearer_and_explicit_secrets() {
         let error = crate::privacy::redacted_request_error(
             "Could not refresh the Portal session",
@@ -801,10 +835,17 @@ mod tests {
             assert_eq!(error.to_string(), "Could not read the desktop Portal session");
 
             let expiry = Utc::now() + chrono::Duration::hours(1);
-            let cli = json!({"providers":{"nous":{
+            let mut cli = json!({"providers":{"nous":{
                 "access_token":"cli-fixture", "refresh_token":"cli-only", "scope":SCOPE,
-                "inference_base_url":WELCOME, "expires_at":expiry.to_rfc3339()
+                "inference_base_url":WELCOME, "expires_at":expiry.to_rfc3339(),
+                "portal_base_url":"https://api.nousresearch.com"
             }}});
+            std::fs::write(path.with_file_name("auth.json"), cli.to_string()).unwrap();
+            assert!(cli_session().is_some(), "the retired production address is the default Portal");
+            cli["providers"]["nous"]["portal_base_url"] = json!("https://portal.example.net");
+            std::fs::write(path.with_file_name("auth.json"), cli.to_string()).unwrap();
+            assert!(cli_session().is_none(), "another Portal is never borrowed");
+            cli["providers"]["nous"].as_object_mut().unwrap().remove("portal_base_url");
             std::fs::write(path.with_file_name("auth.json"), cli.to_string()).unwrap();
             let borrowed = cli_session().unwrap();
             assert_eq!(borrowed.access_token, "cli-fixture");
