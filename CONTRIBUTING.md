@@ -22,6 +22,27 @@ cargo test --locked -p mercury-library
 
 Looking for a first change? Issues labeled [good first issue](https://github.com/itsflownium/mercury-hermes-rust-rewrite/labels/good%20first%20issue) are small and self-contained.
 
+## Choose work from the roadmap
+
+Start with the [release roadmap](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1051). A versioned [milestone](https://github.com/itsflownium/mercury-hermes-rust-rewrite/milestones) lists what a release needs. Milestones named for outcomes such as migration or deployment can span releases. Individual fixes and optional integrations can ship independently once their prerequisites and acceptance checks pass.
+
+Priority describes the impact on users today. Use the affected workflow and a reproduction to explain a proposed change in priority.
+
+| Label | When to use it |
+| --- | --- |
+| P0 | A blocker for the first cutover or a risk to production isolation, data integrity or safe rollback. |
+| P1 | A required client, public API, stock transport or everyday agent workflow is missing or regressed. |
+| P2 | An additional integration, supported extension or secondary workflow has a concrete use case. |
+| P3 | Nonblocking polish, convenience or routine catalog work. |
+
+Trackers and verification checklists can have no priority label. For example, the [upgrade rehearsal](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1077) is required for its release. A defect it exposes gets its own priority.
+
+Before starting, check [issues](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues) and [pull requests](https://github.com/itsflownium/mercury-hermes-rust-rewrite/pulls) for the same behavior. Read the issue's dependencies, claims and linked work. Coordinate with the current owner if work overlaps. Pick one outstanding acceptance check and describe what you plan to cover.
+
+Use `Fixes #123` only when merging the PR completes the entire issue. Use `Refs #123` for a tracker or partial fix and list the remaining checks. Link the tests and describe any checks you could not run.
+
+For a [support claim](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1054), distinguish source inspection, fixture tests, installed packages and live use. Record the version, platform, client or role, outcome and recovery result. Include the artifact digest for a package and redact private data. A staged update and an [upgrade in real use](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1078) need separate evidence.
+
 ## Find the code for your change
 
 Use the [maintainer map](docs/maintainer-map.md) to go from a change to the owning code and its tests. [How a chat runs](docs/architecture.md) follows a prompt through the desktop, gateway, engine, and storage.
