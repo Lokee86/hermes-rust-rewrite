@@ -10,6 +10,72 @@ Identify the process, account settings and profile files relevant to a local cha
 
 Run the app using [the platform instructions](../README.md#build-from-source). The desktop selects a profile and discovers or starts its local gateway. Use [the gateway guide](../crates/gateway/README.md#run) for a headless owner and [connection instructions](../crates/gateway/README.md#connect) for client authentication. Start a test owner with a disposable data directory when trying changes.
 
+## Check a packaged service role
+
+The macOS arm64 app executable can run the local gateway role directly. The
+[package check](../scripts/smoke-service.py) below exercises that role without opening a desktop window or
+registering a service. It uses Python 3 and the macOS `otool` utility as test
+harness dependencies; the child process receives a private home, profile and
+temporary directory, a system-only `PATH`, and a local unused provider endpoint.
+It submits no model turn, tool, messaging action or speech request.
+
+```sh
+python3 scripts/smoke-service.py /absolute/path/to/Mercury.app/Contents/MacOS/mercury \
+  --report /absolute/path/to/new-service-report.json
+```
+
+Use an unpacked package whose digest and platform signature you have verified.
+The report must be a new file. It is created with owner-only permissions and
+records the executable version, SHA-256, OS/CPU, linked libraries and each check.
+The check uses a short private directory under `/tmp` and deletes it after
+teardown. It never reads the current home or profile, inherits account settings,
+or invokes `launchctl`, `systemctl`, an installer or a compiler.
+
+The check renders and parses the package's launchd definition, then runs its
+exact argument vector in a detached process. It checks readiness against that
+PID, reconnects from another client process, refuses a duplicate owner, drains,
+starts a replacement on the same profile and checks the local token, and verifies SIGTERM
+teardown. The harness controls these processes; it does not prove launchd itself
+will relaunch them. Nonzero exit means a command or assertion failed. The JSON
+report names the last stage and completed checks. All test owners are stopped
+before cleanup, including after failure.
+
+| Package and host | Evidence | Support boundary |
+| --- | --- | --- |
+| `v0.5.0`, macOS arm64 app executable | Fails while rendering the definition: `Unknown option: service. Use --help`. No lifecycle checks run. Executable SHA-256: `b4425a13b6f04859be81a89fb212bb8210fa98f29e93d89553faf85b7b0a25e9`. | The stable package does not expose this service helper. Do not apply the generated-definition instructions to it. |
+| `v0.5.0-main.2811`, macOS arm64 app executable | Six service-role checks passed. Executable SHA-256: `ac9ce01823a5da6aa7ff173df2afd0fe1df14147180202feb2701c22c1b5c615`. | Existing app bundle on a configured macOS host, using a short explicit private profile path. |
+| `v0.5.0-main.2860`, macOS arm64 app executable | Six service-role checks passed at the same bundle location type. Executable SHA-256: `94a9559f3c2c9960fc5749010ff289d999e9fced5a18223bc633305ca700383f`. | Same limited service-role scope; a newer main build does not establish clean-host or unattended support. |
+| macOS launchd user session | [Existing lifecycle commands](../crates/gateway/README.md#run-a-supervised-profile) generate a definition and check private readiness. | A user-session service depends on login. Clean boot, logout continuity and a system daemon remain unqualified. |
+| Linux systemd and Windows packages | Existing deployment paths remain available. | This macOS harness provides no package-level evidence for either host. |
+
+All three checks used `Mercury-macOS.zip`, the bundle-relative executable
+`Mercury.app/Contents/MacOS/mercury`, macOS 27.0.1 and arm64. The stable archive
+SHA-256 is `f5e1abe90f609ceb1fb3624f41a85e082643914664a1de7e59779abb5fd80bb3`;
+the verified `v0.5.0-main.2811` archive SHA-256 is
+`20c0fb4b730149f7c5ebb346ffd545449a7647d9c75c96927c955eed3728a08b`;
+the `v0.5.0-main.2860` archive SHA-256 is
+`9bb0b80cc6caea6a41945e968475bd882a4070019460a14eac70b6bc9d867744`.
+The stable and 2860 archive digests match their respective release metadata; the executable
+digests above identify the extracted binaries used by the check. The comparison
+isolates a missing stable command from the passing main-build service role.
+None of these results qualifies a dedicated headless distribution.
+
+The app executable links macOS frameworks including AppKit, WebKit and Metal;
+keep the full library list from the report. The check does not establish that
+these dependencies are available without a graphical session or on a clean
+machine. It does not install or test the terminal archives being developed in
+[the CLI distribution work](https://github.com/itsflownium/mercury-hermes-rust-rewrite/pull/991).
+Provider availability, optional runtime dependencies and first-use downloads
+require separate checks with the intended configuration.
+
+For an upgrade, stop the old owner, retain its profile and a verified backup,
+replace the package, start one owner and check its PID and readiness. Record
+history continuity, provider availability and recovery of interrupted work
+separately. Restarting the same executable in this smoke check proves profile
+release and reacquisition; it does not qualify an in-place version upgrade or
+rollback. Keep [unattended deployment](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/1055)
+open until the clean-host, login/session and upgrade evidence is available.
+
 ## Configuration and data
 
 | Surface | How to find it |
