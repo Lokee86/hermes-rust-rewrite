@@ -1423,3 +1423,255 @@ fn distinct_upstream_ids_can_repeat_a_prompt_at_the_same_instant() {
         assert!(library.import_upstream(&source, "s", None).unwrap().already_imported);
     }
 }
+
+#[test]
+fn a_follow_up_turn_reads_only_its_own_catalog_record() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("library");
+    let library = Library::open(&root).unwrap();
+    let workspace = temporary.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let project = library.add_project(&workspace).unwrap();
+    let target = library.create_session(Some(&project.id), None).unwrap();
+    send_turn(&library, &target, "hello");
+    for index in 0..99 {
+        library.create_session(None, Some(&format!("Unrelated {index}"))).unwrap();
+    }
+    let directory = fs::canonicalize(&root).unwrap().join("sessions").join(&target.id);
+    let counts = || {
+        (
+            catalog_snapshot::CATALOG_READS.get(),
+            catalog_probe::RECORD_LOADS.with(|c| c.get()),
+            catalog_probe::DIRECTORY_CHECKS.with(|c| c.get()),
+            catalog_probe::DB_OPENS.with(|c| c.get()),
+            catalog_probe::ROWS_SAVED.with(|c| c.get()),
+        )
+    };
+    let reset = || {
+        catalog_snapshot::CATALOG_READS.set(0);
+        catalog_probe::reset();
+    };
+    reset();
+    let summary = library.session(&target.id).unwrap();
+    assert_eq!(summary.title, "hello");
+    assert_eq!(summary.directory, directory);
+    assert_eq!(counts(), (0, 1, 1, 1, 0), "session lookup touched the full catalog");
+    reset();
+    assert_eq!(library.session_dir(&target.id).unwrap(), directory);
+    assert_eq!(counts(), (0, 1, 1, 1, 0), "folder lookup touched the full catalog");
+    reset();
+    assert_eq!(library.workspace_for_session(&target.id).unwrap(), Some(fs::canonicalize(&workspace).unwrap()));
+    assert_eq!(counts(), (0, 2, 1, 1, 0), "workspace lookup decoded every chat");
+    let revision = library.catalog_revision();
+    reset();
+    library.touch_session(&target.id).unwrap();
+    assert_eq!(counts(), (0, 1, 1, 1, 1), "activity update rewrote unrelated records");
+    assert_ne!(library.catalog_revision(), revision);
+    // Reads never write the catalog.
+    let revision = library.catalog_revision();
+    reset();
+    library.session(&target.id).unwrap();
+    assert_eq!(library.catalog_revision(), revision);
+    assert_eq!(counts(), (0, 1, 1, 1, 0));
+    // The update and every unrelated chat survive a restart.
+    let reopened = Library::open(&root).unwrap();
+    assert!(reopened.session(&target.id).unwrap().last_active.is_some());
+    assert_eq!(reopened.sessions(None).unwrap().len(), 100);
+}
+
+#[test]
+fn activity_updates_leave_other_chat_order_pins_archives_and_unavailable_rows_intact() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let first = library.create_session(None, Some("First")).unwrap();
+    let second = library.create_session(None, Some("Second")).unwrap();
+    let target = library.create_session(None, Some("Target")).unwrap();
+    let parked = library.create_session(None, Some("Parked")).unwrap();
+    let lost = library.create_session(None, Some("Lost")).unwrap();
+    send_turn(&library, &target, "hello");
+    library.set_pinned(&first.id, true).unwrap();
+    library.set_pinned(&second.id, true).unwrap();
+    library.move_pinned(&second.id, Some(&first.id)).unwrap();
+    library.set_archived(&parked.id, true).unwrap();
+    let moved = temporary.path().join("moved");
+    fs::rename(&lost.directory, &moved).unwrap();
+    // The chat whose folder is gone refuses its own update.
+    let error = library.touch_session(&lost.id).unwrap_err().to_string();
+    assert!(error.contains("missing or damaged"), "{error}");
+    let stored = || {
+        let mut database = db::open(temporary.path()).unwrap();
+        let document = db::read_document(&mut database, CATALOG).unwrap().unwrap();
+        Catalog::from_document(&document).unwrap()
+    };
+    let before = stored();
+    library.touch_session(&target.id).unwrap();
+    let after = stored();
+    let ids = |catalog: &Catalog| catalog.sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&after), ids(&before), "a single-chat update reordered the catalog");
+    assert_eq!(after.pinned_order, before.pinned_order);
+    assert_eq!(after.active_session, before.active_session);
+    for record in &before.sessions {
+        let current = after.sessions.iter().find(|session| session.id == record.id).unwrap();
+        if record.id == target.id {
+            assert_ne!(current.updated_at, record.updated_at, "the target was not updated");
+        } else {
+            assert_eq!(
+                serde_json::to_value(current).unwrap(),
+                serde_json::to_value(record).unwrap(),
+                "an unrelated record changed"
+            );
+        }
+    }
+    fs::rename(&moved, &lost.directory).unwrap();
+    let reopened = Library::open(temporary.path()).unwrap();
+    assert!(reopened.session(&parked.id).unwrap().archived);
+    assert_eq!(reopened.session(&lost.id).unwrap().title, "Lost");
+    let pinned: Vec<_> = reopened
+        .list_sessions(&SessionQuery { pinned: Some(true), archive: ArchiveFilter::All, ..Default::default() })
+        .unwrap()
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    assert_eq!(pinned, [second.id, first.id]);
+}
+
+#[test]
+fn a_corrupt_unrelated_record_does_not_block_a_chat_lookup_or_activity_update() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let target = library.create_session(None, None).unwrap();
+    send_turn(&library, &target, "hello");
+    let other = library.create_session(None, Some("Unrelated")).unwrap();
+    db::open(temporary.path())
+        .unwrap()
+        .execute(
+            "UPDATE records SET body = '{' WHERE document = 'catalog' AND kind = 'session' AND id = ?1",
+            [&other.id],
+        )
+        .unwrap();
+    // The hot path decodes only its own record.
+    assert_eq!(library.session(&target.id).unwrap().title, "hello");
+    assert_eq!(
+        library.session_dir(&target.id).unwrap(),
+        fs::canonicalize(temporary.path()).unwrap().join("sessions").join(&target.id)
+    );
+    assert_eq!(library.touch_session(&target.id).unwrap().title, "hello");
+    // The damaged record still fails when it is asked for, or when the whole catalog is read.
+    let error = library.session(&other.id).unwrap_err().to_string();
+    assert!(error.contains("Could not read the native conversation catalog"), "{error}");
+    assert!(library.sessions(None).is_err());
+}
+
+#[test]
+fn a_session_access_reads_the_catalog_file_until_it_is_migrated() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let workspace = temporary.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let project = library.add_project(&workspace).unwrap();
+    let chat = library.create_session(Some(&project.id), Some("Legacy")).unwrap();
+    let mut history = History::default();
+    history.turns.push(Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Legacy question".into(), model: "test".into(), entries: vec![], status: Status::Complete });
+    save_history(&chat.directory, &history);
+    let catalog = catalog_as_file(temporary.path());
+    let file = temporary.path().join("library.json");
+    atomic_json(&file, &catalog).unwrap();
+    let reset = || {
+        catalog_snapshot::CATALOG_READS.set(0);
+        catalog_probe::reset();
+    };
+    reset();
+    assert_eq!(library.session(&chat.id).unwrap().title, "Legacy");
+    assert_eq!(catalog_snapshot::CATALOG_READS.get(), 1, "the catalog file uses the full path");
+    assert_eq!(catalog_probe::RECORD_LOADS.with(|c| c.get()), 0);
+    let missing = library.session("chat-missing").unwrap_err().to_string();
+    assert!(missing.contains("Conversation does not exist in this library"), "{missing}");
+    reset();
+    assert_eq!(
+        library.session_dir(&chat.id).unwrap(),
+        fs::canonicalize(temporary.path()).unwrap().join("sessions").join(&chat.id)
+    );
+    assert_eq!(catalog_snapshot::CATALOG_READS.get(), 1);
+    reset();
+    assert_eq!(library.workspace_for_session(&chat.id).unwrap(), Some(fs::canonicalize(&workspace).unwrap()));
+    assert_eq!(catalog_snapshot::CATALOG_READS.get(), 1);
+    // An activity update on the legacy catalog saves it into the database.
+    library.touch_session(&chat.id).unwrap();
+    assert!(!file.exists());
+    reset();
+    assert!(library.session(&chat.id).unwrap().last_active.is_some());
+    assert_eq!(catalog_snapshot::CATALOG_READS.get(), 0, "the saved catalog uses the single-record path");
+    assert_eq!(catalog_probe::RECORD_LOADS.with(|c| c.get()), 1);
+}
+
+#[test]
+fn a_missing_project_or_session_reports_the_catalog_errors() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let workspace = temporary.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let project = library.add_project(&workspace).unwrap();
+    let chat = library.create_session(Some(&project.id), Some("Attached")).unwrap();
+    for error in [
+        library.session("chat-missing").unwrap_err().to_string(),
+        library.session_dir("chat-missing").unwrap_err().to_string(),
+        library.touch_session("chat-missing").unwrap_err().to_string(),
+        library.workspace_for_session("chat-missing").unwrap_err().to_string(),
+    ] {
+        assert!(error.contains("Conversation does not exist in this library"), "{error}");
+    }
+    db::open(temporary.path())
+        .unwrap()
+        .execute(
+            "DELETE FROM records WHERE document = 'catalog' AND kind = 'project' AND id = ?1",
+            [&project.id],
+        )
+        .unwrap();
+    let error = library.workspace_for_session(&chat.id).unwrap_err().to_string();
+    assert!(error.contains("Workspace does not exist in this library"), "{error}");
+    assert_eq!(library.session(&chat.id).unwrap().project_id.as_deref(), Some(project.id.as_str()));
+}
+
+#[test]
+fn single_record_access_refuses_unknown_catalog_versions_without_writing() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let chat = library.create_session(None, Some("Saved")).unwrap();
+    let conn = db::open(temporary.path()).unwrap();
+    conn.execute("UPDATE documents SET body = json_set(body, '$.version', 2) WHERE name = 'catalog'", []).unwrap();
+    let before = library.catalog_revision().unwrap();
+    let error = library.touch_session(&chat.id).unwrap_err().to_string();
+    assert!(error.contains("Unsupported native catalog format 2"), "{error}");
+    assert_eq!(library.catalog_revision(), Some(before));
+    assert!(library.session(&chat.id).is_err());
+    assert!(library.session_dir(&chat.id).is_err());
+    assert!(library.workspace_for_session(&chat.id).is_err());
+}
+
+#[test]
+fn single_record_workspace_uses_the_validated_primary_folder() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let workspace = temporary.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut project = library.add_project(&workspace).unwrap();
+    let chat = library.create_session(Some(&project.id), Some("Attached")).unwrap();
+    let mut conn = db::open(temporary.path()).unwrap();
+    let mut save = |p: &Project| {
+        db::rewrite_record(&mut conn, CATALOG, "project", &p.id, &serde_json::to_string(p).unwrap()).unwrap();
+    };
+    let primary = fs::canonicalize(workspace).unwrap();
+    project.folders = vec![ProjectFolder { path: primary.clone(), is_primary: true, label: None, added_at: None }];
+    project.path = temporary.path().join("stale");
+    save(&project);
+    assert_eq!(library.workspace_for_session(&chat.id).unwrap(), Some(primary));
+    let mut second = project.folders[0].clone();
+    second.path = temporary.path().join("second");
+    project.folders.push(second);
+    save(&project);
+    assert!(library.workspace_for_session(&chat.id).is_err());
+    project.folders.clear();
+    project.path = "relative".into();
+    save(&project);
+    assert!(library.workspace_for_session(&chat.id).is_err());
+}

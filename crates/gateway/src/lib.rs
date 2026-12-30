@@ -1783,12 +1783,8 @@ impl Shared {
             }
             Some(guard)
         } else { None };
-        let dir = self.library.session_dir(id).map_err(|error| {
-            if error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
-                return RpcError::new(4004, "not_found", "The conversation directory is missing");
-            }
-            RpcError::internal(error)
-        })?;
+        // The catalog lookup above already checked this folder; do not reload the catalog for it.
+        let dir = summary.directory.clone();
         let mut settings = Settings::read(&dir).map_err(RpcError::internal)?;
         let relocated_from = settings.relocate_workspace(&dir, id);
         let changed = || provider_catalog::changed_provider(settings.model.clone().unwrap_or_default());
