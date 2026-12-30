@@ -43,6 +43,7 @@ The [original workflow tracker](https://github.com/itsflownium/mercury-hermes-ru
 ## Status and documentation
 
 - [Current limits](limits.md)
+- [Public interface inventory and proposed compatibility policy](public-compatibility.md)
 - [Architecture decisions](decisions/INDEX.md)
 - [Mercury naming and compatibility](mercury-rename-plan.md#implementation-checkpoint) and [historical gateway and terminal plan](../ONE-GATEWAY-HERDR-PLAN.md)
 - [Documentation policy](documentation-policy.md) and [how to update documentation](documentation-procedure.md)

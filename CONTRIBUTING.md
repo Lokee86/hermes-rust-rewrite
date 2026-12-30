@@ -89,6 +89,8 @@ The [scan](tools/pitlord/README.md#architecture-scan-ratchet) compares your chan
 
 ## Before opening a PR
 
+Review the [public interface inventory and proposed compatibility policy](docs/public-compatibility.md) when changing a command, protocol, extension contract, setting or exported format. Record the affected clients and migration evidence; the proposed freeze requires maintainer acceptance.
+
 Run the tests for the area you changed, including any behavior you moved. If your change affects the app or spans crates, follow [Build from source](README.md#build-from-source) for the runtime setup and run `cargo test --locked --workspace`. The [Build workflow](.github/workflows/build.yml) runs the suite on Linux and Windows and selects macOS for platform-sensitive PRs.
 
 Run the workspace tests in the same shell where you set up the pinned Python runtime. On Apple Silicon Macs and x86_64 Linux, export both settings printed by `scripts/python-runtime.sh`. On Windows, follow the PowerShell instructions in [Build from source](docs/configuration-reference.md#build-from-source). Without these settings, PyO3 may select a different Python installation, and linking can fail.

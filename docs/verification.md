@@ -10,6 +10,8 @@ Find the current documentation and the check protecting a change's intended beha
 
 The [maintainer map](maintainer-map.md) routes everyday changes. This map records where to update a durable contract or the evidence that protects it.
 
+Use the [public interface inventory and proposed compatibility policy](public-compatibility.md) to select upgrade checks and record which client, package and role each result qualifies. A source fixture or submitted change does not establish a release-wide guarantee.
+
 ## Implementation coverage
 
 | Surface | Current owner | Verification |

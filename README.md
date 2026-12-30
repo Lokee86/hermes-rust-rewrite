@@ -49,7 +49,7 @@ On macOS, use the DMG to install `Mercury.app` alongside `Hermes.app`. The legac
 ## Docs
 
 - **Getting started:** [First chat](docs/first-chat.md) · [Move from Hermes](docs/migrate-to-mercury.md) · [Local voice](docs/native-voice.md)
-- **Compatibility:** [Feature parity](FEATURE_PARITY.md) · [Current limits](docs/limits.md)
+- **Compatibility:** [Feature parity](FEATURE_PARITY.md), [Current limits](docs/limits.md), [Public interface inventory and proposed policy](docs/public-compatibility.md)
 - **Setup and operation:** [Local runtime and recovery](docs/local-runtime.md) · [Gateway reference](crates/gateway/README.md) · [Full documentation](docs/INDEX.md)
 
 <a name="about-the-downloads"></a>
