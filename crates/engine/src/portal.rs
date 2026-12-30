@@ -40,14 +40,18 @@ fn verified_portal_url(raw: &str) -> Result<reqwest::Url> {
 /// `auth.json` maps the retired production address to the default Portal when it loads.
 const RETIRED_PORTAL_HOST: &str = "api.nousresearch.com";
 
-fn stored_portal_host(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let candidate = if trimmed.contains("://") { trimmed.to_owned() } else { format!("https://{}", trimmed.trim_start_matches('/')) };
-    reqwest::Url::parse(&candidate).ok().and_then(|url| url.host_str().map(str::to_owned))
-}
-
 fn cli_portal_url(raw: &str) -> Result<reqwest::Url> {
-    if stored_portal_host(raw).is_some_and(|host| host == RETIRED_PORTAL_HOST) {
+    let trimmed = raw.trim();
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{}", trimmed.strip_prefix("//").unwrap_or(trimmed))
+    };
+    let url = reqwest::Url::parse(&candidate)?;
+    if matches!(url.scheme(), "http" | "https")
+        && url.host_str() == Some(RETIRED_PORTAL_HOST)
+        && url.username().is_empty() && url.password().is_none() && url.port().is_none()
+    {
         return verified_portal_url(PORTAL);
     }
     verified_portal_url(raw)
@@ -509,7 +513,11 @@ mod tests {
         for retired in ["https://api.nousresearch.com", "api.nousresearch.com", "//api.nousresearch.com", " http://api.nousresearch.com "] {
             assert_eq!(cli_portal_url(retired).unwrap().origin().ascii_serialization(), PORTAL, "{retired}");
         }
-        for rejected in ["https://api.nousresearch.com.evil.example", "https://portal.example.net", ""] {
+        for rejected in [
+            "https://api.nousresearch.com.evil.example", "https://portal.example.net", "",
+            "ftp://api.nousresearch.com", "https://user:pass@api.nousresearch.com",
+            "https://api.nousresearch.com:9443", "api.nousresearch.com:9443",
+        ] {
             assert!(cli_portal_url(rejected).is_err(), "{rejected} must be refused");
         }
     }
