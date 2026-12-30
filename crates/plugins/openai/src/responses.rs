@@ -69,6 +69,17 @@ fn parse(headers: &HeaderMap, body: &Value) -> Result<(Submission, Mode, bool), 
         .ok_or_else(|| ApiError::invalid("Expected a JSON object", None))?;
     for (key, value) in object.iter().filter(|(_, v)| !v.is_null()) {
         match key.as_str() {
+            "previous_response_id" => {
+                return Err(ApiError::coded(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "previous_response_id continuation and branching are unsupported; return {SESSION_HEADER} from the first response with only the next user input"
+                    ),
+                    "invalid_request_error",
+                    "unsupported_parameter",
+                    Some("previous_response_id"),
+                ));
+            }
             "input" | "instructions" | "model" => {}
             "stream" | "background" if value.is_boolean() => {}
             "store" if value == true => {}
@@ -186,6 +197,39 @@ mod tests {
         assert_eq!(input.prompt, "next");
         assert_eq!(input.session.as_deref(), Some("chat"));
         assert!(mode == Mode::Background && !stream);
+    }
+
+    #[test]
+    fn response_id_continuation_always_names_the_supported_session_header_alternative() {
+        let mut headers = HeaderMap::new();
+        for header in [None, Some("existing-chat")] {
+            if let Some(value) = header {
+                headers.insert(SESSION_HEADER, value.parse().unwrap());
+            }
+            for id in [
+                json!("resp_known"),
+                json!("resp_unknown"),
+                json!(""),
+                json!(42),
+            ] {
+                let error = parse(
+                    &headers,
+                    &json!({"input":"next", "previous_response_id":id}),
+                )
+                .err()
+                .unwrap();
+                assert_eq!(error.status, StatusCode::BAD_REQUEST);
+                assert_eq!(error.code.as_deref(), Some("unsupported_parameter"));
+                assert_eq!(error.param.as_deref(), Some("previous_response_id"));
+                assert!(error.message.contains(SESSION_HEADER));
+            }
+        }
+        let (input, _, _) = parse(
+            &headers,
+            &json!({"input":"next", "previous_response_id":null}),
+        )
+        .unwrap();
+        assert_eq!(input.session.as_deref(), Some("existing-chat"));
     }
 
     #[test]

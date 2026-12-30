@@ -968,7 +968,8 @@ async fn discovery_reports_adapter_capabilities_for_namespaced_models() {
             model["mercury_capabilities"],
             json!({
                 "chat_completions":true, "responses":true, "streaming":true,
-                "client_tools":false, "response_formats":["text"]
+                "client_tools":false, "response_formats":["text"],
+                "previous_response_id":false,"continuation_header":SESSION_HEADER
             })
         );
     }

@@ -985,3 +985,84 @@ async fn chat_stream_reconnect_during_tool_execution_has_one_workspace_effect() 
     assert!(result["error"].is_null(), "{result}");
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn rejected_response_id_continuation_has_a_replayable_session_header_alternative() {
+    for streaming in [false, true] {
+        let home = TempDir::new().unwrap();
+        let provider = Provider::start().await;
+        let gateway = launch(home.path(), &provider).await;
+        let first = send(
+            post(&gateway, "/v1/responses").json(&json!({"input":"stored question"})),
+            StatusCode::OK,
+        )
+        .await;
+        let session = first["mercury"]["session_id"].as_str().unwrap();
+        let body = json!({"input":"and next","stream":streaming});
+        let mut rejected = body.clone();
+        rejected["previous_response_id"] = first["id"].clone();
+        for request in [
+            post(&gateway, "/v1/responses"),
+            post(&gateway, "/v1/responses").header(SESSION_HEADER, session),
+        ] {
+            let error = send(
+                request
+                    .header("Idempotency-Key", "next-turn")
+                    .json(&rejected),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+            assert_eq!(error["error"]["code"], "unsupported_parameter");
+            assert_eq!(error["error"]["param"], "previous_response_id");
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(SESSION_HEADER)
+            );
+        }
+        assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(Library::open(home.path()).unwrap().sessions(None).unwrap().len(), 1);
+        let request = post(&gateway, "/v1/responses")
+            .header(SESSION_HEADER, session)
+            .header("Idempotency-Key", "next-turn")
+            .json(&body);
+        let next = if streaming {
+            let frames = FixtureStream::open(request).await.finish().await;
+            let events = data(&frames);
+            events.last().unwrap()["response"].clone()
+        } else {
+            send(request, StatusCode::OK).await
+        };
+        assert_eq!(next["mercury"]["session_id"], session);
+        assert_ne!(next["id"], first["id"]);
+        let messages = provider.bodies.lock().unwrap().last().unwrap()["messages"].clone();
+        let text = messages.to_string();
+        assert!(text.contains("stored question"), "{messages}");
+        assert!(text.contains(REPLY), "{messages}");
+        assert!(text.contains("and next"), "{messages}");
+        let session = session.to_owned();
+        gateway.shutdown().await.unwrap();
+        let gateway = launch(home.path(), &provider).await;
+        let replay = send(
+            post(&gateway, "/v1/responses")
+                .header(SESSION_HEADER, &session)
+                .header("Idempotency-Key", "next-turn")
+                .json(&json!({"input":"and next"})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(replay, next);
+        assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
+        let models = send(get(&gateway, "/v1/models"), StatusCode::OK).await;
+        assert_eq!(
+            models["data"][0]["mercury_capabilities"]["previous_response_id"],
+            false
+        );
+        assert_eq!(
+            models["data"][0]["mercury_capabilities"]["continuation_header"],
+            SESSION_HEADER
+        );
+        gateway.shutdown().await.unwrap();
+    }
+}

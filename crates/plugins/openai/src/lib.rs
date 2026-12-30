@@ -146,6 +146,8 @@ fn model_object(model: &str) -> Value {
         "mercury_capabilities": {
             "chat_completions": true,
             "responses": true,
+            "previous_response_id": false,
+            "continuation_header": SESSION_HEADER,
             "streaming": true,
             "client_tools": false,
             "response_formats": ["text"],
