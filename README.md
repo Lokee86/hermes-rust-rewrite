@@ -42,6 +42,8 @@ Compared [Hermes Desktop 1.0.0](https://hermes-assets.nousresearch.com/releases/
 | macOS (Apple Silicon) | `Mercury-macOS.dmg` | `Mercury-macOS.zip` |
 | Linux (x86_64) | `Mercury-linux-amd64.deb` | `Mercury-linux-x86_64.tar.gz` |
 
+On Debian or Ubuntu x86_64, choose the smaller `.deb` for a system install with dependencies managed by APT. Choose the tar archive for a per-user installation or an existing archive installer. [Linux download and update options](docs/configuration-reference.md#choose-a-linux-download)
+
 On macOS, use the DMG to install `Mercury.app` alongside `Hermes.app`. The legacy ZIP uses the old app name. [Upgrade and recovery guide](docs/local-runtime.md#upgrade-an-existing-installation)
 
 ## Docs
