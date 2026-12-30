@@ -37,7 +37,7 @@ mod settings;
 mod stage;
 pub use apply::ProfileImportReport;
 pub use preview::messaging::MessagingPackageStatus;
-pub use preview::{Disposition, ImportPreview, PreviewItem, PreviewKind, preview_upstream_profile};
+pub use preview::{Disposition, ImportPreview, PreviewItem, PreviewKind, ProfileReview, preview_upstream_profile};
 
 const MAX_MESSAGES: usize = 20_000;
 const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024 * 1024;

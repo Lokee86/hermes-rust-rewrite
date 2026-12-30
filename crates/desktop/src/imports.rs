@@ -15,6 +15,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub(crate) mod profile;
+
 const VISIBLE_SESSIONS: usize = 150;
 
 #[derive(Clone)]
@@ -39,6 +41,8 @@ pub(crate) enum Selection {
 
 #[derive(Clone)]
 pub(crate) enum Message {
+    WholeProfile,
+    Profile(profile::Action),
     PathChanged(String),
     Browse,
     FileChosen(Result<Option<PathBuf>, String>),
@@ -51,10 +55,22 @@ pub(crate) enum Message {
     Clear,
 }
 
+impl Message {
+    pub(super) fn requires_local(&self) -> bool {
+        match self {
+            Self::Import(_) | Self::OpenImported | Self::WholeProfile => true,
+            Self::Profile(action) => action.requires_local(),
+            _ => false,
+        }
+    }
+}
+
 // Do not log user history, file paths, or transcript contents through diagnostics.
 impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::WholeProfile => "WholeProfile",
+            Self::Profile(_) => "ProfileImport",
             Self::PathChanged(_) => "ImportPathChanged",
             Self::Browse => "BrowseHistory",
             Self::FileChosen(_) => "HistoryFileChosen",
@@ -71,6 +87,7 @@ impl fmt::Debug for Message {
 
 #[derive(Default)]
 pub(crate) struct ImportPanel {
+    profile: Option<profile::Panel>,
     path: String,
     query: String,
     source: Option<LoadedSource>,
@@ -82,7 +99,7 @@ pub(crate) struct ImportPanel {
 
 impl ImportPanel {
     pub(crate) fn busy(&self) -> bool {
-        self.working.is_some()
+        self.working.is_some() || self.profile.as_ref().is_some_and(profile::Panel::busy)
     }
 
     fn start_import(
@@ -130,11 +147,24 @@ impl ImportPanel {
         library: Option<Library>,
         project_id: Option<String>,
     ) -> (Task<Message>, Option<SessionSummary>) {
+        if let Message::Profile(action) = message {
+            if let Some(panel) = &mut self.profile {
+                let (task, selected) = panel.update(action, library);
+                return (task.map(Message::Profile), selected);
+            }
+            return (Task::none(), None);
+        }
         // A running copy owns its original query. Search edits filter the next selection.
         if self.busy() && !matches!(message, Message::FileChosen(_) | Message::Loaded(_) | Message::Imported(_) | Message::Search(_)) {
             return (Task::none(), None);
         }
         match message {
+            Message::WholeProfile => {
+                self.profile = Some(profile::Panel::default());
+                return (profile::Panel::focus().map(Message::Profile), None);
+            }
+            Message::Profile(_) => unreachable!(),
+            Message::Clear if self.profile.is_some() => self.profile = None,
             Message::PathChanged(path) => {
                 self.path = path;
                 self.source = None;
@@ -206,6 +236,7 @@ impl ImportPanel {
             }
             Message::Search(query) => self.query = query,
             Message::Import(selection) => {
+                self.profile = None;
                 match self.start_import(selection, library, project_id) {
                     Ok(task) => return (task, None),
                     Err(error) => self.error = Some(error),
@@ -234,6 +265,9 @@ impl ImportPanel {
         project: Option<&Project>,
         blocker: Option<&'static str>,
     ) -> Element<'a, Message> {
+        if let Some(panel) = &self.profile {
+            return panel.view(blocker);
+        }
         let busy = self.busy();
         let can_import = !busy && blocker.is_none();
         let destination = project
@@ -264,6 +298,10 @@ impl ImportPanel {
         ].spacing(12);
         let mut content = column![
             text(tr("Import sessions")).size(14).font(semibold()),
+            button(tr("Bring a whole profile…"))
+                .on_press_maybe(can_import.then_some(Message::WholeProfile)),
+            text(tr("Review projects, files and account actions, or copy only the sessions below."))
+                .size(12).style(muted),
             text(tr("Copy selected sessions into this library."))
                 .size(12)
                 .style(muted),
@@ -555,6 +593,44 @@ fn matching_tips<'a>(chats: &'a [Vec<UpstreamSession>], query: &str) -> Vec<&'a 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_actions_stay_local_while_reads_and_searches_do_not() {
+        for local in [
+            profile::Action::Review,
+            profile::Action::Apply,
+            profile::Action::Open(0),
+            profile::Action::Choose(None),
+            profile::Action::Remove(PathBuf::from("/missing")),
+        ] {
+            assert!(Message::Profile(local).requires_local());
+        }
+        for remote in [
+            Message::Profile(profile::Action::Source("root".into())),
+            Message::Search("first".into()),
+            Message::Load,
+        ] {
+            assert!(!remote.requires_local());
+        }
+    }
+
+    #[test]
+    fn import_debug_names_hide_the_payload() {
+        let path = PathBuf::from("/secret/profile");
+        for (message, want) in [
+            (Message::WholeProfile, "WholeProfile"),
+            (Message::Profile(profile::Action::Review), "ProfileImport"),
+            (Message::PathChanged(path.display().to_string()), "ImportPathChanged"),
+            (Message::Browse, "BrowseHistory"),
+            (Message::Load, "LoadHistory"),
+            (Message::Search("needle".into()), "SearchHistory"),
+            (Message::Import(Selection::Matching), "ImportConversation"),
+            (Message::OpenImported, "OpenImportedConversation"),
+            (Message::Clear, "ClearImportSource"),
+        ] {
+            assert_eq!(format!("{message:?}"), want);
+        }
+    }
 
     #[test]
     fn searching_during_a_copy_leaves_the_copy_running() {

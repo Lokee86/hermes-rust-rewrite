@@ -172,18 +172,21 @@ impl Mercury {
     pub(super) fn update_import(&mut self, action: imports::Message) -> Task<Message> {
         // A click can arrive after switching routes. Still accept completions
         // so a copy already in flight can clear its busy state.
-        if matches!(
-            action,
-            imports::Message::Import(_) | imports::Message::OpenImported
-        ) && let Some(reason) = self.import_blocker()
+        if action.requires_local() && let Some(reason) = self.import_blocker()
         {
             self.note(reason);
             return Task::none();
         }
+        let profile_finished = matches!(action, imports::Message::Profile(imports::profile::Action::Applied(_)));
         let finished = matches!(action, imports::Message::Imported(_));
         let project = self.project.as_ref().map(|p| p.id.clone());
         let (task, selected) = self.imports.update(action, self.library.clone(), project);
-        if finished && self.local_import_route() {
+        if profile_finished && self.local_import_route() {
+            if let Some(catalog) = self.read_catalog() {
+                self.projects = catalog.projects().to_vec();
+                self.refresh_local_sessions(&catalog);
+            }
+        } else if finished && self.local_import_route() {
             self.refresh_sessions();
         }
         if let Some(selected) = selected {

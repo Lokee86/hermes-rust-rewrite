@@ -22,7 +22,7 @@ mod storage_probe;
 pub use import::{
     MessagingPackageStatus,
     Disposition, UpstreamArchive, UpstreamHistory, UpstreamMessage, UpstreamSession, ImportPreview,
-    BatchImportReport, ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_upstream_profile, upstream_archive_path,
+    BatchImportReport, ImportReport, PreviewItem, PreviewKind, ProfileReview, ProfileImportReport, preview_upstream_profile, upstream_archive_path,
 };
 pub use branches::{BranchBusy, BranchOrigin};
 pub use catalog_snapshot::CatalogSnapshot;

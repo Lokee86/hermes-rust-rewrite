@@ -14,6 +14,17 @@ mod backup_identity;
 pub(super) mod soul;
 use soul::write_soul;
 pub(crate) use backup_identity::open_backup_directory;
+
+pub(crate) fn ensure_separate_databases(source: &Path, destination: &Path) -> Result<()> {
+    use backup_identity::ProtectedFiles;
+    let source_files = ProtectedFiles::load(["state.db", "projects.db"].into_iter().flat_map(|name| {
+        ["", "-wal", "-shm", "-journal"].map(move |suffix| source.join(format!("{name}{suffix}")))
+    }))?;
+    let live = ProtectedFiles::load(LIVE_DATABASE_FILES.map(|name| destination.join(name)))?;
+    ensure!(!live.overlaps(&source_files), "Source and destination databases must be separate");
+    Ok(())
+}
+
 #[cfg(test)]
 mod delete_tests;
 #[cfg(test)]

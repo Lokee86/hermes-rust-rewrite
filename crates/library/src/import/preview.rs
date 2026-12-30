@@ -8,6 +8,8 @@
 use super::*;
 
 pub(super) mod messaging;
+mod review;
+pub use review::ProfileReview;
 
 const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ENTRIES: usize = 20_000;

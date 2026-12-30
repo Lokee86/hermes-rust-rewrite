@@ -63,6 +63,8 @@ impl Library {
             Ok((source.clone(), target))
         }).collect::<Result<Vec<_>>>()?;
 
+        // Recheck after the potentially long preview and before the first destination write.
+        crate::profiles::ensure_separate_databases(root, self.root())?;
         let mut projects = vec![];
         let mut by_folder = HashMap::new();
         for item in kept(&current, PreviewKind::Project) {

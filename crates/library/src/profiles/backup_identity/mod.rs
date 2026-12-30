@@ -33,6 +33,10 @@ impl ProtectedFiles {
         Ok(Self(protected))
     }
 
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
+        other.0.iter().any(|file| self.contains(file.identity))
+    }
+
     fn contains(&self, identity: FileIdentity) -> bool {
         self.0.iter().any(|file| file.identity == identity)
     }
