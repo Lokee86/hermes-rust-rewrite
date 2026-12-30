@@ -404,6 +404,7 @@ impl Shared {
         route_generation: Option<u64>,
         params: &Value,
     ) -> Result<PrePromptOutcome, RpcError> {
+        let _hooks = stage_timings::stage(StageName::AdmissionHooks);
         let keep = |session, fence| Ok(PrePromptOutcome { session, routing: None, pending: None, fence });
         let origin_summary = lock(&origin.summary).clone();
         let origin_sid = origin_summary.id.clone();

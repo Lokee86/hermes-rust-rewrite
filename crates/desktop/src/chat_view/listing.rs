@@ -35,6 +35,30 @@ impl Request {
 }
 
 impl Mercury {
+    pub(super) fn follow_redirected_session(&mut self, source_sid: &str, target: &str) -> Task<Message> {
+        let Some(summary) = self.find_chat(target) else {
+            self.note(redirect::redirect_notice(""));
+            return Task::none();
+        };
+        // A new draft can arrive while the original submission is in flight.
+        let recycle = redirect::should_recycle_draft(self.fresh_draft, self.current.as_ref())
+            && self.composer.text().is_empty()
+            && self.draft_files.files.is_empty();
+        let title = summary.title.clone();
+        self.open_gateway_chat(summary);
+        // Scope and pending attachment checks can refuse the switch. Preserve their notice.
+        if self.current.as_ref().is_some_and(|current| current.id == target) {
+            if recycle {
+                self.tabs.close(source_sid);
+            }
+            self.fresh_draft = false;
+            self.tabs.committed(target);
+            self.save_tabs();
+            self.note(redirect::redirect_notice(&title));
+        }
+        Task::none()
+    }
+
     pub(crate) fn toggle_chat_search(&mut self) -> Task<Message> {
         self.chat_search = !self.chat_search;
         if self.chat_search {
