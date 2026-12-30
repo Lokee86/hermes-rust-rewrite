@@ -718,3 +718,85 @@ async fn discovery_uses_profile_preferences_and_never_publishes_skill_contents()
     }
     g.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn busy_controls_queue_without_steering_or_interrupting_the_active_run() {
+    let home = TempDir::new().unwrap();
+    manual_approvals(home.path());
+    let provider = Provider::start().await;
+    let g = launch(home.path(), &provider).await;
+    let client = http();
+    let active = started(&client, &g, "hold at approval", "busy-head").await;
+    let active_path = route(&active);
+    let pending = wait(&client, &g, &active_path, "waiting_for_approval").await;
+    let base = json!({"session_id":active["session_id"],"input":"queue after approval","queued":false});
+    send(
+        post(&client, &g, "/v1/runs").json(&base),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    for (choice, reason) in [
+        ("steer", "unsupported_if_busy"),
+        ("interrupt", "unsupported_if_busy"),
+        ("typo", "invalid_if_busy"),
+    ] {
+        let mut input = base.clone();
+        input["if_busy"] = json!(choice);
+        let error = send(
+            post(&client, &g, "/v1/runs")
+                .header("Idempotency-Key", "busy-choice")
+                .json(&input),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error["error"]["data"]["reason"], reason);
+        let unchanged = send(get(&client, &g, &active_path), StatusCode::OK).await;
+        assert_eq!(unchanged["receipt"], pending["receipt"]);
+        assert_eq!(unchanged["pending_controls"], pending["pending_controls"]);
+    }
+    let mut input = base;
+    input["if_busy"] = json!("queue");
+    let queued = send(
+        post(&client, &g, "/v1/runs")
+            .header("Idempotency-Key", "busy-choice")
+            .json(&input),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let replay = post(&client, &g, "/v1/runs")
+        .header("Idempotency-Key", "busy-choice")
+        .json(&input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.headers()["idempotency-replayed"], "true");
+    assert_eq!(replay.json::<Value>().await.unwrap(), queued);
+    input.as_object_mut().unwrap().remove("if_busy");
+    input["queued"] = json!(true);
+    send(
+        post(&client, &g, "/v1/runs")
+            .header("Idempotency-Key", "busy-choice")
+            .json(&input),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let queued_path = route(&queued);
+    wait(&client, &g, &queued_path, "queued").await;
+    send(
+        post(&client, &g, &format!("{queued_path}/stop")),
+        StatusCode::OK,
+    )
+    .await;
+    wait(&client, &g, &queued_path, "cancelled").await;
+    assert_eq!(
+        send(get(&client, &g, &active_path), StatusCode::OK).await["status"],
+        "waiting_for_approval"
+    );
+    let capabilities = send(get(&client, &g, "/v1/capabilities"), StatusCode::OK).await;
+    assert_eq!(capabilities["run_queue"], true);
+    assert_eq!(capabilities["features"]["run_if_busy"], false);
+    assert_eq!(capabilities["features"]["run_cancel"], false);
+    assert_eq!(capabilities["features"]["run_steer"], false);
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+    g.shutdown().await.unwrap();
+}

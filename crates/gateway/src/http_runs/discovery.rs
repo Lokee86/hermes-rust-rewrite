@@ -29,7 +29,19 @@ async fn capabilities(
         "run_approval":true,"run_clarify":true,"approval_mode":approval_mode,
         "tool_policy_enforceable":tool_policy_enforceable,"skills":true,"toolsets":true,
         "jobs":jobs,"job_control_requires_private_ticket":local});
-    Ok(result(Ok(value), StatusCode::OK, &access))
+    Ok(result(
+        Ok(with_busy_controls(value)),
+        StatusCode::OK,
+        &access,
+    ))
+}
+
+fn with_busy_controls(mut value: Value) -> Value {
+    value["run_queue"] = json!(true);
+    for name in ["run_if_busy", "run_cancel", "run_steer"] {
+        value["features"][name] = json!(false);
+    }
+    value
 }
 
 async fn skills(
@@ -60,4 +72,27 @@ async fn toolsets(
         .await
         .map(|mut result| result["toolsets"].take());
     Ok(result(value, StatusCode::OK, &access))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_discovery_preserves_other_feature_declarations() {
+        let value = with_busy_controls(json!({"runs":true,
+            "features":{"run_unknown_resolution":false,"other_feature":true}}));
+        assert_eq!(value["runs"], true);
+        assert_eq!(value["run_queue"], true);
+        assert_eq!(
+            value["features"],
+            json!({"run_if_busy":false,"run_cancel":false,
+            "run_steer":false,"run_unknown_resolution":false,"other_feature":true})
+        );
+        let fresh = with_busy_controls(json!({"runs":true}));
+        assert_eq!(
+            fresh["features"],
+            json!({"run_if_busy":false,"run_cancel":false,"run_steer":false})
+        );
+    }
 }
