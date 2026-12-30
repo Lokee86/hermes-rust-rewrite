@@ -49,6 +49,8 @@ fn configure_optional_plugins(config: &mut GatewayConfig) {
     }
     #[cfg(feature = "computer-use")]
     config.plugin_tools.push(std::sync::Arc::new(mercury_computer_use_plugin::ComputerUse));
+    #[cfg(feature = "browser")]
+    config.plugin_tools.push(std::sync::Arc::new(mercury_computer_use_plugin::Browser));
     #[cfg(feature = "image-generation")]
     {
         fn read_image(
@@ -68,7 +70,7 @@ fn configure_optional_plugins(config: &mut GatewayConfig) {
             read: read_image,
         });
     }
-    #[cfg(not(any(feature = "optimization", feature = "a2a", feature = "image-generation", feature = "computer-use")))]
+    #[cfg(not(any(feature = "optimization", feature = "a2a", feature = "image-generation", feature = "computer-use", feature = "browser")))]
     let _ = config;
 }
 
@@ -177,6 +179,7 @@ fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
         cfg!(feature = "optimization")
     );
     assert_eq!(config.plugin_tools.iter().any(|tool| tool.name() == "computer_use"), cfg!(feature = "computer-use"));
+    assert_eq!(config.plugin_tools.iter().any(|tool| tool.name() == "browser"), cfg!(feature = "browser"));
     assert_eq!(config.document_plugin.is_some(), cfg!(feature = "document"));
     assert_eq!(config.image_plugin.is_some(), cfg!(feature = "image-generation"));
     assert_eq!(config.prompt_history.is_some(), cfg!(feature = "prompt-history"));
