@@ -143,3 +143,36 @@ A pre-tool hook sees the registered name of its own tool and can return `{"actio
 ## Notes
 
 Plugin code runs with the invoking user's account. Use the profile's normal plugin trust decisions when enabling a package.
+
+## Measure packaged bytecode
+
+Run the [bytecode comparison](../../scripts/measure-python-bytecode.py) on a trusted, extracted package. Pass the **packaged host**, not a system Python. For example, from a source checkout on Linux run the following command with the path to the extracted bundle.
+
+```sh
+python3 -B scripts/measure-python-bytecode.py /path/to/Mercury/bin/mercury-python-host
+```
+
+The check stages fresh temporary copies of the host and its runtime. It compares the shipped layout with a copy that omits only tagged CPython cache files with a matching source file. An empty package initializer counts as source. Neither run changes the supplied package or removes DLLs. Run as a regular user. Unix runs include a second pair with read-only runtime directories. Windows directory attributes cannot enforce that restriction, so the Windows results cover writable copies only.
+
+Each row reports the first run, the median of five more runs, newly created cache paths and final bytecode bytes. Each round starts fresh processes for native library imports, an MCP plugin handshake and tool listing, and a child interpreter. Import probes check the runtime prefix. These are process timings, including launch overhead and filesystem caching.
+
+### Release sample
+
+For [v0.5.0-main.2811](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.5.0-main.2811), all the packaged cache files below had matching source. Compressed counts are ZIP member data only. The Linux tar stream is compressed as a whole.
+
+| Package | Cache files | Installed bytes | Compressed bytes |
+| --- | ---: | ---: | ---: |
+| Windows x64 ZIP | 581 | 9,637,950 | 4,271,423 |
+| macOS arm64 ZIP | 38 | 900,499 | 385,717 |
+| Linux x86_64 tar.gz | 42 | 947,145 | — |
+
+The packaged macOS host passed all probes on Apple Silicon. No cache paths were created in any copy. The stripped copies ended at zero bytecode bytes. Each timing below gives the first run and the repeat median in milliseconds.
+
+| Runtime directories | Caches | Imports | Plugin | Child |
+| --- | --- | ---: | ---: | ---: |
+| Writable | Shipped | 987 / 322 | 359 / 342 | 787 / 721 |
+| Writable | Removed | 920 / 435 | 473 / 419 | 1,071 / 856 |
+| Read-only | Shipped | 1,137 / 411 | 592 / 380 | 1,069 / 903 |
+| Read-only | Removed | 1,148 / 629 | 593 / 498 | 1,264 / 1,064 |
+
+Keep the shipping layout for now. The macOS saving is under 1 MB and all three repeat medians rose without bytecode in this sample. Concurrent builds may have affected timing. Recheck on idle release hosts, including Windows and Linux, and repeat after an actual upgrade before changing packaging.
