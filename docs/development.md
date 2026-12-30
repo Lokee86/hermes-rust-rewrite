@@ -46,7 +46,7 @@ Each push to `main` cancels older queued or running Build workflows for that bra
 
   The [Rust size check](../scripts/check-rust-size.sh) compares the pull request's merge commit with its first parent. It rejects a new Rust file over 2,000 lines or a change that crosses the limit after merging with `main`. Main push checks use the previous branch tip.
 
-  A pull request skips macOS only when [the macOS check](../scripts/needs-macos.sh) finds changes limited to known documentation and repository metadata. Rust, build inputs, file moves across that boundary, and an unreadable diff all require the macOS build. The macOS leg runs as `macOS build`, and the `build-macos` job alone reports the required `build (macos-15)` check: it passes when that build passed, or when the change did not need it. `Build passed` includes it. Main and tags always build on macOS. Run `scripts/needs-macos.sh origin/main HEAD` to see what your branch gets.
+  [The macOS check](../scripts/needs-macos.sh) automatically skips the Mac build for PRs limited to known documentation and repository metadata. Rust, build inputs, file moves across that boundary and an unreadable diff require the native build unless a maintainer [waives macOS for that revision](#waive-macos-for-one-pull-request-revision). Run `scripts/needs-macos.sh origin/main HEAD` to see the path decision. The required `build (macos-15)` check reports whether `macOS build` passed, the paths needed no build or a maintainer approved a waiver. `Build passed` still requires that check. Main pushes, tags and manual runs always build on macOS.
 
   A pull request's runs reuse its own compiled dependencies, or main's from [Warm cache](../.github/workflows/warm-cache.yml), and cancel when CI is requested again on that PR. Main and tag builds never restore a cache and are never cancelled; Warm cache only saves one and publishes nothing. Tests run with `--no-fail-fast`, so one run reports every failing test. The `Build passed` job requires every applicable Build job and a successful mutation plan for pull requests. Include new Build jobs in its `needs` list.
 
@@ -87,6 +87,26 @@ Update this page when a workflow change alters what CI runs, when it runs, or ho
 Configure branch protection on `main` to require `Build passed`, both Standards jobs (`Documentation and crate direction`, `Rust source boundaries`) and the Security checks. Enable the setting that requires branches to be up to date before merging. Wait for these checks to pass on the current pull request before merging. A test that fails without a code change is a bug: fix its cause rather than rerunning it.
 
 The Build workflow passes the repository variable `MERCURY_GOOGLE_DESKTOP_CLIENT_ID` when compiling packages. Set it to the registered Mercury Desktop OAuth client ID for a build that offers Google gateway sign-in. For a local package, set the same environment variable before compiling. See [Teams gateway setup](../crates/gateway/README.md#teams-member-profiles).
+
+## Waive macOS for one pull request revision
+
+When hosted Macs are unavailable, a reviewer with the **maintain** or **admin** repository role can waive the native build for one PR commit. The other checks still run. The `skip-macos` label alone neither starts CI nor grants a waiver.
+
+1. Review the diff and run the relevant tests on a Mac at the exact commit shown by `gh pr view NUMBER --json headRefOid --jq .headRefOid`.
+2. Add `skip-macos` to the PR. Post a new PR conversation comment using the three lines below. Replace the SHA, reason, command and positive test count with the actual results. Leave the comment unedited.
+3. From the same account that posted the comment, apply `run-ci` last.
+
+```text
+/skip-macos <full 40-character PR head SHA>
+
+Reason: <why the hosted Mac build is unavailable>
+
+Local macOS tests passed: cargo test --locked -p mercury-cli (192 passed)
+```
+
+A new commit needs a fresh approval. If verification fails at the start, CI schedules the native build. The required check verifies the current commit, label, role and approval again before reporting **macOS waived** and linking the comment. If verification fails then, the check fails. To request a native build, remove `skip-macos` and request CI again.
+
+Run `bash scripts/test-macos-waiver.sh` to test the policy offline with jq.
 
 ## Check a cold gateway launch on macOS
 

@@ -63,9 +63,13 @@ jobs:
   lint:
     name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}lint
     if: *ci
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       mutation-shards: ${{ steps.mutations.outputs.shards }}
       macos: ${{ steps.platforms.outputs.macos }}
+      waiver: ${{ steps.waiver.outputs.comment }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -73,8 +77,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      # A pull request builds on macOS only when it touches something macOS builds differently
-      # (scripts/needs-macos.sh). Main and tags always do, so every release is built on macOS.
+      # Keep the path decision separate from an explicit, commit-bound waiver.
       - name: Decide whether this change needs the macOS build
         id: platforms
         run: |
@@ -84,7 +87,23 @@ jobs:
             macos=true
           fi
           echo "macos=$macos" >> "$GITHUB_OUTPUT"
-          echo "macOS build needed: $macos" >> "$GITHUB_STEP_SUMMARY"
+          echo "macOS required by the change: $macos" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the maintainer's macOS waiver
+        id: waiver
+        if: >-
+          github.event_name == 'pull_request' && steps.platforms.outputs.macos == 'true' &&
+          contains(github.event.pull_request.labels.*.name, 'skip-macos')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if comment=$(bash scripts/macos-waiver.sh) && [[ "$comment" =~ ^[1-9][0-9]*$ ]]; then
+            echo "comment=$comment" >> "$GITHUB_OUTPUT"
+            echo "macOS waiver requested and verified. The final check will verify it again." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::notice::No valid macOS waiver for this revision. Running native tests."
+          fi
+      - name: Test macOS waiver policy
+        run: bash scripts/test-macos-waiver.sh
       - run: rustup update stable && rustup component add clippy
       # Pull requests reuse their own compiled dependencies between pushes. A tag or main build never
       # restores a cache (the step is skipped), so nothing a pull request wrote reaches a release.
@@ -178,13 +197,13 @@ jobs:
   # Lint fails a broken build in minutes; the slow jobs start only once it passes.
   build:
     # The macOS leg is named apart from the required `build (macos-15)` check, which build-macos
-    # reports alone: one producer, whether macOS was built or not needed.
+    # reports for a native build, a path-based skip or a verified waiver.
     name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}${{ matrix.os == 'macos-15' && 'macOS build' || format('build ({0})', matrix.os) }}
     needs: [lint]
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.lint.outputs.macos == 'false' && '["ubuntu-24.04","windows-2022"]' || '["ubuntu-24.04","windows-2022","macos-15"]') }}
+        os: ${{ fromJSON((needs.lint.outputs.macos == 'false' || needs.lint.outputs.waiver != '') && '["ubuntu-24.04","windows-2022"]' || '["ubuntu-24.04","windows-2022","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
@@ -668,8 +687,7 @@ jobs:
           name: mutants-${{ strategy.job-index }}
           path: ${{ runner.temp }}/mutants.out
           if-no-files-found: ignore
-  # The only producer of the required `build (macos-15)` check. It passes when the macOS build
-  # passed, or when scripts/needs-macos.sh showed the change cannot build differently on macOS.
+  # The required policy check reports native success, an unchanged platform or a verified waiver.
   build-macos:
     name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}build (macos-15)
     needs: [lint, build]
@@ -678,10 +696,21 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      contents: read
+      pull-requests: read
     steps:
+      - if: needs.lint.outputs.waiver != ''
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/macos-waiver.sh
+          sparse-checkout-cone-mode: false
       - env:
           LINT: ${{ needs.lint.result }}
           NEEDED: ${{ needs.lint.outputs.macos }}
+          WAIVER: ${{ needs.lint.outputs.waiver }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
@@ -692,6 +721,16 @@ jobs:
           fi
           if [[ "$NEEDED" == false ]]; then
             echo "Nothing in this change can build differently on macOS (scripts/needs-macos.sh)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ -n "$WAIVER" ]]; then
+            if ! current=$(bash scripts/macos-waiver.sh) || [[ "$current" != "$WAIVER" ]]; then
+              echo "::error::The macOS waiver changed or could not be verified. Review the current commit and request CI again."
+              exit 1
+            fi
+            url="$GITHUB_SERVER_URL/$REPO/pull/$PR_NUMBER#issuecomment-$WAIVER"
+            echo "::notice::macOS waived by @$GITHUB_ACTOR for $HEAD_SHA. Native tests did not run. $url"
+            echo "**macOS waived** by @$GITHUB_ACTOR for $HEAD_SHA. Native tests did not run. [Reason and local test evidence]($url)" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           result=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --paginate \
