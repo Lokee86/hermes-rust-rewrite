@@ -77,8 +77,14 @@ opt-level = 2
 [profile.mutants.package.rustfft]
 opt-level = 2
 
+# Keep the shipped desktop executable small; panic unwinding stays the default.
 [profile.release]
 strip = true
+opt-level = "z"
+
+# Size optimization slows the speech front end, including the FFT code it instantiates.
+[profile.release.package.mercury-native-speech]
+opt-level = 3
 
 # Reliquary without its optional Lore project history, which Mercury does not use and which would
 # bring in a QUIC and telemetry stack.
