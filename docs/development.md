@@ -183,6 +183,25 @@ A linker map from the same link attributes baseline bytes to archives. The large
 
 `Cargo.lock` contains tungstenite 0.26.2 (through vendored songbird 0.6.1), 0.29.0 (through axum 0.8.9) and 0.30.0. Their linked map attribution was about 165 KB total (0.08% of the executable), so deduplicating them is not material. Both pinning crates are already at their latest release; removing the extra versions would require patching axum and vendored songbird.
 
+## Compare matched launcher variants
+
+Run [the launcher comparison](../scripts/measure-launcher-variants.py) from the repository root. It resolves the locked production and build dependency graphs for one target without compiling any variant. Add `--offline` when those dependencies are already cached.
+
+```sh
+python scripts/test_measure_launcher_variants.py
+python scripts/measure-launcher-variants.py --target aarch64-apple-darwin --output work/launcher-comparison.json
+```
+
+The `packaged` reference reads the same selection from the Linux, macOS and Windows package scripts. It recognizes `embedded-herdr` alone or with the opt-in OpenAI adapter. It rejects other combinations or a disagreement between platforms. All three matched variants use the same gateway and gateway-core features. Desktop disables the gateway defaults while the headless launcher enables them, so the matched Desktop variants explicitly enable `mercury-gateway/default`. The report lists remaining dependency and feature differences, including Desktop-only onboarding and portal billing. The graphs alone cannot establish a size saving or equivalent runtime behavior.
+
+At revision `27ab3ca9cb0a0d28a03c71d3eb87a9468c9c8554`, Rust 1.100.1 on `aarch64-apple-darwin` resolved 750 distinct package/version pairs for the packaged reference, 752 for matched terminal Desktop, 728 for matched Desktop and 566 for matched headless. Aligning gateway capabilities adds the optimization and PDF plugins and enables the kanban GitHub checks. Removing the terminal removes 24 pairs; removing Desktop removes another 162, including its onboarding and billing integrations. These are graph counts, not executable bytes or runtime savings. Both GPU and software rendering remain in the supported Desktop selection.
+
+The JSON contains exact build commands and `build_receipts` recording the revision, lockfile digest, Rust compiler, target, profile, features and profile/flag environment overrides. Build each variant sequentially using those commands, retaining its executable before another command replaces the same output name. Keep the release profile, target and toolchain unchanged. Use the existing platform staging layout, Python runtime, bridge and notices when preparing payloads; include shared components and additional downloads in the totals. This measurement does not introduce a headless installer or change the CLI distribution.
+
+For actual bytes, supply a JSON object with one entry for each variant. Each entry contains `build` copied from that variant's receipt, `executable` naming its stripped binary, `installed_tree` naming its complete staged payload, and `downloads` listing all distribution files. Paths may be relative to the repository root. Run the comparison again with `--artifacts work/launcher-artifacts.json`. It rejects missing variants, empty download lists, changed tracked sources and receipts that differ from the current comparison. It records executable/download bytes and SHA-256 digests, installed regular-file bytes and counts, and symlink counts. Receipts are operator declarations rather than authenticated binary provenance; verify the build logs when reviewing a result. Regular-file totals count logical file lengths, not filesystem allocation or symlink targets.
+
+Measure loaded libraries, idle memory, first response, cold/warm startup and client behavior separately using the existing Desktop journey and gateway checks. Keep renderer, hardware, profile, provider and workload fixed, and record the remaining UI integration differences before drawing a packaging recommendation. No renderer, accessibility, terminal capability or release default changes are made by this comparison.
+
 ## Measure Desktop startup and a streaming cancellation
 
 Run this opt-in check in a graphical session. It opens one temporary Desktop window with a fresh local profile, disables plugin updates, makes one request to a loopback fixture, interrupts the still-open reply, closes the window and stops that profile’s gateway. It needs no account or model key.

@@ -47,6 +47,7 @@ jobs:
           python -B scripts/check_crate_boundaries.py
           python -B scripts/test_standards.py
           python -B scripts/test_pr_triage.py
+          python -B scripts/test_measure_launcher_variants.py
       - name: Check the macOS notarization preflight
         run: sh scripts/test-notary-preflight.sh
       - name: Check CI review diagnostics with local fixtures
