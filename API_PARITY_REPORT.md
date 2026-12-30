@@ -40,6 +40,31 @@ Each client discovered the owner through local runtime protocol 1 and opened `/a
 
 A fresh connection resumed the same running session and pending prompt. Retrying the submission returned the original admission ID. `approval.respond` resolved the one-time choice. The terminal `message.complete` text was “Clock read successfully.” All three history responses contained four messages, including the clock tool result.
 
+### Packaged reconnect and group checks
+
+Run the [stock fixture](scripts/verify_stock_gateway_client.py) once per pin with the corresponding archive available in the local Hermes checkout. The default selection retains the earlier comparison. Use a short private temporary path on Unix so the profile can host `gateway.sock` directly.
+
+```sh
+for version in 1.0.0 1.1.2; do
+  python3 scripts/verify_stock_gateway_client.py --client "$version" \
+    --source-checkout "$HERMES_CHECKOUT" --gateway-exe "$MERCURY_EXE" || exit 1
+done
+```
+
+The [macOS arm64 package](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.5.0-main.2811) was `Mercury-macOS.zip`, SHA-256 `20c0fb4b730149f7c5ebb346ffd545449a7647d9c75c96927c955eed3728a08b`. The runs used macOS 27.0.1, CPython 3.13.14, websockets 15.0.1, an isolated private profile, the bundled gateway and a loopback model fixture. The driver exports the [1.0.0](https://github.com/NousResearch/hermes-agent/blob/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/hermes_cli/gateway_client.py) and [1.1.2](https://github.com/NousResearch/hermes-agent/blob/d8778557d325ba4ad5c7da02ec9717c7e7b72e66/hermes_cli/gateway_client.py) clients without editing them. Both reported the following results.
+
+| Stage | Observation |
+| --- | --- |
+| Connect | Private local discovery and a one-use ticket opened `/api/ws` with `hermes-gateway-v1`. Both clients saw the same 279 names through `rpc.discover`. The transcript lists them. Neither advertised `pdf.attach` or `a2a.forward` in this configuration. |
+| Disconnect | After `session.create` and `prompt.submit`, the first client received `approval.request`. A second client used `session.resume`, retried the submission with the same ID and answered once with `approval.respond`. |
+| Recover | After the owner process restarted on the same data, `session.events.since` with the old epoch required a snapshot and returned no events. Retrying still returned the first admission. `session.history` contained four messages including a single clock result. A new session repeated the disconnection and approval successfully. |
+| Local group | Two members created with `bots.create` joined a group via `groups.create`. After `groups.open` and `session.resume`, one `prompt.submit` produced two replies and one completed `group.round.settled`. Retrying returned the same admission. |
+| Hosted rooms | `groups.capabilities` reported a disabled driver and room link. Both discovery responses omitted `groups.send`, `groups.retry` and `groups.replicate`. Each call returned JSON-RPC `-32601`. Use the local session flow for local groups only. |
+
+On a long Unix profile path, Mercury used its fallback control pointer. Hermes 1.1.2 rejected that directory layout with `invalid_control_pointer` before WebSocket negotiation. The successful package runs used a direct socket.
+
+The revised [Unix listener](crates/gateway/src/owner/unix.rs) gives the socket a profile-specific parent inside a new private temporary directory. Both pinned clients validated the new pointer and connected to the listener on macOS, including with a long temporary root. A development `mercury-gateway` build using `--no-default-features` also passed both complete approval, restart and group runs with the fallback socket. Its SHA-256 was `e18f44cc2023b88352855a3c8f21a8341027a3b39f95ce3b5c5be48a092833b9`. It advertised 278 methods. Disabling Reliquary removed `plugins.memory.source_read`, the only name difference from the package on these connections. To check a candidate executable, repeat the commands above with `--long-profile`. The driver requires an actual pointer in that mode. Supervised restarts, other roles, live providers and other operating systems still need separate checks.
+
 ### Methods changed through `56b897886c`
 
 The stock contract added four methods and revised five between [`dbe8d791fa`](https://github.com/NousResearch/hermes-agent/blob/dbe8d791fae6e7aa7aedfcdbba27103c72001b50/apps/shared/src/gateway-contract.openrpc.json) and [`56b897886c`](https://github.com/NousResearch/hermes-agent/blob/56b897886c4709c56b915c6e8b3bf90654052fca/apps/shared/src/gateway-contract.openrpc.json). The table covers the three clients above. The [pinned client](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/apps/shared/src/gateway-contract.openrpc.json) has none of the additions and the earlier form of each revision. [1.0.0](https://github.com/NousResearch/hermes-agent/blob/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/apps/shared/src/gateway-contract.openrpc.json) matches `56b897886c` for all nine. [1.0.6](https://github.com/NousResearch/hermes-agent/blob/bfc3c81caa2837c53baa6930c3c9a458b1c0acc0/apps/shared/src/gateway-contract.openrpc.json) differs from it in `vault.update` alone.

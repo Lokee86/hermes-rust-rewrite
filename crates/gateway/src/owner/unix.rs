@@ -67,6 +67,48 @@ pub async fn connect(home: &Path) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
+// Both pinned stock clients validate the basename against the canonical
+// profile path. Keep a fresh private parent so we never reuse another socket.
+fn fallback_name(profile: &Path) -> String {
+    let digest = ring::digest::digest(
+        &ring::digest::SHA256,
+        profile.as_os_str().as_encoded_bytes(),
+    );
+    let hash: String = digest.as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("hermes-gw-{hash}")
+}
+
+fn fallback(home: &Path) -> io::Result<(tempfile::TempDir, PathBuf)> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let name = fallback_name(&home.canonicalize()?);
+    let mut base = std::env::temp_dir();
+    // Reserve space for the random parent, the profile name and control.sock
+    // within the 104-byte sun_path on macOS and BSD, including the trailing NUL.
+    if !base.is_absolute()
+        || base
+            .join("mg-XXXXXX")
+            .join(&name)
+            .join("control.sock")
+            .as_os_str()
+            .as_encoded_bytes()
+            .len()
+            >= 104
+    {
+        base = PathBuf::from("/tmp");
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("mg-")
+        .rand_bytes(6)
+        .tempdir_in(base)?;
+    let parent = dir.path().join(name);
+    fs::DirBuilder::new().mode(0o700).create(&parent)?;
+    Ok((dir, parent.join("control.sock")))
+}
+
 pub struct Listener {
     listener: UnixListener,
     path: PathBuf,
@@ -99,8 +141,7 @@ impl Listener {
                 if path.as_os_str().as_encoded_bytes().len() >= 100
                     || e.raw_os_error() == Some(libc::EOPNOTSUPP) =>
             {
-                let dir = tempfile::Builder::new().prefix("mercury-gw-").tempdir()?;
-                let path = dir.path().join("control.sock");
+                let (dir, path) = fallback(home)?;
                 let l = UnixListener::bind(&path)?;
                 let pointer = home.join("gateway.sock.path");
                 (l, path, Some(pointer), Some(dir))
@@ -137,5 +178,36 @@ impl Drop for Listener {
             let _ = fs::remove_file(p);
         }
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn long_profiles_publish_a_private_stock_compatible_socket() -> io::Result<()> {
+        assert_eq!(
+            fallback_name(Path::new("/private/tmp/profile")),
+            "hermes-gw-6dd1f9f3641af5bb"
+        );
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("long-profile-".repeat(10));
+        fs::create_dir(&home)?;
+        let mut listener = Listener::bind(&home)?;
+        let socket = client_path(&home)?;
+        let parent = socket.parent().unwrap();
+        assert_eq!(
+            parent.file_name().unwrap(),
+            fallback_name(&home.canonicalize()?).as_str()
+        );
+        assert_eq!(socket.file_name().unwrap(), "control.sock");
+        assert!(private(parent, true)?.is_dir());
+        assert!(private(&home.join("gateway.sock.path"), true)?.is_file());
+        let (_sender, _receiver) = tokio::try_join!(connect(&home), listener.accept())?;
+        drop(listener);
+        assert!(!home.join("gateway.sock.path").exists());
+        assert!(!parent.exists());
+        Ok(())
     }
 }

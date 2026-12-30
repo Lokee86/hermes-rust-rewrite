@@ -94,10 +94,10 @@ terminal:
 """
 
 
-def stock_source(checkout, scratch):
+def stock_source(checkout, scratch, revision=PINNED_STOCK_SHA):
     """Use archive content so unrelated edits to the caller's checkout are immaterial."""
     archive = scratch / "stock.tar"
-    subprocess.run(["git", "archive", "--format=tar", f"--output={archive}", PINNED_STOCK_SHA],
+    subprocess.run(["git", "archive", "--format=tar", f"--output={archive}", revision],
                    cwd=checkout, check=True)
     source = scratch / "stock"
     source.mkdir()
