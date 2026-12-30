@@ -5415,12 +5415,52 @@ async fn mobile_hidden_chat_keeps_active_session_and_visibility_on_retry() {
     assert_eq!(client.ok("session.create", params.clone()).await["session_id"], sid);
     let conflict = json!({"title":"Mobile","request_id":"mobile-hidden"});
     assert!(client.call("session.create", conflict).await.get("error").is_some());
-    for extra in [json!({"yolo":true}), json!({"model":"override"}), json!({"hidden":false})] {
+    for extra in [json!({"yolo":true}), json!({"model":"override"}), json!({"provider":"other"}), json!({"reasoning_effort":"high"})] {
         let mut invalid = params.clone();
         invalid.as_object_mut().unwrap().remove("request_id");
         invalid.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         assert!(client.call("session.create", invalid).await.get("error").is_some());
     }
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_matching_model_config_is_a_noop_without_changing_provider_settings() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::legacy(&gateway).await;
+    let created = client.ok("session.create", json!({"title":"Bot Mode chat","profile":"default"})).await;
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let info = client.ok("session.info", json!({"session_id":sid})).await;
+    let model = info["model"].as_str().unwrap().to_owned();
+    let active_provider = info["provider"].as_str().unwrap().to_owned();
+    for value in [
+        model.clone(),
+        format!("{model} --provider {active_provider}"),
+        format!("{model} --provider current"),
+    ] {
+        let reply = client.ok("config.set", json!({
+            "session_id":sid, "profile":"default", "key":"model", "value":value
+        })).await;
+        assert_eq!(reply, json!({"key":"model","value":value,"scope":"session"}));
+    }
+    for value in [
+        "other-model".to_owned(),
+        format!("other-model --provider {active_provider}"),
+        format!("{model} --provider other-provider"),
+        format!("{model} --provider   "),
+        "reset".to_owned(),
+    ] {
+        let reply = client.call("config.set", json!({
+            "session_id":sid, "profile":"default", "key":"model", "value":value
+        })).await;
+        assert_eq!(reply["error"]["data"]["reason"], "unsupported_control", "{value}: {reply}");
+    }
+    let after = client.ok("session.info", json!({"session_id":sid})).await;
+    assert_eq!(after["model"], info["model"]);
+    assert_eq!(after["provider"], info["provider"]);
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }

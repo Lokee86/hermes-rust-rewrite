@@ -18,6 +18,16 @@ fn save_endpoint(home: &Path, model: &str) {
         .unwrap();
 }
 
+fn legacy_profile_peer(gateway: &RunningGateway) -> Peer {
+    let mut principal = crate::permissions::Principal::full(gateway.shared.profile_id.clone(), "legacy".into());
+    principal.socket_auth = Some(crate::permissions::SocketAuth::DirectLocalToken);
+    let mut peer = super::peer(false);
+    peer.canonical = false;
+    peer.provider_admin = true;
+    peer.principal = Some(principal);
+    peer
+}
+
 #[tokio::test]
 async fn desktop_surface_aliases_create_gui_sessions() {
     let dir = tempfile::tempdir().unwrap();
@@ -137,5 +147,71 @@ async fn a_create_retry_judges_an_omitted_model_by_the_committed_session_across_
         .await
         .unwrap_err();
     assert_eq!(refused.data["fields"], json!(["model"]));
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn visible_profile_default_chat_follows_the_profile_route_and_keeps_idempotency() {
+    mercury_engine::models::register_cliproxyapi(&crate::report_fixture::REPORT);
+    let home = tempfile::tempdir().unwrap();
+    let proxy = Config {
+        kind: mercury_engine::ProviderKind::CliProxyApi,
+        base_url: "http://127.0.0.1:8317/v1".into(),
+        model: "profile-model".into(),
+        api_key: "proxy-fixture".into(),
+        cliproxyapi: Some(Default::default()),
+        ..Default::default()
+    };
+    let store = mercury_engine::credentials::EndpointStore::open(&home.path().join("providers")).unwrap();
+    store.save(Some("proxy"), "CLIProxyAPI", &proxy).unwrap();
+    let config = store.config("proxy").unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(home.path(), config.clone())).await.unwrap();
+    let select = |group: &str| gateway.shared.save_profile_model(crate::provider_catalog::Selection {
+        endpoint: Some(crate::provider_catalog::ModelEndpoint::new(Some("proxy".into()), &config).unwrap()),
+        config: config.clone(),
+        group: Some(group.into()),
+    }).unwrap();
+    select("fixture-group");
+    let legacy = legacy_profile_peer(&gateway);
+    let existing = gateway.shared.dispatch("session.create", &json!({"title":"Existing"}), &super::peer(true)).await.unwrap();
+    let request = json!({"profile":"default","follow_profile_config":true,"idempotency_key":"visible-new-chat","title":"New chat"});
+    let created = gateway.shared.dispatch("session.create", &request, &legacy).await.unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(sid, existing["session_id"].as_str().unwrap());
+    assert!(!gateway.shared.library.session(&sid).unwrap().hidden);
+    assert_eq!(gateway.shared.library.active_session().unwrap().unwrap().id, sid);
+    assert_eq!(created["info"]["model"], "profile-model");
+    assert_eq!(created["info"]["provider"], "cpa-current-fixture-group");
+    for alias in ["cpa-current-fixture-group", "current", "cpa-current"] {
+        gateway.shared.dispatch("config.set", &json!({
+            "session_id":sid, "key":"model", "value":format!("profile-model --provider {alias}")
+        }), &legacy).await.unwrap();
+    }
+    assert!(gateway.shared.dispatch("config.set", &json!({
+        "session_id":sid, "key":"model", "value":"profile-model --provider cpa-current-other-group"
+    }), &legacy).await.is_err());
+    let settings = Settings::read(&gateway.shared.library.session(&sid).unwrap().directory).unwrap();
+    assert!(settings.model.is_none());
+    assert!(settings.model_endpoint.is_none());
+    assert!(settings.generation_options.provider_group.is_none());
+    assert_eq!(gateway.shared.dispatch("session.create", &request, &legacy).await.unwrap()["session_id"], sid);
+    let conflict = json!({"profile":"default","follow_profile_config":true,"idempotency_key":"visible-new-chat","title":"Different"});
+    let refused = gateway.shared.dispatch("session.create", &conflict, &legacy).await.unwrap_err();
+    assert_eq!(refused.data["fields"], json!(["title"]));
+    for extra in [json!({"model":"other"}), json!({"provider":"proxy"}), json!({"reasoning_effort":"high"}), json!({"generation_options":{"reasoning_effort":"high"}}), json!({"yolo":true})] {
+        let mut invalid = request.clone();
+        invalid.as_object_mut().unwrap().remove("idempotency_key");
+        invalid.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(gateway.shared.dispatch("session.create", &invalid, &legacy).await.is_err(), "{extra}");
+    }
+    select("other-group");
+    gateway.shutdown().await.unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
+    let legacy = legacy_profile_peer(&gateway);
+    let reopened = gateway.shared.dispatch("session.resume", &json!({"session_id":sid}), &legacy).await.unwrap();
+    assert_eq!(reopened["info"]["provider"], "cpa-current-other-group");
+    gateway.shared.dispatch("config.set", &json!({
+        "session_id":sid, "key":"model", "value":"profile-model --provider cpa-current-other-group"
+    }), &legacy).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
