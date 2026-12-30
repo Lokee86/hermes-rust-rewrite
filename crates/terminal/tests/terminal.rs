@@ -283,6 +283,43 @@ fn chat_pty(root: &Path, url: &str, bare: bool, seed: bool) -> Result<()> {
 #[path = "terminal/plugins.rs"]
 mod plugins;
 
+// ConPTY can consume the alternate-buffer switch and forward only painted
+// cells. Require the full-screen composer and status bar at the bottom of
+// every viewport, plus the actual buffer switch where it is observable.
+fn tui_screen_visible(screen: &vt100::Screen, conpty: bool) -> bool {
+    if !screen.alternate_screen() && !conpty {
+        return false;
+    }
+    let (height, width) = screen.size();
+    let mut bottom = screen
+        .rows(0, width)
+        .skip(usize::from(height.saturating_sub(2)));
+    bottom.next().is_some_and(|row| row.starts_with("❯ "))
+        && bottom.next().is_some_and(|row| row.starts_with("─ "))
+}
+
+#[test]
+fn windows_repaint_needs_both_controls_in_their_screen_rows() {
+    let mut vt = vt100::Parser::new(28, 94, 0);
+    let prompt = "❯ Type a message or / for commands";
+    let bar = "─ ☿ Ready";
+    vt.process(format!("{prompt}\r\n{bar}").as_bytes());
+    assert!(!tui_screen_visible(vt.screen(), true));
+    vt.process(format!("\x1b[27;1H{prompt}").as_bytes());
+    assert!(!tui_screen_visible(vt.screen(), true));
+    vt.process(format!("\x1b[28;1H{bar}").as_bytes());
+    assert!(tui_screen_visible(vt.screen(), true));
+    assert!(!tui_screen_visible(vt.screen(), false));
+    vt.process("\x1b[27;1H\x1b[2K❯ /fixture-gre".as_bytes());
+    assert!(tui_screen_visible(vt.screen(), true));
+    vt.process(b"\x1b[?1049h");
+    assert!(!tui_screen_visible(vt.screen(), false));
+    vt.process(format!("\x1b[27;1H{prompt}\x1b[28;1H{bar}").as_bytes());
+    assert!(tui_screen_visible(vt.screen(), false));
+    vt.process(b"\x1b[?1049l");
+    assert!(!tui_screen_visible(vt.screen(), false));
+}
+
 fn exercise_tui(
     root: &Path,
     url: &str,
@@ -349,7 +386,7 @@ fn exercise_tui(
                 // A streamed token can arrive before the terminal receipt. Only send
                 // the next command when the UI has finished that turn.
                 let frame = vt.screen().contents();
-                if vt.screen().alternate_screen()
+                if tui_screen_visible(vt.screen(), cfg!(windows))
                     && !frame.contains("Esc to interrupt")
                     && frame.to_lowercase().contains(&expected.to_lowercase())
                 {
