@@ -1,6 +1,7 @@
 """Regression checks for the production WhatsApp bridge staging policy."""
 
 import importlib.util
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,22 @@ spec.loader.exec_module(stage)
 
 
 class BridgeStaging(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows directory junction")
+    def test_junction_does_not_remove_external_files(self):
+        import _winapi
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "stage"
+            root.mkdir()
+            outside = root.parent / "outside"
+            outside.mkdir()
+            target = outside / "external.d.ts"
+            target.write_bytes(b"preserve")
+            _winapi.CreateJunction(str(outside), str(root / "node_modules"))
+            with self.assertRaises(RuntimeError):
+                stage.trim_development_artifacts(root)
+            self.assertEqual(target.read_bytes(), b"preserve")
+
     def test_trim_retains_runtime_data_notices_and_native_code(self):
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary)

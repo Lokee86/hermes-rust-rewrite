@@ -43,17 +43,21 @@ def development_artifact(path: Path) -> bool:
     return path.name.endswith(DEVELOPMENT_SUFFIXES)
 
 
+def linked(path: Path) -> bool:
+    return path.is_symlink() or (os.name == "nt" and path.is_junction())
+
+
 def validate_module_links(modules: Path) -> None:
-    if modules.is_symlink():
-        raise RuntimeError("WhatsApp node_modules must not be a symlink")
+    if linked(modules):
+        raise RuntimeError("WhatsApp node_modules must not be a symlink or junction")
     for path in modules.rglob("*"):
-        if path.is_symlink() and not path.resolve().is_relative_to(modules.resolve()):
+        if linked(path) and not path.resolve().is_relative_to(modules.resolve()):
             raise RuntimeError(f"WhatsApp dependency symlink escapes node_modules: {path}")
 
 
 def validate_destination(destination: Path, source: Path) -> None:
-    if destination.is_symlink():
-        raise RuntimeError("WhatsApp staging destination must not be a symlink")
+    if linked(destination):
+        raise RuntimeError("WhatsApp staging destination must not be a symlink or junction")
     if not destination.exists():
         return
     if not destination.is_dir():
@@ -62,7 +66,7 @@ def validate_destination(destination: Path, source: Path) -> None:
     if not entries:
         return
     allowed = {*BRIDGE_ASSETS, "node_modules", "bun.lock", "bun.lockb"}
-    if any(path.name not in allowed or path.is_symlink() for path in entries):
+    if any(path.name not in allowed or linked(path) for path in entries):
         raise RuntimeError("Refusing to replace an unrecognized WhatsApp staging destination")
     for asset in BRIDGE_ASSETS:
         path = destination / asset
