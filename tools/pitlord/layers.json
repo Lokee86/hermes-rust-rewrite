@@ -105,7 +105,8 @@
     {
       "id": "desktop-presentation",
       "paths": [
-        "crates/desktop/src/ui.rs", "crates/desktop/src/screens.rs",
+        "crates/desktop/src/ui.rs", "crates/desktop/src/ui",
+        "crates/desktop/src/screens.rs",
         "crates/desktop/src/hud.rs", "crates/desktop/src/chat_view.rs",
         "crates/desktop/src/chat_view", "crates/desktop/src/appearance.rs",
         "crates/desktop/src/appearance", "crates/desktop/src/overlays.rs",

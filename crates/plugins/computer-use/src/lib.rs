@@ -543,3 +543,293 @@ fn key(desktop: &Desktop, epoch: u64, args: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(test, feature = "browser"))]
+pub(crate) mod page;
+#[cfg(any(test, feature = "browser"))]
+pub mod vault_fill;
+
+#[cfg(any(test, feature = "browser"))]
+pub use browser::Browser;
+
+
+/// The optional sandboxed-browser tool: this profile's own headless browser, with logins filled
+/// from the profile's vault.
+///
+/// Core owns the decision: every call admits a [`mercury_engine::machine_access`] scope bound to
+/// the sandbox machine, this profile, the conversation and the action (read for a navigation,
+/// watch for a screenshot, vault-use for a login fill, drive for a download). A revocation or a
+/// takeover claimed before the call refuses it, and one claimed during a fill stops the input.
+///
+/// A fill's password and one-time code never enter a tool result, a log or an attachment: the
+/// result carries the origin and counts alone, a screenshot is refused while a fill is on the
+/// page, and later page titles and download names are masked with the forms the vault broker
+/// named. The sandbox is a separate headless process with its own user-data directory under the
+/// profile's `browser-sandbox/` folder; when no browser can be started the target is unavailable
+/// and the operation is refused without touching the host desktop.
+#[cfg(any(test, feature = "browser"))]
+pub mod browser {
+    use anyhow::{Context, Result, ensure};
+    use mercury_engine::machine_access::{Action as Permission, Lease, Scope, admit, observe, reconnect, release, revoke};
+    use mercury_engine::plugin_tools::{Access, Tool};
+    use crate::vault_fill::{fill, mask, normalize_origin};
+    use serde_json::{Value, json};
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+        sync::{Mutex, OnceLock},
+        time::Duration,
+    };
+
+    /// How long one download may take before the call gives up on it.
+    const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+    /// How long a sandboxed browser may take to publish its debugging port.
+    const READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+    /// The named machine a browser call acts on: this profile's sandboxed browser.
+    pub const MACHINE: &str = "sandbox-browser";
+    pub const TOOL: &str = "browser";
+
+    /// The four things the tool does.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Op {
+        Navigate,
+        Screenshot,
+        FillLogin,
+        Download,
+    }
+
+    impl Op {
+        pub fn parse(name: &str) -> Option<Self> {
+            match name {
+                "navigate" => Some(Self::Navigate),
+                "screenshot" => Some(Self::Screenshot),
+                "fill_login" => Some(Self::FillLogin),
+                "download" => Some(Self::Download),
+                _ => None,
+            }
+        }
+
+        pub fn name(&self) -> &'static str {
+            match self {
+                Self::Navigate => "navigate",
+                Self::Screenshot => "screenshot",
+                Self::FillLogin => "fill_login",
+                Self::Download => "download",
+            }
+        }
+
+        /// The machine permission this action needs: reading a page, watching it, using the
+        /// vault, or driving the browser.
+        pub fn permission(&self) -> Permission {
+            match self {
+                Self::Navigate => Permission::Read,
+                Self::Screenshot => Permission::Watch,
+                Self::FillLogin => Permission::VaultUse,
+                Self::Download => Permission::Drive,
+            }
+        }
+
+        /// Whether the action changes anything: a screenshot only looks at the sandbox.
+        pub fn mutates(&self) -> bool {
+            !matches!(self, Self::Screenshot)
+        }
+    }
+
+    fn op(args: &Value) -> Result<Op> {
+        let name = args.get("action").and_then(Value::as_str).context("browser needs an action")?;
+        Op::parse(name).with_context(|| format!("Unknown browser action: {name}"))
+    }
+
+    /// OpenAI-compatible schema for the `browser` tool.
+    pub fn spec() -> Value {
+        json!({"type":"function","function":{
+            "name":TOOL,
+            "description":"Use this profile's sandboxed browser. Actions: navigate opens an http or https address and reports its origin and title; screenshot captures the page as an image; fill_login fills a saved login for the page's origin (or a named origin) without returning its secret; download saves a file into the session's sandbox folder and reports its name and size.",
+            "parameters":{"type":"object","additionalProperties":false,"properties":{
+                "action":{"type":"string","enum":["navigate","screenshot","fill_login","download"],"description":"navigate, screenshot, fill_login or download"},
+                "url":{"type":"string","description":"navigate: the http or https address to open; download: the file's address"},
+                "origin":{"type":"string","description":"fill_login: the saved login's origin; the current page's origin when omitted"}
+            },"required":["action"]}
+        }})
+    }
+
+    /// Whether these arguments change anything the person should be asked about.
+    pub fn mutates(args: &Value) -> bool {
+        op(args).map(|action| action.mutates()).unwrap_or(false)
+    }
+
+    /// Whether this profile allows unattended (standing) access for the browser tool.
+    pub fn unattended(profile: &Path) -> bool {
+        crate::page::unattended(profile)
+    }
+
+    /// The plugin's browser tool as the engine registers it.
+    pub struct Browser;
+
+    impl Tool for Browser {
+        fn name(&self) -> &str {
+            TOOL
+        }
+        fn spec(&self) -> Value {
+            spec()
+        }
+        fn mutates(&self, args: &Value) -> bool {
+            mutates(args)
+        }
+        fn access(&self, args: &Value) -> Option<Access> {
+            op(args).ok().map(|action| Access { machine: MACHINE.to_owned(), action: action.permission() })
+        }
+        fn unattended(&self, profile: &Path) -> bool {
+            unattended(profile)
+        }
+        fn viewer_detached(&self, profile: &Path, session: &str, close: bool) -> Option<Box<dyn FnOnce() + Send>> {
+            if !close {
+                return None;
+            }
+            let (profile, session) = (profile.to_owned(), session.to_owned());
+            Some(Box::new(move || {
+                let _ = reconnect(&profile, &session);
+                stop_session(&profile, &session);
+            }))
+        }
+        fn shutdown(&self) {
+            stop_all();
+        }
+        fn invoke(&self, args: &Value, profile: &Path, session: Option<&str>) -> Result<Value> {
+            invoke(args, profile, session)
+        }
+    }
+
+    type Key = (PathBuf, String);
+
+    pub(crate) fn sessions() -> &'static Mutex<BTreeMap<Key, crate::page::Session>> {
+        static SESSIONS: OnceLock<Mutex<BTreeMap<Key, crate::page::Session>>> = OnceLock::new();
+        SESSIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    /// The directory name of one session's sandbox: readable, plus a hash so two session names
+    /// that sanitize alike never share a browser profile.
+    pub fn sandbox_name(session: &str) -> String {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in session.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let prefix: String = session.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(24).collect();
+        format!("{prefix}-{hash:016x}")
+    }
+
+    /// Run `run` against `session`'s sandbox browser, starting one under the profile's
+    /// `browser-sandbox/` folder on first use.
+    pub(crate) fn with_session<T>(profile: &Path, session: &str, lease: &Lease, run: impl FnOnce(&mut crate::page::Session) -> Result<T>) -> Result<T> {
+        let key = (profile.to_owned(), session.to_owned());
+        let mut map = sessions().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        ensure!(still_current(profile, lease)?, "The browser permission changed while waiting for the sandbox");
+        if !map.contains_key(&key) {
+            let root = profile.join("browser-sandbox").join(sandbox_name(session));
+            let launched = crate::page::launch(profile, &root, READY_TIMEOUT)?;
+            ensure!(still_current(profile, lease)?, "The browser permission changed during sandbox launch");
+            map.insert(key.clone(), launched);
+        }
+        let browser = map.get_mut(&key).context("the sandbox session vanished")?;
+        run(browser)
+    }
+
+    /// Stop one session's sandbox browser (its profile folder stays until the next start clears it).
+    pub fn stop_session(profile: &Path, session: &str) {
+        let key = (profile.to_owned(), session.to_owned());
+        sessions().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&key);
+    }
+
+    /// Stop every sandbox browser now (gateway teardown or the integration being switched off) and
+    /// close the sandbox machine's outstanding decisions in each profile that had a sandbox: no
+    /// driver and no admission outlives a teardown. Another machine's decisions are untouched.
+    pub fn stop_all() {
+        let mut map = sessions().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let profiles: std::collections::BTreeSet<PathBuf> = map.keys().map(|(profile, _)| profile.clone()).collect();
+        map.clear();
+        drop(map);
+        for profile in profiles {
+            let _ = revoke(&profile, MACHINE);
+        }
+    }
+
+    fn url_arg(args: &Value) -> Result<&str> {
+        args.get("url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.trim().is_empty())
+            .context("browser needs a url")
+    }
+
+    /// Whether the admitted lease is still current: false once a denial, revocation, reconnect,
+    /// takeover or hand back landed after admission.
+    fn still_current(profile: &Path, lease: &Lease) -> Result<bool> {
+        observe(profile, lease, || Ok(()))
+    }
+
+    /// Admit the call's machine scope, run the action and release the admission.
+    pub fn invoke(args: &Value, profile: &Path, session: Option<&str>) -> Result<Value> {
+        let action = op(args)?;
+        let session = session.unwrap_or("");
+        let scope = Scope::new(MACHINE, session, action.permission());
+        let lease = admit(profile, &scope)?;
+        let outcome = act(action, args, profile, session, &lease);
+        let _ = release(profile, &lease);
+        outcome
+    }
+
+    fn act(action: Op, args: &Value, profile: &Path, session: &str, lease: &Lease) -> Result<Value> {
+        match action {
+            Op::Navigate => {
+                let url = url_arg(args)?;
+                let origin = normalize_origin(url)?;
+                let (info, masks) = with_session(profile, session, lease, |browser| browser.navigate(url, &origin))?;
+                let title = mask(&masks, &info.title);
+                Ok(json!({"ok": true, "action": Op::Navigate.name(), "origin": info.origin, "title": title}))
+            }
+            Op::Screenshot => {
+                let data = with_session(profile, session, lease, |browser| browser.screenshot())?;
+                Ok(json!({
+                    "content": [{"type": "image", "mimeType": "image/png", "data": data}],
+                    "structuredContent": {"ok": true, "action": Op::Screenshot.name()},
+                }))
+            }
+            Op::FillLogin => {
+                let summary = with_session(profile, session, lease, |browser| {
+                    let origin = match args.get("origin").and_then(Value::as_str) {
+                        Some(origin) => normalize_origin(origin)?,
+                        None => browser.origin().to_owned(),
+                    };
+                    ensure!(!origin.is_empty(), "fill_login needs an origin before the first navigation");
+                    let fill = fill(profile, &origin, crate::system_seconds() as i64)?;
+                    let script = crate::page::fill_script(fill.identifier(), fill.secret(), fill.otp());
+                    // The page write is the input: it runs inside the admission, so a revocation
+                    // or takeover claimed meanwhile leaves the page untouched.
+                    let mut problem = None;
+                    let ran = observe(profile, lease, || {
+                        if let Err(error) = browser.fill_login(&script, fill.fields(), fill.masks()) {
+                            problem = Some(error);
+                        }
+                        Ok(())
+                    })?;
+                    ensure!(ran, "The permission to use the vault changed during the fill; nothing was filled");
+                    if let Some(error) = problem {
+                        return Err(error);
+                    }
+                    Ok(fill.summary())
+                })?;
+                let mut result = summary;
+                result["ok"] = json!(true);
+                result["action"] = json!(Op::FillLogin.name());
+                Ok(result)
+            }
+            Op::Download => {
+                let url = url_arg(args)?;
+                normalize_origin(url)?;
+                let (name, bytes, masks) = with_session(profile, session, lease, |browser| browser.download(url, DOWNLOAD_TIMEOUT))?;
+                Ok(json!({"ok": true, "action": Op::Download.name(), "file": mask(&masks, &name), "bytes": bytes}))
+            }
+        }
+    }
+}

@@ -713,3 +713,937 @@ fn stop_all_retires_every_cached_screen_and_leaves_a_held_one() {
     lease::release_observed(profile, "viewer-a", held.epoch, true).unwrap();
     let _ = viewer_closed(profile, "s2");
 }
+
+mod browser {
+    use crate::browser::*;
+    use crate::page::{self, Exchange, Session};
+    use anyhow::{Context, Result, bail};
+    use mercury_engine::machine_access::{self, Action as Permission, Scope};
+    use mercury_engine::plugin_tools::Tool;
+    use crate::vault_fill;
+    use serde_json::{Value, json};
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    fn dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    /// The sandbox registry is process-wide, so the fixtures that install a scripted session into it
+    /// (and the teardown that revokes every installed profile) run one at a time.
+    fn registry_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A scripted DevTools driver: records every command sent and answers each method from a table.
+    #[derive(Clone, Default)]
+    struct Driver {
+        seen: Arc<Mutex<Vec<(String, Value)>>>,
+        script: Arc<Mutex<Vec<(&'static str, Value)>>>,
+    }
+
+    impl Driver {
+        fn with(self, method: &'static str, result: Value) -> Self {
+            self.script.lock().unwrap().push((method, result));
+            self
+        }
+        fn methods(&self) -> Vec<String> {
+            self.seen.lock().unwrap().iter().map(|(method, _)| method.clone()).collect()
+        }
+        fn last(&self, method: &str) -> Option<Value> {
+            self.seen.lock().unwrap().iter().rev().find(|(name, _)| name == method).map(|(_, params)| params.clone())
+        }
+        fn exchange(&self) -> Box<dyn Exchange> {
+            Box::new(self.clone())
+        }
+    }
+
+    impl Exchange for Driver {
+        fn send(&mut self, method: &str, params: Value) -> Result<Value> {
+            self.seen.lock().unwrap().push((method.to_owned(), params));
+            let mut script = self.script.lock().unwrap();
+            let index = script.iter().position(|(name, _)| *name == method)
+                .with_context(|| format!("unscripted {method}"))?;
+            Ok(script.remove(index).1)
+        }
+    }
+
+    fn page_title(title: &str) -> Value {
+        json!({"result": {"value": title}})
+    }
+
+    fn filled_flag(profile: &Path, secret: &str, otp: Option<&str>) -> vault_fill::Fill {
+        let origin = vault_fill::save_login(profile, "https://login.example.test", "agent@example.test", secret, otp).unwrap();
+        vault_fill::fill(profile, &origin, 1700000000).unwrap()
+    }
+
+    #[test]
+    fn the_browser_schema_names_the_four_actions_and_closes_the_object() {
+        let schema = spec();
+        assert_eq!(schema["function"]["name"], "browser");
+        assert_eq!(schema["function"]["parameters"]["additionalProperties"], false);
+        assert_eq!(schema["function"]["parameters"]["required"], json!(["action"]));
+        assert_eq!(
+            schema["function"]["parameters"]["properties"]["action"]["enum"],
+            json!(["navigate", "screenshot", "fill_login", "download"])
+        );
+        let mut properties: Vec<&str> = schema["function"]["parameters"]["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        properties.sort();
+        assert_eq!(properties, vec!["action", "origin", "url"]);
+    }
+
+    #[test]
+    fn each_browser_action_maps_to_its_machine_permission_and_approval() {
+        let rows = [
+            ("navigate", Op::Navigate, Permission::Read, true),
+            ("screenshot", Op::Screenshot, Permission::Watch, false),
+            ("fill_login", Op::FillLogin, Permission::VaultUse, true),
+            ("download", Op::Download, Permission::Drive, true),
+        ];
+        let tool = Browser;
+        for (name, expected, permission, changes) in rows {
+            let args = json!({"action": name});
+            assert_eq!(Op::parse(name), Some(expected));
+            assert_eq!(expected.name(), name);
+            assert_eq!(expected.permission(), permission, "{name}");
+            assert_eq!(expected.mutates(), changes, "{name}");
+            assert_eq!(mutates(&args), changes, "{name}");
+            assert_eq!(tool.access(&args), Some(mercury_engine::plugin_tools::Access { machine: MACHINE.to_owned(), action: permission }), "{name}");
+        }
+        assert_eq!(Op::parse("browse"), None);
+        let unknown = json!({"action": "browse"});
+        assert!(!mutates(&unknown));
+        assert_eq!(tool.access(&unknown), None);
+        assert!(!mutates(&json!({})), "an action is required");
+        assert!(!mutates(&json!({"action": 4})));
+    }
+
+    #[test]
+    fn sandbox_names_are_readable_and_distinct_for_similar_sessions() {
+        let one = sandbox_name("chat/one");
+        let two = sandbox_name("chat_one");
+        assert!(one.starts_with("chat_one-"), "{one}");
+        assert!(two.starts_with("chat_one-"), "{two}");
+        assert_ne!(one, two, "two session names that sanitize alike keep separate browser profiles");
+        assert_eq!(sandbox_name("chat/one"), one);
+        assert_eq!(sandbox_name("hello"), "hello-a430d84680aabd0b");
+        assert_eq!(sandbox_name(""), "-cbf29ce484222325");
+        let long = sandbox_name(&"x".repeat(80));
+        assert!(long.starts_with("xxxxxxxxxxxxxxxxxxxxxxxx-"), "{long}");
+        assert_eq!(long.len(), 24 + 1 + 16);
+        assert_ne!(long, sandbox_name(&"x".repeat(81)));
+    }
+
+    #[test]
+    fn browser_unattended_defaults_off_and_reads_the_profiles_browser_block() {
+        let home = dir();
+        let profile = home.path();
+        assert!(!unattended(profile));
+        assert_eq!(page::setting(profile, "executable"), None);
+        std::fs::write(profile.join("config.yaml"), "other:\n  unattended: true\n").unwrap();
+        assert!(!unattended(profile), "an unrelated block is not the browser policy");
+        std::fs::write(profile.join("config.yaml"), "browser:\n  unattended: true\n  executable: /opt/fixture/browser\n").unwrap();
+        assert!(unattended(profile));
+        assert_eq!(page::setting(profile, "executable"), Some("/opt/fixture/browser".to_owned()));
+        std::fs::write(profile.join("config.yaml"), "browser:\n  unattended: \"true\"\n").unwrap();
+        assert!(!unattended(profile), "only a boolean turns the policy on");
+        std::fs::write(profile.join("config.yaml"), "browser: [\n").unwrap();
+        assert!(!unattended(profile), "an unreadable file leaves the policy off");
+    }
+
+    #[test]
+    fn a_navigation_reports_origin_and_raw_title_and_the_masks_of_the_fill_it_left() {
+        let home = dir();
+        let driver = Driver::default()
+            .with("Page.navigate", json!({"frameId": "frame-1"}))
+            .with("Runtime.evaluate", page_title("Sign in"));
+        let mut session = Session::over(driver.exchange(), home.path());
+        let (info, masks) = session.navigate("https://Example.test/login?token=abc#fragment", "https://example.test").unwrap();
+        assert_eq!(info.origin, "https://example.test");
+        assert_eq!(info.title, "Sign in");
+        assert!(masks.is_empty(), "no fill was live before the navigation");
+        assert_eq!(session.origin(), "https://example.test");
+        assert_eq!(driver.methods(), vec!["Page.navigate", "Runtime.evaluate"]);
+        assert_eq!(
+            driver.last("Page.navigate").unwrap()["url"],
+            "https://Example.test/login?token=abc#fragment",
+            "the browser is sent the full address"
+        );
+        assert_eq!(driver.last("Runtime.evaluate").unwrap()["expression"], "document.title");
+    }
+
+    #[test]
+    fn a_page_script_failure_and_a_missing_screenshot_are_refused() {
+        let home = dir();
+        let driver = Driver::default()
+            .with("Page.navigate", json!({}))
+            .with("Runtime.evaluate", json!({"exceptionDetails": {"text": "ReferenceError"}}));
+        let mut session = Session::over(driver.exchange(), home.path());
+        let error = session.navigate("https://example.test", "https://example.test").unwrap_err().to_string();
+        assert!(error.contains("page script failed"), "{error}");
+        assert_eq!(session.origin(), "", "a failed navigation leaves the origin where it was");
+        let bare = Driver::default().with("Page.captureScreenshot", json!({}));
+        let mut session = Session::over(bare.exchange(), home.path());
+        let error = session.screenshot().unwrap_err().to_string();
+        assert!(error.contains("returned no screenshot"), "{error}");
+    }
+
+    #[test]
+    fn fill_login_quotes_the_values_and_requires_every_field_to_hold() {
+        let home = dir();
+        let profile = home.path();
+        let fill = filled_flag(profile, "pa\"ss\\word", Some("JBSWY3DPEHPK3PXP"));
+        let script = page::fill_script(fill.identifier(), fill.secret(), fill.otp());
+        assert!(script.contains("set(password, \"pa\\\"ss\\\\word\")"), "the password is JSON-quoted: {script}");
+        assert!(script.contains("set(otp, \"324550\")"), "{script}");
+        assert!(script.contains("set(identifier, \"agent@example.test\")"), "{script}");
+        assert!(script.contains("HTMLInputElement.prototype"), "the native setter is used so frameworks keep the value");
+        let driver = Driver::default()
+            .with("Runtime.evaluate", json!({"result": {"value": {"password": true, "identifier": true, "otp": true}}}));
+        let mut session = Session::over(driver.exchange(), profile);
+        assert!(!session.filled());
+        assert_eq!(session.fill_login(&script, fill.fields(), fill.masks()).unwrap(), 3);
+        assert!(session.filled());
+        assert_eq!(driver.last("Runtime.evaluate").unwrap()["expression"], script);
+        assert_eq!(driver.last("Runtime.evaluate").unwrap()["returnByValue"], true);
+        let no_seed = filled_flag(profile, "hunter2", None);
+        let script = page::fill_script(no_seed.identifier(), no_seed.secret(), no_seed.otp());
+        assert!(script.contains("otp: true"), "no code means nothing to check: {script}");
+    }
+
+    #[test]
+    fn fill_login_refuses_a_page_that_did_not_keep_a_field_and_stays_marked_as_filled() {
+        let home = dir();
+        let profile = home.path();
+        let fill = filled_flag(profile, "hunter2", None);
+        let script = page::fill_script(fill.identifier(), fill.secret(), fill.otp());
+        let cases = [
+            (json!({"password": false, "identifier": true, "otp": true}), "no password field"),
+            (json!({"password": true, "identifier": false, "otp": true}), "no identifier field"),
+        ];
+        for (reply, expected) in cases {
+            let driver = Driver::default().with("Runtime.evaluate", json!({"result": {"value": reply}}));
+            let mut session = Session::over(driver.exchange(), profile);
+            let error = session.fill_login(&script, 2, fill.masks()).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(session.filled(), "an attempted fill keeps the page marked so nothing later observes it");
+        }
+        let coded = filled_flag(profile, "hunter2", Some("JBSWY3DPEHPK3PXP"));
+        let script = page::fill_script(coded.identifier(), coded.secret(), coded.otp());
+        let driver = Driver::default()
+            .with("Runtime.evaluate", json!({"result": {"value": {"password": true, "identifier": true, "otp": false}}}));
+        let mut session = Session::over(driver.exchange(), profile);
+        let error = session.fill_login(&script, 3, coded.masks()).unwrap_err().to_string();
+        assert!(error.contains("did not keep the one-time code"), "{error}");
+        assert!(session.filled());
+        let driver = Driver::default()
+            .with("Runtime.evaluate", json!({"result": {"value": {"password": true, "identifier": true, "otp": false}}}));
+        let mut session = Session::over(driver.exchange(), profile);
+        assert_eq!(session.fill_login(&script, 2, fill.masks()).unwrap(), 2, "a login without a seed checks no code field");
+    }
+
+    #[test]
+    fn screenshot_is_refused_while_a_filled_login_is_on_the_page() {
+        let home = dir();
+        let profile = home.path();
+        let fill = filled_flag(profile, "hunter2 & more", None);
+        let script = page::fill_script(fill.identifier(), fill.secret(), fill.otp());
+        let driver = Driver::default()
+            .with("Runtime.evaluate", json!({"result": {"value": {"password": true, "identifier": true, "otp": true}}}))
+            .with("Page.captureScreenshot", json!({"data": "iVBORw0KGgo="}));
+        let mut session = Session::over(driver.exchange(), profile);
+        session.fill_login(&script, 2, fill.masks()).unwrap();
+        let error = session.screenshot().unwrap_err().to_string();
+        assert!(error.contains("filled login is on the page"), "{error}");
+        assert!(!driver.methods().iter().any(|method| method == "Page.captureScreenshot"), "no capture is sent for a filled page");
+        let fresh = Driver::default().with("Page.captureScreenshot", json!({"data": "iVBORw0KGgo="}));
+        let mut other = Session::over(fresh.exchange(), profile);
+        assert_eq!(other.screenshot().unwrap(), "iVBORw0KGgo=");
+        assert_eq!(fresh.last("Page.captureScreenshot").unwrap(), json!({"format": "png"}));
+    }
+
+    /// An exchange whose navigation saves a downloaded file into the session's folder.
+    struct Downloading {
+        folder: PathBuf,
+        name: String,
+        body: Vec<u8>,
+    }
+
+    impl Exchange for Downloading {
+        fn send(&mut self, method: &str, params: Value) -> Result<Value> {
+            match method {
+                "Page.setDownloadBehavior" => {
+                    assert_eq!(params["behavior"], "allow");
+                    Ok(json!({}))
+                }
+                "Page.navigate" => {
+                    std::fs::write(self.folder.join(&self.name), &self.body)?;
+                    Ok(json!({}))
+                }
+                "Runtime.evaluate" => Ok(json!({"result": {"value": {"password": true, "identifier": true, "otp": false}}})),
+                other => bail!("unscripted {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn download_sets_the_sessions_folder_and_returns_the_name_with_the_live_fill_masks() {
+        let home = dir();
+        let profile = home.path();
+        let fill = filled_flag(profile, "hunter2", None);
+        let script = page::fill_script(fill.identifier(), fill.secret(), fill.otp());
+        let root = profile.join("sandbox");
+        let downloads = root.join("downloads");
+        let exchange = Downloading { folder: downloads.clone(), name: "hunter2-report.txt".into(), body: b"report".to_vec() };
+        let mut session = Session::over(Box::new(exchange), &root);
+        session.fill_login(&script, 2, fill.masks()).unwrap();
+        let (name, bytes, masks) = session.download("https://files.example.test/report", Duration::from_secs(2)).unwrap();
+        assert_eq!(name, "hunter2-report.txt", "the session returns the raw name for the caller to mask");
+        assert_eq!(bytes, 6);
+        assert_eq!(vault_fill::mask(&masks, &name), "[redacted]-report.txt", "the filled value is masked out of the saved name");
+        assert!(!session.filled(), "a finished download clears the live fill");
+        let plain = Downloading { folder: downloads.clone(), name: "report.txt".into(), body: b"report".to_vec() };
+        let mut session = Session::over(Box::new(plain), &root);
+        let (name, bytes, masks) = session.download("https://files.example.test/report", Duration::from_secs(2)).unwrap();
+        assert_eq!((name.as_str(), bytes), ("report.txt", 6));
+        assert!(masks.is_empty());
+    }
+
+    #[test]
+    fn a_failed_download_keeps_the_live_fill_in_place() {
+        struct Refusing;
+        impl Exchange for Refusing {
+            fn send(&mut self, method: &str, _: Value) -> Result<Value> {
+                if method == "Runtime.evaluate" {
+                    return Ok(json!({"result": {"value": {"password": true, "identifier": true, "otp": false}}}));
+                }
+                bail!("{method} refused");
+            }
+        }
+        let home = dir();
+        let profile = home.path();
+        let fill = filled_flag(profile, "hunter2", None);
+        let mut session = Session::over(Box::new(Refusing), profile);
+        session.fill_login("true", 2, fill.masks()).unwrap();
+        assert!(session.download("https://files.example.test/report", Duration::from_secs(1)).is_err());
+        assert!(session.filled(), "a failed download leaves the fill live so nothing observes it");
+    }
+
+    #[test]
+    fn wait_download_ignores_existing_and_partial_files_and_times_out() {
+        let home = dir();
+        let folder = home.path().join("downloads");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("old.txt"), b"old").unwrap();
+        std::fs::write(folder.join("half.crdownload"), b"partial").unwrap();
+        let before = page::files_in(&folder).unwrap();
+        assert_eq!(before, vec!["old.txt"], "a partial download is not a finished one");
+        let writer = folder.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::write(writer.join("new.bin"), b"12345").unwrap();
+        });
+        let (name, bytes) = page::wait_download(&folder, &before, Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!((name.as_str(), bytes), ("new.bin", 5));
+        let start = std::time::Instant::now();
+        let error = page::wait_download(&folder, &page::files_in(&folder).unwrap(), Duration::from_millis(30)).unwrap_err().to_string();
+        assert!(error.contains("did not finish a download"), "{error}");
+        assert!(start.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn the_devtools_port_and_target_list_come_from_the_sandboxes_own_files() {
+        let home = dir();
+        let port_file = home.path().join("DevToolsActivePort");
+        let writer = port_file.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::write(&writer, "9222\n/devtools/browser/fixture\n").unwrap();
+        });
+        let port = page::wait_devtools_port(&port_file, Duration::from_secs(2), || false).unwrap();
+        handle.join().unwrap();
+        assert_eq!(port, 9222);
+        let missing = home.path().join("absent");
+        let error = page::wait_devtools_port(&missing, Duration::from_secs(2), || true).unwrap_err().to_string();
+        assert!(error.contains("exited before it was ready"), "{error}");
+        let error = page::wait_devtools_port(&missing, Duration::from_millis(30), || false).unwrap_err().to_string();
+        assert!(error.contains("did not become ready"), "{error}");
+    }
+
+    fn serve_once(reply: String) -> (u16, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 512];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = std::io::Read::read(&mut stream, &mut buffer).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            std::io::Write::write_all(&mut stream, reply.as_bytes()).unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn the_page_target_comes_from_the_browsers_target_list() {
+        let body = r#"[{"type":"browser","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/x"},{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/page/1"}]"#;
+        let (port, handle) = serve_once(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}"));
+        let url = page::page_websocket(port).unwrap();
+        assert_eq!(url, "ws://127.0.0.1:9222/devtools/page/1", "the browser target is not a page");
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("GET /json/list HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains(&format!("Host: 127.0.0.1:{port}")));
+        for (reply, expected) in [
+            ("HTTP/1.1 200 OK\r\n\r\n[{\"type\":\"browser\"}]", "has no page target"),
+            ("HTTP/1.1 500 Nope\r\n\r\n{}", "refused its target list"),
+            ("HTTP/1.1 200 OK\r\n\r\nnot json", "unreadable target list"),
+        ] {
+            let (port, _handle) = serve_once(reply.to_owned());
+            let error = page::page_websocket(port).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_reply_is_complete_only_when_its_content_length_arrived_and_a_reply_without_one_waits_for_eof() {
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        assert!(!page::reply_complete(b"HTTP/1.1 200"));
+        assert!(!page::reply_complete(head.as_bytes()), "a header block with no body yet is not complete");
+        assert!(!page::reply_complete(format!("{head}1234").as_bytes()));
+        assert!(page::reply_complete(format!("{head}12345").as_bytes()));
+        assert!(page::reply_complete(format!("{head}123456").as_bytes()), "more bytes than announced still parse");
+        assert!(!page::reply_complete(b"HTTP/1.1 200 OK\r\n\r\nno length yet"));
+        assert!(page::reply_complete(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"), "a zero length reply completes at its headers");
+    }
+
+    #[test]
+    fn the_target_is_unavailable_when_no_browser_can_be_started() {
+        let home = dir();
+        let profile = home.path();
+        std::fs::write(profile.join("config.yaml"), "browser:\n  executable: /nonexistent/fixture-browser\n").unwrap();
+        assert_eq!(page::executable(profile), None, "a named executable that is not a file does not fall back");
+        let root = profile.join("browser-sandbox").join(sandbox_name("chat-1"));
+        let error = page::launch(profile, &root, Duration::from_millis(200)).err().expect("an unavailable target is refused").to_string();
+        assert!(error.contains("sandboxed browser target is unavailable"), "{error}");
+        assert!(!root.exists(), "an unavailable target starts nothing and creates no sandbox folder");
+    }
+
+    #[test]
+    fn the_profile_browser_takes_precedence_over_the_machine_setting() {
+        let exe = std::env::current_exe().unwrap();
+        if std::env::var_os("MERCURY_TEST_BROWSER_CHILD").is_some() {
+            let home = dir();
+            let profile = home.path();
+            assert_eq!(page::executable(profile), Some(exe));
+            std::fs::write(profile.join("config.yaml"), "browser:\n  executable: /nonexistent/fixture-browser\n").unwrap();
+            assert!(page::executable(profile).is_none());
+            return;
+        }
+        let child = std::process::Command::new(&exe)
+            .arg("the_profile_browser_takes_precedence_over_the_machine_setting")
+            .env("MERCURY_TEST_BROWSER_CHILD", "1")
+            .env("MERCURY_BROWSER", &exe)
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+    }
+
+    #[test]
+    fn the_browser_is_chosen_from_a_named_file_or_an_installed_one() {
+        let home = dir();
+        let present = home.path().join("fixture-browser");
+        std::fs::write(&present, b"").unwrap();
+        assert_eq!(page::resolve(Some(present.display().to_string()), || panic!("installed is not consulted")), Some(present.clone()));
+        assert_eq!(page::resolve(Some(home.path().join("absent").display().to_string()), || panic!("a named miss never falls back")), None);
+        let installed = home.path().join("installed-browser");
+        std::fs::write(&installed, b"").unwrap();
+        assert_eq!(page::resolve(None, || Some(installed.clone())), Some(installed));
+        assert_eq!(page::resolve(None, || None), None);
+        let missing = home.path().join("absent").display().to_string();
+        assert_eq!(page::find_installed(&[missing.as_str()]), None);
+        let candidate = present.display().to_string();
+        assert_eq!(page::find_installed(&[candidate.as_str()]), Some(present));
+    }
+
+    #[test]
+    fn the_path_search_finds_a_platform_named_browser() {
+        let home = dir();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let paths = std::env::join_paths([&bin]).unwrap();
+        assert_eq!(page::find_on_path(&paths, cfg!(windows)), None, "an empty folder holds no browser");
+        let name = if cfg!(windows) { "chromium.exe" } else { "chromium" };
+        let browser = bin.join(name);
+        std::fs::write(&browser, b"").unwrap();
+        assert_eq!(page::find_on_path(&paths, cfg!(windows)), Some(browser.clone()), "the platform's name is found");
+        assert_eq!(page::find_on_path(&paths, !cfg!(windows)), None, "the other platform's spelling is not this file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_profile_folder_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = dir();
+        let profile = home.path().join("fresh-profile");
+        let scope = Scope::new(MACHINE, "chat-1", Permission::Read);
+        machine_access::allow_once(&profile, &scope).unwrap();
+        assert_eq!(std::fs::metadata(&profile).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    fn unavailable_profile() -> tempfile::TempDir {
+        let home = dir();
+        std::fs::write(home.path().join("config.yaml"), "browser:\n  executable: /nonexistent/fixture-browser\n").unwrap();
+        home
+    }
+
+    fn install(profile: &Path, session: &str, driver: &Driver) {
+        sessions().lock().unwrap().insert((profile.to_owned(), session.to_owned()), Session::over(driver.exchange(), profile));
+    }
+
+    #[test]
+    fn invoke_navigate_masks_the_title_with_the_live_fill() {
+        let _guard = registry_guard();
+        let home = dir();
+        let profile = home.path();
+        let fill = filled_flag(profile, "hunter2", Some("JBSWY3DPEHPK3PXP"));
+        for action in [Permission::Read, Permission::VaultUse] {
+            machine_access::allow_session(profile, &Scope::new(MACHINE, "chat-1", action)).unwrap();
+        }
+        let driver = Driver::default()
+            .with("Runtime.evaluate", json!({"result": {"value": {"password": true, "identifier": true, "otp": true}}}))
+            .with("Page.navigate", json!({}))
+            .with("Runtime.evaluate", page_title("Welcome hunter2"));
+        install(profile, "chat-1", &driver);
+        let filled_result = invoke(&json!({"action": "fill_login", "origin": "https://login.example.test"}), profile, Some("chat-1")).unwrap();
+        assert_eq!(filled_result["filled_fields"], 3);
+        assert_eq!(filled_result["identifier_filled"], true);
+        assert!(!filled_result.to_string().contains("hunter2"), "{filled_result}");
+        assert!(!filled_result.to_string().contains("324550"), "{filled_result}");
+        let navigated = invoke(&json!({"action": "navigate", "url": "https://login.example.test/next?token=abc"}), profile, Some("chat-1")).unwrap();
+        assert_eq!(navigated["origin"], "https://login.example.test");
+        assert_eq!(navigated["title"], "Welcome [redacted]");
+        assert!(!navigated.to_string().contains("hunter2"), "{navigated}");
+        assert_eq!(driver.last("Page.navigate").unwrap()["url"], "https://login.example.test/next?token=abc");
+        let _ = fill;
+    }
+
+    #[test]
+    fn invoke_download_masks_the_saved_file_name() {
+        let _guard = registry_guard();
+        let home = dir();
+        let profile = home.path();
+        let _fill = filled_flag(profile, "hunter2", None);
+        for action in [Permission::Drive, Permission::VaultUse] {
+            machine_access::allow_session(profile, &Scope::new(MACHINE, "chat-1", action)).unwrap();
+        }
+        let downloads = profile.join("downloads");
+        let exchange = Downloading { folder: downloads, name: "hunter2-report.txt".into(), body: b"report".to_vec() };
+        sessions().lock().unwrap().insert((profile.to_owned(), "chat-1".to_owned()), Session::over(Box::new(exchange), profile));
+        invoke(&json!({"action": "fill_login", "origin": "https://login.example.test"}), profile, Some("chat-1")).unwrap();
+        let download = invoke(&json!({"action": "download", "url": "https://files.example.test/report"}), profile, Some("chat-1")).unwrap();
+        assert_eq!(download["file"], "[redacted]-report.txt");
+        assert_eq!(download["bytes"], 6);
+        assert!(!download.to_string().contains("hunter2"), "{download}");
+    }
+
+    #[test]
+    fn revoked_admissions_cannot_start_a_waiting_browser_action() {
+        let home = unavailable_profile();
+        let profile = home.path();
+        let scope = Scope::new(MACHINE, "chat-1", Permission::Read);
+        machine_access::allow_once(profile, &scope).unwrap();
+        let lease = machine_access::admit(profile, &scope).unwrap();
+        machine_access::revoke(profile, MACHINE).unwrap();
+        let error = with_session(profile, "chat-1", &lease, |_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("permission changed"), "{error}");
+        assert!(!profile.join("browser-sandbox").exists());
+    }
+
+    #[test]
+    fn a_call_that_waited_for_the_sandbox_is_refused_after_a_takeover_claimed_meantime() {
+        let _guard = registry_guard();
+        let home = dir();
+        let profile = home.path().to_owned();
+        let driver = Driver::default().with("Page.navigate", json!({})).with("Runtime.evaluate", page_title("taken over"));
+        install(&profile, "chat-1", &driver);
+        machine_access::allow_session(&profile, &Scope::new(MACHINE, "chat-1", Permission::Read)).unwrap();
+        let queued = sessions().lock().unwrap();
+        let waiting = {
+            let profile = profile.clone();
+            std::thread::spawn(move || {
+                invoke(&json!({"action": "navigate", "url": "https://example.test"}), &profile, Some("chat-1")).map_err(|error| error.to_string())
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while machine_access::view(&profile).unwrap()["leases"].as_u64() == Some(0) {
+            assert!(std::time::Instant::now() < deadline, "the queued call never reached its admission");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(machine_access::takeover(&profile, MACHINE, "a-person").unwrap(), 1);
+        drop(queued);
+        let error = waiting.join().unwrap().unwrap_err();
+        assert!(error.contains("changed while waiting for the sandbox"), "{error}");
+        assert!(driver.methods().is_empty(), "no page action ran after the takeover: {:?}", driver.methods());
+        stop_session(&profile, "chat-1");
+    }
+
+    #[test]
+    fn invoke_admits_each_call_through_the_machine_broker() {
+        let home = unavailable_profile();
+        let profile = home.path();
+        let error = invoke(&json!({"action": "navigate", "url": "https://example.test"}), profile, Some("chat-1")).unwrap_err().to_string();
+        assert!(error.contains("No permission for read on sandbox-browser"), "{error}");
+        assert!(!profile.join("browser-sandbox").exists(), "a refused call starts no browser");
+        let scope = Scope::new(MACHINE, "chat-1", Permission::Read);
+        machine_access::allow_once(profile, &scope).unwrap();
+        let error = invoke(&json!({"action": "navigate", "url": "https://example.test"}), profile, Some("chat-1")).unwrap_err().to_string();
+        assert!(error.contains("sandboxed browser target is unavailable"), "{error}");
+        assert!(!machine_access::allowed(profile, &scope).unwrap(), "the answered approval was spent on this one call");
+        machine_access::allow_session(profile, &scope).unwrap();
+        let error = invoke(&json!({"action": "navigate", "url": "https://example.test"}), profile, Some("chat-1")).unwrap_err().to_string();
+        assert!(error.contains("sandboxed browser target is unavailable"), "{error}");
+        assert!(machine_access::allowed(profile, &scope).unwrap(), "a standing grant stays after a refused call");
+    }
+
+    #[test]
+    fn invoke_refuses_before_the_browser_when_a_person_holds_or_revoked_the_machine() {
+        let home = unavailable_profile();
+        let profile = home.path();
+        let scope = Scope::new(MACHINE, "chat-1", Permission::Watch);
+        machine_access::allow_session(profile, &scope).unwrap();
+        let held = machine_access::takeover(profile, MACHINE, "viewer-1").unwrap();
+        let error = invoke(&json!({"action": "screenshot"}), profile, Some("chat-1")).unwrap_err().to_string();
+        assert!(error.contains("A person holds control of sandbox-browser"), "{error}");
+        machine_access::hand_back(profile, MACHINE, "viewer-1", held).unwrap();
+        let error = invoke(&json!({"action": "screenshot"}), profile, Some("chat-1")).unwrap_err().to_string();
+        assert!(error.contains("sandboxed browser target is unavailable"), "after the hand back the call reaches the target: {error}");
+        machine_access::revoke(profile, MACHINE).unwrap();
+        let error = invoke(&json!({"action": "screenshot"}), profile, Some("chat-1")).unwrap_err().to_string();
+        assert!(error.contains("No permission for watch on sandbox-browser"), "{error}");
+        machine_access::allow_session(profile, &scope).unwrap();
+        machine_access::reconnect(profile, "chat-1").unwrap();
+        let error = invoke(&json!({"action": "screenshot"}), profile, Some("chat-1")).unwrap_err().to_string();
+        assert!(error.contains("No permission for watch on sandbox-browser"), "a reconnect drops the earlier session grant: {error}");
+    }
+
+    #[test]
+    fn invoke_refuses_a_vault_use_without_permission_and_never_reads_the_login() {
+        let home = unavailable_profile();
+        let profile = home.path();
+        let origin = "https://login.example.test";
+        vault_fill::save_login(profile, origin, "agent@example.test", "hunter2", Some("JBSWY3DPEHPK3PXP")).unwrap();
+        let args = json!({"action": "fill_login", "origin": origin});
+        let error = invoke(&args, profile, Some("chat-1")).unwrap_err().to_string();
+        assert!(error.contains("No permission for vault-use on sandbox-browser"), "{error}");
+        let scope = Scope::new(MACHINE, "chat-1", Permission::VaultUse);
+        machine_access::allow_once(profile, &scope).unwrap();
+        let error = invoke(&args, profile, Some("chat-1")).unwrap_err().to_string();
+        assert!(error.contains("sandboxed browser target is unavailable"), "{error}");
+        assert!(!error.contains("hunter2") && !error.contains(origin), "a refusal names no saved value: {error}");
+        assert!(!machine_access::allowed(profile, &scope).unwrap());
+    }
+
+    #[test]
+    fn invoke_needs_a_url_and_a_known_action() {
+        let home = unavailable_profile();
+        let profile = home.path();
+        for action in [Permission::Read, Permission::Drive] {
+            machine_access::allow_session(profile, &Scope::new(MACHINE, "", action)).unwrap();
+        }
+        let error = invoke(&json!({"action": "navigate"}), profile, None).unwrap_err().to_string();
+        assert!(error.contains("browser needs a url"), "{error}");
+        let error = invoke(&json!({"action": "download", "url": "  "}), profile, None).unwrap_err().to_string();
+        assert!(error.contains("browser needs a url"), "{error}");
+        let error = invoke(&json!({"action": "navigate", "url": "ftp://host/file"}), profile, None).unwrap_err().to_string();
+        assert!(error.contains("http or https"), "{error}");
+        let error = invoke(&json!({"action": "browse"}), profile, None).unwrap_err().to_string();
+        assert!(error.contains("Unknown browser action"), "{error}");
+        let error = invoke(&json!({}), profile, None).unwrap_err().to_string();
+        assert!(error.contains("browser needs an action"), "{error}");
+    }
+
+    #[test]
+    fn the_browser_tool_registers_and_a_final_close_clears_the_sessions_permission() {
+        let _guard = registry_guard();
+        let home = unavailable_profile();
+        let profile = home.path();
+        let tool = Browser;
+        assert_eq!(tool.name(), "browser");
+        assert_eq!(tool.spec(), spec());
+        assert!(tool.mutates(&json!({"action": "navigate"})));
+        assert!(!tool.mutates(&json!({"action": "screenshot"})));
+        assert!(!tool.unattended(profile));
+        std::fs::write(profile.join("config.yaml"), "browser:\n  unattended: true\n  executable: /nonexistent/fixture-browser\n").unwrap();
+        assert!(tool.unattended(profile));
+        let scope = Scope::new(MACHINE, "chat-1", Permission::Drive);
+        machine_access::allow_session(profile, &scope).unwrap();
+        assert!(machine_access::allowed(profile, &scope).unwrap());
+        assert!(tool.viewer_detached(profile, "chat-1", false).is_none(), "a temporary disconnect is not a final close");
+        assert!(tool.invoke(&json!({"action":"browse"}), profile, None).is_err());
+        let driver = Driver::default();
+        install(profile, "chat-1", &driver);
+        install(profile, "chat-2", &driver);
+        let close = tool.viewer_detached(profile, "chat-1", true).expect("a final close returns cleanup");
+        close();
+        {
+            let active = sessions().lock().unwrap();
+            assert!(!active.contains_key(&(profile.to_owned(), "chat-1".to_owned())));
+            assert!(active.contains_key(&(profile.to_owned(), "chat-2".to_owned())));
+        }
+        assert!(!machine_access::allowed(profile, &scope).unwrap(), "the final close reconnects the session and drops its grant");
+        let untouched = Scope::new(MACHINE, "chat-2", Permission::Drive);
+        machine_access::allow_session(profile, &untouched).unwrap();
+        tool.viewer_detached(profile, "chat-1", true).unwrap()();
+        assert!(machine_access::allowed(profile, &untouched).unwrap(), "another session keeps its grant");
+        tool.shutdown();
+    }
+
+    #[test]
+    fn browser_shutdown_stops_the_sandboxes_and_closes_the_machines_permissions() {
+        let _guard = registry_guard();
+        let home = dir();
+        let profile = home.path().join("teardown-profile");
+        let scope = Scope::new(MACHINE, "chat-1", Permission::Drive);
+        let screen = Scope::new("screen", "chat-1", Permission::Watch);
+        machine_access::allow_session(&profile, &scope).unwrap();
+        machine_access::allow_session(&profile, &screen).unwrap();
+        let driver = Driver::default();
+        sessions().lock().unwrap().clear();
+        sessions().lock().unwrap().insert((profile.clone(), "chat-1".to_owned()), Session::over(driver.exchange(), &profile));
+        assert_eq!(sessions().lock().unwrap().len(), 1);
+        Browser.shutdown();
+        assert!(sessions().lock().unwrap().is_empty(), "every sandbox is stopped");
+        assert!(!machine_access::allowed(&profile, &scope).unwrap(), "the sandbox machine's decisions close at teardown");
+        assert!(machine_access::allowed(&profile, &screen).unwrap(), "another machine keeps its decisions");
+        stop_all();
+        assert!(sessions().lock().unwrap().is_empty(), "a second teardown is harmless");
+    }
+
+    /// The controlled fixture: a loopback page with a login form and a downloadable file.
+    fn fixture_server() -> (u16, Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_server.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let (content_type, disposition, body): (&str, &str, &[u8]) = match path.as_str() {
+                    "/login" => ("text/html", "", b"<!doctype html><html><head><title>Sign in</title></head><body><form><input type=\"text\" name=\"username\"><input type=\"password\" name=\"password\"><button type=\"submit\">Sign in</button></form></body></html>"),
+                    "/report.txt" => ("text/plain", "Content-Disposition: attachment; filename=report.txt\r\n", b"report"),
+                    _ => ("text/plain", "", b"not found"),
+                };
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{disposition}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        (port, stop, server)
+    }
+
+    #[test]
+    #[ignore = "set MERCURY_BROWSER to a Chromium or Edge executable"]
+    fn a_real_sandbox_browser_navigates_screenshots_fills_a_login_and_downloads() {
+        let (port, stop, server) = fixture_server();
+        let home = dir();
+        let profile = home.path();
+        let origin = format!("http://127.0.0.1:{port}");
+        vault_fill::save_login(profile, &origin, "agent@example.test", "fixture-secret", None).unwrap();
+        for action in [Permission::Read, Permission::Watch, Permission::VaultUse, Permission::Drive] {
+            machine_access::allow_session(profile, &Scope::new(MACHINE, "sandbox-test", action)).unwrap();
+        }
+        let navigate = invoke(&json!({"action": "navigate", "url": format!("{origin}/login")}), profile, Some("sandbox-test")).unwrap();
+        assert_eq!(navigate["origin"], origin);
+        assert_eq!(navigate["title"], "Sign in");
+        let shot = invoke(&json!({"action": "screenshot"}), profile, Some("sandbox-test")).unwrap();
+        let data = shot["content"][0]["data"].as_str().unwrap();
+        assert_eq!(shot["content"][0]["mimeType"], "image/png");
+        assert!(data.starts_with("iVBORw0KGgo"), "a PNG header: {}", &data[..16.min(data.len())]);
+        let fill = invoke(&json!({"action": "fill_login"}), profile, Some("sandbox-test")).unwrap();
+        assert_eq!(fill["filled_fields"], 2);
+        assert_eq!(fill["identifier_filled"], true);
+        assert!(!fill.to_string().contains("fixture-secret"));
+        let refused = invoke(&json!({"action": "screenshot"}), profile, Some("sandbox-test")).unwrap_err().to_string();
+        assert!(refused.contains("filled login is on the page"), "{refused}");
+        let download = invoke(&json!({"action": "download", "url": format!("{origin}/report.txt")}), profile, Some("sandbox-test")).unwrap();
+        assert_eq!(download["file"], "report.txt");
+        assert_eq!(download["bytes"], 6);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        stop_all();
+    }
+}
+
+mod page_socket {
+    use crate::page::{Cdp, Exchange};
+    use serde_json::{Value, json};
+
+    /// A loopback WebSocket that behaves like the page target's DevTools socket: an event and a
+    /// stale reply precede the answer, a ping is answered, then a browser error and a close.
+    fn devtools_server() -> (u16, std::thread::JoinHandle<()>) {
+        use tungstenite::{Message, accept};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut socket = accept(stream).unwrap();
+            let first: Value = serde_json::from_str(socket.read().unwrap().into_text().unwrap().as_str()).unwrap();
+            socket.send(Message::Text(r#"{"method":"Page.loadEventFired","params":{}}"#.into())).unwrap();
+            socket.send(Message::Text(r#"{"id":999,"result":{"stale":true}}"#.into())).unwrap();
+            let frame = format!(r#"{{"id":{},"result":{{"frameId":"1"}}}}"#, first["id"]);
+            socket.send(Message::Text(frame.into())).unwrap();
+            assert_eq!(first["id"], 1);
+            let second: Value = serde_json::from_str(socket.read().unwrap().into_text().unwrap().as_str()).unwrap();
+            assert_eq!(second["id"], 2);
+            socket.send(Message::Ping(vec![1, 2, 3].into())).unwrap();
+            assert_eq!(socket.read().unwrap(), Message::Pong(vec![1, 2, 3].into()), "a ping is answered with a pong");
+            let frame = format!(r#"{{"id":{},"error":{{"message":"nope"}}}}"#, second["id"]);
+            socket.send(Message::Text(frame.into())).unwrap();
+            socket.send(Message::Close(None)).unwrap();
+            let _ = socket.flush();
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn the_devtools_socket_skips_events_answers_pings_and_surfaces_browser_errors() {
+        let (port, server) = devtools_server();
+        let mut cdp = Cdp::connect(&format!("ws://127.0.0.1:{port}")).unwrap();
+        let reply = cdp.send("Page.navigate", json!({"url": "https://example.test"})).unwrap();
+        assert_eq!(reply["frameId"], "1", "events and stale replies are skipped");
+        let error = cdp.send("Runtime.evaluate", json!({"expression": "1"})).unwrap_err().to_string();
+        assert!(error.contains("the browser refused Runtime.evaluate: nope"), "{error}");
+        let error = cdp.send("Page.navigate", json!({})).unwrap_err().to_string();
+        assert!(error.to_lowercase().contains("closed"), "a closed socket ends the call: {error}");
+        server.join().unwrap();
+    }
+
+    /// A server that answers `/json/list` over HTTP and then speaks DevTools over the page socket.
+    fn page_target_server() -> (u16, std::thread::JoinHandle<()>) {
+        use tungstenite::{Message, accept};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut http, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 512];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = std::io::Read::read(&mut http, &mut buffer).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let body = format!(r#"[{{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/page/1"}}]"#);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            std::io::Write::write_all(&mut http, head.as_bytes()).unwrap();
+            std::io::Write::write_all(&mut http, body.as_bytes()).unwrap();
+            drop(http);
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut socket = accept(stream).unwrap();
+            for (method, result) in [
+                ("Page.navigate", json!({"frameId":"1"})),
+                ("Runtime.evaluate", json!({"result":{"type":"string","value":"Sign in"}})),
+            ] {
+                let message: Value = serde_json::from_str(socket.read().unwrap().into_text().unwrap().as_str()).unwrap();
+                assert_eq!(message["method"], method);
+                let frame = json!({"id":message["id"], "result":result});
+                socket.send(Message::Text(frame.to_string().into())).unwrap();
+            }
+            let _ = socket.close(None);
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn a_complete_target_without_a_length_survives_timeout_but_not_a_broken_socket() {
+        use std::io::{self, ErrorKind, Read};
+        struct Fail(ErrorKind);
+        impl Read for Fail {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        let reply = b"HTTP/1.1 200 OK\r\n\r\n[{\"type\":\"page\",\"webSocketDebuggerUrl\":\"ws://test\"}]";
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            assert_eq!(crate::page::read_target(reply.as_slice().chain(Fail(kind))).unwrap(), "ws://test");
+        }
+        assert!(crate::page::read_target(reply.as_slice().chain(Fail(ErrorKind::ConnectionReset))).is_err());
+    }
+
+    #[test]
+    fn page_target_returns_the_evaluated_document_title() {
+        use crate::page;
+        let (port, server) = page_target_server();
+        let root = tempfile::tempdir().unwrap();
+        let cdp = Cdp::connect(&page::page_websocket(port).unwrap()).unwrap();
+        let mut session = page::Session::over(Box::new(cdp), root.path());
+        let (info, _) = session.navigate("https://example.test", "https://example.test").unwrap();
+        assert_eq!(info.title, "Sign in");
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_starts_the_configured_browser_and_drives_its_page_target() {
+        use crate::page;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        let (port, server) = page_target_server();
+        let home = tempfile::tempdir().unwrap();
+        let profile = home.path();
+        let exe = home.path().join("fixture-browser");
+        let script = format!(
+            "#!/bin/sh\nfor flag in --headless=new --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-gpu --disable-extensions --disable-background-networking --disable-sync --mute-audio --disable-popup-blocking; do\n  case \" $* \" in *\" $flag \"*) ;; *) exit 3 ;; esac\ndone\ncase \" $* \" in *\" --user-data-dir=\"*) ;; *) exit 4 ;; esac\nfor last; do :; done\n[ \"$last\" = \"about:blank\" ] || exit 5\ndata=\"\"\nfor arg; do case \"$arg\" in --user-data-dir=*) data=\"${{arg#--user-data-dir=}}\" ;; esac; done\necho $$ > \"$data/pid\"\nprintf '%s\\n/devtools/browser/fixture\\n' {port} > \"$data/DevToolsActivePort\"\nexec sleep 30\n"
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(profile.join("config.yaml"), format!("browser:\n  executable: {}\n", exe.display())).unwrap();
+        let root = profile.join("browser-sandbox").join("chat-1");
+        let mut session = page::launch(profile, &root, Duration::from_secs(5)).unwrap();
+        let (info, _masks) = session.navigate("https://example.test", "https://example.test").unwrap();
+        assert_eq!(info.title, "Sign in");
+        assert_eq!(session.origin(), "https://example.test");
+        assert!(root.join("profile").is_dir(), "the browser gets its own user-data directory");
+        #[cfg(target_os = "linux")]
+        let process = {
+            let pid = std::fs::read_to_string(root.join("profile/pid")).unwrap();
+            std::path::Path::new("/proc").join(pid.trim())
+        };
+        #[cfg(target_os = "linux")]
+        assert!(process.exists());
+        drop(session);
+        #[cfg(target_os = "linux")]
+        assert!(!process.exists(), "dropping a session must reap its browser");
+        server.join().unwrap();
+    }
+}

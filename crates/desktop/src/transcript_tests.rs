@@ -26,6 +26,22 @@ fn conversation(count: usize) -> History {
 }
 
 #[test]
+fn text_and_attachment_only_prompts_both_remain_visible() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.history = conversation(2);
+        let turn = &mut app.history.turns[1];
+        turn.prompt.clear();
+        turn.attachments.push(serde_json::from_value(json!({
+            "name": "notes.txt", "digest": "0".repeat(64), "media_type": "text/plain", "bytes": 4
+        })).unwrap());
+        let visible = element_texts(app.transcript(false));
+        assert!(visible.iter().any(|text| text == "Question 0"));
+        assert!(visible.iter().any(|text| text == "notes.txt"));
+    });
+}
+
+#[test]
 fn failed_turn_shows_the_reason_and_how_to_retry() {
     isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
