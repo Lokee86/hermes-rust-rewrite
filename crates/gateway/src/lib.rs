@@ -72,7 +72,13 @@ pub use status_report::capture_report_environment;
 mod socket_events;
 mod socket_dispatch;
 mod reply_hold;
+mod text_batch;
 mod turn_control;
+impl text_batch::TextChunk for Event {
+    fn text(&mut self) -> Option<&mut String> {
+        match self { Event::Text(text) => Some(text), _ => None }
+    }
+}
 mod client_hello;
 mod worker_executions;
 use authority::{Authority, Claim, Receipt};
@@ -4235,6 +4241,7 @@ impl Shared {
         self.emit(&session, "message.start", json!({"turn_id":stream.id}));
         self.emit(&session, "session.info", self.info(&session));
         let (tx, rx) = async_channel::bounded(1024);
+        let mut queue = text_batch::EventQueue::new(rx);
         let python = if restricted { None } else { tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
@@ -4309,7 +4316,7 @@ impl Shared {
                                 cancel.cancel();
                             }
                         },
-                        event=rx.recv() => if !restricted && let Ok(event)=event {
+                        event=queue.recv() => if !restricted && let Ok(event)=event {
                             self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
                         },
                     }
@@ -4338,8 +4345,8 @@ impl Shared {
         };
         feedback_stop.cancel();
         // Cancelled children may still forward events. Reject new sends before the final drain.
-        rx.close();
-        while let Ok(event) = rx.try_recv() {
+        queue.close();
+        while let Some(event) = queue.try_recv() {
             if !restricted {
                 self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
             }

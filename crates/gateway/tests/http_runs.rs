@@ -82,11 +82,13 @@ impl Provider {
                     .is_some_and(|text| text.contains("stream sentinel"))
                 {
                     let mut body = String::new();
-                    for index in 0..520 {
+                    for index in 0..300 {
+                        // Chunks over the delta batch bound each publish their own
+                        // frame, so the stream still outruns the replay ring.
                         let text = if index == 0 {
-                            "RUN_SNAPSHOT_SENTINEL_"
+                            "RUN_SNAPSHOT_SENTINEL_".to_owned()
                         } else {
-                            "x"
+                            "x".repeat(2500)
                         };
                         body.push_str(&format!("data: {}\n\n", json!({
                             "choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]

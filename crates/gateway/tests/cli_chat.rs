@@ -34,6 +34,9 @@ use tokio::{
 };
 
 const DEADLINE: Duration = Duration::from_secs(20);
+
+#[path = "cli_chat/streaming.rs"]
+mod streaming;
 const PROFILE: &str = "cli-clock";
 const MODEL: &str = "fixture-model";
 const PROMPT: &str = "Read the clock.";

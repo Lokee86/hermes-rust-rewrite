@@ -756,6 +756,13 @@ A session's `replay_epoch` changes whenever its in-memory event stream is recrea
 
 Events use `{"jsonrpc":"2.0","method":"event","params":{"type":"message.delta","session_id":"…","seq":3,"replay_epoch":"…","execution_generation":1,"payload":{"text":"hello","turn_id":"…","segment":0,"offset":0}}}`. Delta offsets count UTF-16 code units, matching the first-party renderer; interim segments have independent offsets. Complete events use upstream statuses `complete`, `error` or `interrupted`. Approval events expose both canonical `prompt_id` and legacy `request_id`.
 
+Reply text the engine has already queued for one turn is published as one `message.delta` per
+batch: the chunk that opens a text run keeps its own delta, chunks queued behind it fold into
+the next one up to 4 KiB, and a non-text event ends the batch and keeps its place. A batch
+carries its first chunk's offset, so client offsets stay contiguous, and a provider that
+returns a whole reply in immediate chunks no longer fills the backlog or forces a recovery
+snapshot.
+
 When a turn reaches inference, `message.complete` and its durable receipt include a `route` object with the effective `provider` scope and `model`. CLIProxyAPI routes also report their group and wire when applicable. The reported route can reflect a fallback from the saved primary selection.
 
 ## Stock client OpenRPC changes (56b897886c)
