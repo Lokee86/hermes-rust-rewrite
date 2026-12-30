@@ -87,6 +87,7 @@ use mercury_engine::{
     Attachment, ConversationWriter,
     memory_capture::{CaptureBinding, PendingMemoryCapture},
     models::{GenerationOptions, NativeRoute},
+    stage_timings::{self, StageName},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -5483,6 +5484,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
                     }
                 }
                 event = events.next() => {
+                    let _delivery = stage_timings::stage(StageName::Delivery);
                     if publish_socket_event(
                         &writer_shared, &mut sink, &writer_peer, &event, &writer_revoked,
                     ).await.is_err() {

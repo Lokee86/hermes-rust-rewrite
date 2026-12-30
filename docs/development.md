@@ -176,6 +176,21 @@ $env:MERCURY_JOURNEY_LIMITS = (Resolve-Path "crates/desktop/tests/desktop_journe
 cargo test --locked -p mercury-desktop --features ui-test --test desktop_journey -- --ignored --nocapture --test-threads=1
 ```
 
+## Measure interactive chat latency
+
+`benchmarks/chat_latency.py` drives one persistent `mercury-gateway gateway chat --interactive` connection against a loopback OpenAI-compatible fixture that answers `OK` immediately. It needs no account: the script starts the built gateway on a throwaway profile, records provider arrival in its own process and reads the CLI's JSON Lines. Build the gateway binary first, then measure a short and a long conversation and summarize both:
+
+```sh
+cargo build --locked -p mercury-gateway --bin mercury-gateway
+python benchmarks/chat_latency.py --gateway target/debug/mercury-gateway.exe --label short --turns 100 --out benchmarks/results/chat-latency-short.jsonl
+python benchmarks/chat_latency.py --gateway target/debug/mercury-gateway.exe --label long --turns 100 --history-turns 40 --history-chars 2000 --out benchmarks/results/chat-latency-long.jsonl
+python benchmarks/chat_latency.py --summarize benchmarks/results/chat-latency-short.jsonl benchmarks/results/chat-latency-long.jsonl
+```
+
+Each turn records milliseconds from input submission to acceptance, provider arrival, first text and completion, plus provider time from arrival to first text. Every sample stays in the JSONL file and the summary lists turns over one second as outliers. `--cancellations N` adds cancel checks: the fixture streams one partial delta and keeps the response open, `:cancel` stops the admission, the check times the terminal interruption and requires the next turn to complete.
+
+Set `MERCURY_STAGE_TIMINGS=1` for the gateway to print one aggregate `MERCURY_STAGE_TIMINGS` JSON line to stderr when it drains; the harness sets it for its gateway. The line carries a count, total and maximum in microseconds for `admission.hooks`, `admission`, `admission.lock`, `catalog.wait`, `database.wait`, `persistence`, `history.prepare` and `delivery`. Only stage names and durations are kept: prompts, credentials and paths never enter the summary. Disabled, a sample reads no clock and takes no lock.
+
 ## Refresh the desktop guide captures
 
 For Chinese captures, start with a separate empty `MERCURY_DATA_DIR` for each script. Put `{"language":"zh-Hans"}` or `{"language":"zh-Hant"}` in its `appearance-preferences.json`, set `MERCURY_SHOTS` to an empty output directory and `HERMES_HOME` to a disposable upstream home. Run `cargo test --locked -p mercury-desktop --lib -- screens::capture_screens --exact --ignored`. Compare the welcome screen, model setup, command picker and compact settings layout in both sets.
