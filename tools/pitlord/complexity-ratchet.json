@@ -112,7 +112,7 @@
     "crates/gateway/src/messaging/voice_codec.rs#decode_voice_note": 28,
     "crates/gateway/src/messaging/voice_codec.rs#wav_pcm_format": 28,
     "crates/gateway/src/methods/connectors.rs#connectors_tools": 29,
-    "crates/gateway/src/methods/dispatch.rs#profile_method": 396,
+    "crates/gateway/src/methods/dispatch.rs#profile_method": 395,
     "crates/gateway/src/methods/images.rs#image_dimensions": 36,
     "crates/gateway/src/methods/images.rs#native_pdf_attach": 30,
     "crates/gateway/src/methods/mcp.rs#add": 38,
