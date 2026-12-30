@@ -9,6 +9,37 @@ const MEMBER_WRITES: &[&str] = &[
     "session.set_hidden", "session.workspace.move", "terminal.resize", "llm.oneshot",
 ];
 
+/// A legacy Bot Mode client re-sends the session's active model through
+/// `config.set` before a turn, optionally with a `--provider` suffix. Only the
+/// exact active selection is a no-op; any other model, provider or reset is
+/// still refused for legacy clients and never changes provider settings.
+fn legacy_model_selection_matches(config: &Config, settings: &Settings, value: &str) -> bool {
+    let (model, provider) = match value.split_once(" --provider ") {
+        Some((model, provider)) => {
+            let provider = provider.trim();
+            (model.trim(), (!provider.is_empty()).then_some(provider))
+        }
+        None => (value.trim(), None),
+    };
+    if model.is_empty() || model != config.model.trim() {
+        return false;
+    }
+    let Some(provider) = provider else { return true; };
+    let endpoint = settings.model_endpoint.as_ref().and_then(|endpoint| endpoint.id.as_deref());
+    let group = settings.generation_options.provider_group.as_deref();
+    if provider == provider_name(config, endpoint, group) {
+        return true;
+    }
+    if endpoint.is_none() {
+        return provider == provider_label(config) || matches!(provider, "current" | "cpa-current");
+    }
+    match (endpoint, group) {
+        (Some(id), None) => provider == format!("endpoint:{id}"),
+        (Some(id), Some(group)) => provider == format!("endpoint:{id}:{group}"),
+        _ => false,
+    }
+}
+
 impl Peer {
     fn profile_write_allowed(&self, method: &str) -> bool {
         self.local_native || (self.member.is_some() && MEMBER_WRITES.contains(&method))
@@ -76,7 +107,14 @@ impl Shared {
         }
         match self.worker_plugin.filter(|p| p.methods.contains(&method)) {
             Some(plugin) => self.worker_plugin_method(plugin, method, params, peer).await,
-            None => self.profile_method(method, params, peer).await,
+            None => {
+                if method == "config.set"
+                    && let Some(reply) = self.legacy_model_selection_noop(params, peer).await?
+                {
+                    return Ok(reply);
+                }
+                self.profile_method(method, params, peer).await
+            }
         }
     }
 
@@ -537,6 +575,29 @@ impl Shared {
                     && (params["action"].is_null() || params["action"] == "list")));
         let discovery = method == "profiles.list" && peer.legacy_owner(crate::permissions::SocketAuth::DirectLocalToken);
         startup_read || stock_read || discovery
+    }
+
+    async fn legacy_model_selection_noop(&self, params: &Value, peer: &Peer) -> Result<Option<Value>, RpcError> {
+        if !peer.legacy_owner(crate::permissions::SocketAuth::DirectLocalToken)
+            && !peer.legacy_owner(crate::permissions::SocketAuth::Ticket)
+        {
+            return Ok(None);
+        }
+        if !matches!(config_key(params), Ok(key) if key == "model") {
+            return Ok(None);
+        }
+        let (Some(value), Some(session_id)) = (params["value"].as_str(), params["session_id"].as_str()) else {
+            return Ok(None);
+        };
+        let Some(session) = self.sessions.lock().await.get(session_id).cloned() else {
+            return Ok(None);
+        };
+        let matches = {
+            let settings = lock(&session.settings);
+            let config = lock(&session.config);
+            legacy_model_selection_matches(&config, &settings, value)
+        };
+        Ok(matches.then(|| json!({"key":"model","value":value,"scope":"session"})))
     }
 
     fn check_profile_control(&self, method: &str, params: &Value, peer: &Peer) -> Result<(), RpcError> {

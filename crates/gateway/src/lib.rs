@@ -2965,7 +2965,7 @@ impl Shared {
         Ok(json!({"lines":lines,"nous_lines":[],"nous_route":nous_route,"nous_usage":Value::Null}))
     }
 
-    fn hidden_mobile_chat(params: &Value, peer: &Peer) -> Result<bool, RpcError> {
+    fn profile_default_chat(params: &Value, peer: &Peer) -> Result<(bool, bool), RpcError> {
         let flag = |name: &str| match &params[name] {
             Value::Null => Ok(false),
             Value::Bool(value) => Ok(*value),
@@ -2973,16 +2973,24 @@ impl Shared {
         };
         let hidden = flag("hidden")?;
         let follow = flag("follow_profile_config")?;
-        if !hidden && !follow { return Ok(false); }
-        if !hidden || !follow || !peer.legacy_owner(permissions::SocketAuth::DirectLocalToken)
-            || ["model", "provider", "generation_options", "reasoning_effort"].iter().any(|key| !params[*key].is_null())
-        {
-            return Err(RpcError::unsupported("Only hidden mobile chats using profile defaults are supported"));
+        if !hidden && !follow { return Ok((false, false)); }
+        if !follow {
+            return Err(RpcError::unsupported("Hidden chats require follow_profile_config"));
         }
-        Ok(true)
+        if !peer.legacy_owner(permissions::SocketAuth::DirectLocalToken) {
+            return Err(RpcError::unsupported(
+                "Profile-default chats require the direct local profile owner",
+            ));
+        }
+        if ["model", "provider", "generation_options", "reasoning_effort"].iter().any(|key| !params[*key].is_null()) {
+            return Err(RpcError::unsupported(
+                "Profile-default chats cannot override model, provider, or generation options",
+            ));
+        }
+        Ok((hidden, true))
     }
 
-    fn validate_create_options(params: &Value, peer: &Peer) -> Result<bool, RpcError> {
+    fn validate_create_options(params: &Value, peer: &Peer) -> Result<(bool, bool), RpcError> {
         reject_options(
             params,
             &[
@@ -3024,11 +3032,11 @@ impl Shared {
                 "Service tier selection is not implemented by this provider runtime",
             ));
         }
-        Self::hidden_mobile_chat(params, peer)
+        Self::profile_default_chat(params, peer)
     }
 
     async fn create(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
-        let hidden = Self::validate_create_options(params, peer)?;
+        let (hidden, follow) = Self::validate_create_options(params, peer)?;
         let provider_name = optional_string(params, "provider")?.unwrap_or_default();
         let mut provider = self.select_model_provider(provider_name, peer.local_native)?;
         let title = optional_string(params, "title")?
@@ -3102,9 +3110,9 @@ impl Shared {
         } else if options.provider_group.is_some() {
             return Err(RpcError::invalid("Provider groups require CLIProxyAPI"));
         }
-        // A hidden client chat resolves the profile route on open. Persisting a
+        // A profile-default client chat resolves the profile route on open. Persisting a
         // named endpoint or an unbound group would pin the old profile choice.
-        if hidden {
+        if follow {
             provider.endpoint = None;
             provider.group = None;
             options.provider_group = None;
