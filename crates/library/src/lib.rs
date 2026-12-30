@@ -16,6 +16,7 @@ mod import;
 mod lifecycle;
 mod native_backup;
 mod storage;
+mod storage_probe;
 
 pub use import::{
     MessagingPackageStatus,
@@ -24,6 +25,7 @@ pub use import::{
 };
 pub use branches::{BranchBusy, BranchOrigin};
 pub use catalog_snapshot::CatalogSnapshot;
+pub use storage_probe::StorageMark;
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
 pub use lifecycle::{ArchiveFilter, DeletionArchive, DeletionGuard, GuardedDeletion, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, NativeRestoreRequest, NativeRestoreTarget, inspect_native_backup};
@@ -1014,6 +1016,8 @@ impl Library {
         catalog_probe::bump(&catalog_probe::DIRECTORY_CHECKS);
         ensure!(safe_id(id), "Invalid native conversation identifier");
         let directory = self.root.join("sessions").join(id);
+        #[cfg(test)]
+        storage_probe::DIRECTORY_CHECKS.with(|checks| checks.set(checks.get() + 1));
         ensure!(
             !fs::symlink_metadata(&directory)
                 .context("The conversation directory is missing")?

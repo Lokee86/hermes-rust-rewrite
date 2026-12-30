@@ -280,3 +280,92 @@ async fn expired_grace_releases_lock_and_retry_keeps_the_original_receipt() {
     recovered.close();
     host.shutdown().await.unwrap();
 }
+
+
+async fn wait_state(owner: &OwnerConnection, wanted: &str) -> Value {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let value = owner.readiness().await.unwrap();
+            if value["state"] == wanted && value["reasons"][0]["code"] != "pending" {
+                return value;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("readiness never reached {wanted}"))
+}
+
+async fn health_response(http: &reqwest::Client, owner: &OwnerConnection) -> (reqwest::StatusCode, Value) {
+    let response = http.get(format!("{}/health", owner.api_base_url())).send().await.unwrap();
+    let status = response.status();
+    (status, response.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn an_unreadable_store_degrades_health_until_the_directory_is_restored() {
+    let sandbox = TempDir::new().unwrap();
+    let profiles = Library::open(sandbox.path().join("data")).unwrap();
+    let home = profiles.create_profile("alpha").unwrap().path;
+    let provider = Provider::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let owner = host.start_profile(config(&home, &provider)).await.unwrap();
+    assert_eq!(wait_state(&owner, "ready").await["state"], "ready");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let (status, body) = health_response(&http, &owner).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+
+    let sessions = home.join("sessions");
+    let parked = home.join("sessions.parked");
+    std::fs::rename(&sessions, &parked).unwrap();
+    let degraded = wait_state(&owner, "degraded").await;
+    assert!(degraded["reasons"].as_array().unwrap().iter().any(|reason| {
+        reason["component"] == "storage" && reason["code"] == "unavailable"
+    }), "{degraded}");
+    let (status, body) = health_response(&http, &owner).await;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["state"], "degraded");
+    assert!(body.get("reasons").is_none());
+
+    std::fs::rename(&parked, &sessions).unwrap();
+    assert_eq!(wait_state(&owner, "ready").await["state"], "ready");
+    let (status, body) = health_response(&http, &owner).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_external_catalog_change_degrades_health_until_the_store_is_repaired() {
+    let sandbox = TempDir::new().unwrap();
+    let profiles = Library::open(sandbox.path().join("data")).unwrap();
+    let home = profiles.create_profile("alpha").unwrap().path;
+    let provider = Provider::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let owner = host.start_profile(config(&home, &provider)).await.unwrap();
+    assert_eq!(wait_state(&owner, "ready").await["state"], "ready");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert_eq!(health_response(&http, &owner).await.0, reqwest::StatusCode::OK);
+
+    let db = rusqlite::Connection::open(home.join("mercury.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let body: String = db
+        .query_row("SELECT body FROM documents WHERE name = 'catalog'", [], |row| row.get(0))
+        .unwrap();
+    db.execute("UPDATE documents SET body = '{', revision = revision + 1 WHERE name = 'catalog'", [])
+        .unwrap();
+    let degraded = wait_state(&owner, "degraded").await;
+    assert!(degraded["reasons"].as_array().unwrap().iter().any(|reason| {
+        reason["component"] == "storage" && reason["code"] == "unavailable"
+    }), "{degraded}");
+    let (status, public) = health_response(&http, &owner).await;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{public}");
+    assert_eq!(public["state"], "degraded");
+    assert!(public.get("reasons").is_none());
+
+    db.execute("UPDATE documents SET body = ?1, revision = revision + 1 WHERE name = 'catalog'", [&body])
+        .unwrap();
+    assert_eq!(wait_state(&owner, "ready").await["state"], "ready");
+    assert_eq!(health_response(&http, &owner).await.0, reqwest::StatusCode::OK);
+    drop(db);
+    host.shutdown().await.unwrap();
+}
