@@ -7,6 +7,29 @@ use reliquary_governance::{PolicyCatalog, ProfileId, ScopeId, VerifiedIdentity};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Absent catalog entries are distinct from packages that fail verification.
+/// Each adapter decides whether a package must be offered for its platform.
+pub fn verified_platform_version(root: &Path, name: &str) -> Result<Option<String>> {
+    use mercury_engine::plugins::{self, PluginSource, ProvenanceState};
+
+    let catalog = plugins::updates::catalog_for_review(root)?;
+    let mut rows = catalog.into_iter().filter(|row| row.name == name);
+    let Some(row) = rows.next() else { return Ok(None) };
+    ensure!(rows.next().is_none(), "Multiple {name} catalog entries");
+    ensure!(row.category == "platform", "{name} is not a platform package");
+    let source = PluginSource::from_catalog(&row.entry)?;
+    let mut packages = plugins::installed(root)?.into_iter().filter(|p| p.name == name);
+    let package = packages.next().with_context(|| format!("{name} catalog package is not installed in this profile"))?;
+    ensure!(packages.next().is_none(), "Multiple {name} installations");
+    ensure!(
+        package.provenance.as_ref().map(|p| &p.source) == Some(&source)
+            && plugins::provenance_status(root, &package).state == ProvenanceState::Trusted,
+        "{name} catalog package is not trusted"
+    );
+    ensure!(package.enabled, "{name} catalog package is installed but disabled");
+    Ok(Some(package.version))
+}
+
 /// An optional local messaging queue can commit its own state in the same
 /// profile transaction as the gateway notification. Only the owner sends.
 #[derive(Clone, Copy)]

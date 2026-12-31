@@ -276,6 +276,10 @@ async fn bundled_gateway_registers_discord_for_the_profile_owner() {
     for method in ["list", "create", "update"] {
         assert!(methods.contains(&json!(format!("messaging.profile.discord.{method}"))));
         assert_eq!(
+            methods.contains(&json!(format!("messaging.profile.irc.{method}"))),
+            cfg!(feature = "irc")
+        );
+        assert_eq!(
             methods.contains(&json!(format!("messaging.profile.signal.{method}"))),
             cfg!(feature = "signal")
         );

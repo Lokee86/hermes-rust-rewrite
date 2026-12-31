@@ -26,6 +26,18 @@ Split text into `PRIVMSG` frames on UTF-8 boundaries, accounting for server wire
 
 Use a scripted IRC endpoint and real profile owner. Verify partial frames, registration, membership changes, account/CASEMAPPING, inherited nick refusal, TLS failures, malformed lines, CRLF injection prevention, duplicate message IDs and intentional repeats without IDs. Break the socket before and after a write, verify uncertain sends are held and receipt scope is enforced. Repeat with server echo and bounded history where enabled. Run shared conformance and `cargo test --locked --workspace`. Use a current supported server with real clients for DM and channel mention, scoped text control, multiline output, reconnect, denied nick or actor and home notification. Record negotiated capabilities and confirm any advertised fallback or enhanced claims. [Hermes IRC fixtures](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/tests/gateway/test_irc_adapter.py)
 
+## Implementation status
+
+The stock plugin lives in [`crates/plugins/irc`](../plugins/irc/src/lib.rs) as `mercury-irc-plugin` and is registered by the gateway's optional `irc` feature with platform key `irc`. The loopback fixture tests cover TLS with a private CA, private plaintext, server PASS/SASL/NickServ enrollment, nick fallback, CASEMAPPING, membership changes, CTCP ACTION and refusal, own-echo suppression, duplicate `msgid` and intentional repeats, bounded splitting, echo/labeled-response receipts, write-only submitted delivery under `delivery.submitted`, uncertain sends, WHOIS account-to-nick mapping, and CHATHISTORY repair or gap reporting.
+
+Limitations:
+
+- The bundled catalog has no `irc` package, so the stock plugin is available without one. If a profile catalog offers an `irc` platform package, it must be installed, trusted and enabled.
+- Interactive approval and clarification prompts require `echo-message` or `labeled-response`; on a basic server, prompt and model-menu preparation is refused as unsupported.
+- History repair requires `chathistory` (or `draft/chathistory`) and a stored `msgid` cursor. Without them, reconnect reports a gap.
+- DCC, native media, reactions, typing, threads and editable streaming are out of scope.
+- Live acceptance with real IRC clients remains to be run.
+
 ## Scope
 
 The IRC reference is plain text. Exclude DCC and native media, reactions, typing, threaded or editable streaming, old config compatibility, standalone senders and Desktop UI. [Backend parity scope](../../BACKEND_PARITY_PLAN.md#scope)

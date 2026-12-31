@@ -5873,6 +5873,7 @@ dependencies = [
  "mercury-gateway-core",
  "mercury-handoff-plugin",
  "mercury-image-plugin",
+ "mercury-irc-plugin",
  "mercury-kanban-plugin",
  "mercury-library",
  "mercury-local-prompt-history-plugin",
@@ -5969,6 +5970,28 @@ version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "serde_json",
+]
+
+[[package]]
+name = "mercury-irc-plugin"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "flate2",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mutants",
+ "rcgen",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

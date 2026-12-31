@@ -30,6 +30,8 @@ const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
     mercury_whatsapp_plugin::CLOUD_ADAPTER,
     #[cfg(feature = "relay")]
     mercury_relay_plugin::STOCK_ADAPTER,
+    #[cfg(feature = "irc")]
+    mercury_irc_plugin::STOCK_ADAPTER,
     #[cfg(feature = "signal")]
     mercury_signal_plugin::STOCK_ADAPTER,
     #[cfg(feature = "feishu")]
