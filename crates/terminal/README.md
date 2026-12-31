@@ -211,3 +211,5 @@ Choose `once` only for a reviewed action you intend to permit. For a clarificati
 ## Test
 
 `cargo test --locked -p mercury-cli` exercises the editor, rendering and command handling. Process tests use a disposable store, a loopback model and a pseudo-terminal. They do not require a paid model or live messaging account.
+
+Run `cargo test --locked -p mercury-cli --bin mercury-cli scrollbar` to check the transcript scrollbar. The renderer tests cover thumb position, exact-fit hiding, and alignment beside wide text and blank rows.
