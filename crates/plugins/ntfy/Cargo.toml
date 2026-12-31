@@ -20,6 +20,7 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 mercury-engine = { path = "../../engine" }
+mutants = "0.0.3"
 axum = "0.8"
 flate2 = "1"
 mercury-gateway-core = { path = "../../gateway/core", features = ["test-support"] }

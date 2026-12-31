@@ -28,11 +28,11 @@ const PLATFORM: &str = "ntfy";
 const DEFAULT_ENDPOINT: &str = "https://ntfy.sh";
 const DEFAULT_MAX_BYTES: usize = 4_096;
 const MAX_CA_CERT: u64 = 1024 * 1024;
-pub(crate) const EVIDENCE_MS: i64 = 30 * 60 * 1000;
+pub(crate) const EVIDENCE_MS: i64 = 1_800_000;
 pub(crate) const STREAM: &str = "ntfy-inbound";
 pub(crate) const ECHO_TAG_PREFIX: &str = "mercury-echo-";
-pub(crate) const ECHO_TTL_MS: i64 = 24 * 60 * 60 * 1000;
-pub(crate) const PENDING_ECHO_TTL_MS: i64 = 60 * 60 * 1000;
+pub(crate) const ECHO_TTL_MS: i64 = 86_400_000;
+pub(crate) const PENDING_ECHO_TTL_MS: i64 = 3_600_000;
 
 pub const STOCK_ADAPTER: StockAdapter = StockAdapter {
     platform: PLATFORM,
@@ -160,10 +160,6 @@ impl Settings {
         }
         let home = self.home_room();
         (home.chat == room_chat).then_some(publish)
-    }
-
-    pub(crate) fn same_topic(&self) -> bool {
-        self.inbound_topic.as_deref() == Some(self.publish_topic())
     }
 
     pub(crate) fn max_bytes(&self) -> usize {

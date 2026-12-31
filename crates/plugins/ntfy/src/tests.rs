@@ -15,8 +15,8 @@ use mercury_engine::plugins::{Installed, PluginProvenance, PluginSource, updates
 use mercury_gateway_core::{
     RunningGateway,
     messaging::{
-        DeliveryBody, DeliveryIntent, EnrollmentCredential, Message, PreparationFailure, Room,
-        RoomKind,
+        Adapter, DeliveryBody, DeliveryIntent, EnrollmentCredential, Message, PreparationFailure,
+        Room, RoomKind,
         test_support::{Model, dispatch},
     },
 };
@@ -64,6 +64,9 @@ struct Service {
     subscribe_requests: Vec<(String, Option<String>, Option<String>)>,
     subscribe_status: Option<u16>,
     publish_status: Option<u16>,
+    retry_after: Option<u64>,
+    publish_pad_to: Option<usize>,
+    subscribe_error_pad: Option<usize>,
     open_topic: Option<String>,
     echo_mode: EchoMode,
 }
@@ -94,6 +97,9 @@ impl Fixture {
             subscribe_requests: Vec::new(),
             subscribe_status: None,
             publish_status: None,
+            retry_after: None,
+            publish_pad_to: None,
+            subscribe_error_pad: None,
             open_topic: None,
             echo_mode: EchoMode::None,
         }));
@@ -131,6 +137,18 @@ impl Fixture {
         self.service.lock().unwrap().publish_status = status;
     }
 
+    fn set_retry_after(&self, seconds: Option<u64>) {
+        self.service.lock().unwrap().retry_after = seconds;
+    }
+
+    fn set_publish_pad_to(&self, bytes: Option<usize>) {
+        self.service.lock().unwrap().publish_pad_to = bytes;
+    }
+
+    fn set_subscribe_error_pad(&self, bytes: Option<usize>) {
+        self.service.lock().unwrap().subscribe_error_pad = bytes;
+    }
+
     fn set_open_topic(&self, topic: Option<&str>) {
         self.service.lock().unwrap().open_topic = topic.map(str::to_owned);
     }
@@ -159,6 +177,17 @@ impl Fixture {
     fn push_raw(&self, line: &str) {
         send_raw(&self.service, line);
     }
+
+    // A raw stream segment: no implicit newline, so a line can span reads.
+    fn push_segment(&self, data: &str) {
+        let line = data.to_owned();
+        let mut service = self.service.lock().unwrap();
+        service.events.push(StreamEvent {
+            id: None,
+            line: line.clone(),
+        });
+        let _ = service.stream.send(line);
+    }
 }
 
 fn authorized(headers: &HeaderMap) -> bool {
@@ -166,6 +195,13 @@ fn authorized(headers: &HeaderMap) -> bool {
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         == Some(&format!("Bearer {TOKEN}"))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }
 
 fn now_secs() -> i64 {
@@ -232,7 +268,7 @@ async fn publish(
         .get("x-tags")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let (id, status, echo_mode) = {
+    let (id, status, echo_mode, retry_after, pad_to) = {
         let mut service = service.lock().unwrap();
         service.serial += 1;
         let id = format!("ntfy-msg-{}", service.serial);
@@ -242,10 +278,23 @@ async fn publish(
             markdown,
             tags: tags.clone(),
         });
-        (id, service.publish_status, service.echo_mode)
+        (
+            id,
+            service.publish_status,
+            service.echo_mode,
+            service.retry_after,
+            service.publish_pad_to,
+        )
     };
     if let Some(status) = status {
-        return (StatusCode::from_u16(status).unwrap(), "publish failed").into_response();
+        let mut response =
+            (StatusCode::from_u16(status).unwrap(), "publish failed").into_response();
+        if let Some(seconds) = retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, seconds.to_string().parse().unwrap());
+        }
+        return response;
     }
     match echo_mode {
         EchoMode::None => {}
@@ -265,7 +314,14 @@ async fn publish(
             });
         }
     }
-    Json(json!({"id": id, "topic": topic})).into_response()
+    let mut value = json!({"id": id, "topic": topic});
+    if let Some(size) = pad_to {
+        let overhead = value.to_string().len() + 9;
+        if size > overhead {
+            value["pad"] = json!("x".repeat(size - overhead));
+        }
+    }
+    Json(value).into_response()
 }
 
 async fn subscribe(
@@ -277,7 +333,7 @@ async fn subscribe(
     if !authorized(&headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    let (status, receiver, replay, open_topic) = {
+    let (status, receiver, replay, open_topic, retry_after, error_pad) = {
         let mut service = service.lock().unwrap();
         service.subscribe_requests.push((
             topic.clone(),
@@ -309,10 +365,27 @@ async fn subscribe(
             Vec::new()
         };
         let open_topic = service.open_topic.clone().unwrap_or_else(|| topic.clone());
-        (status, receiver, replay, open_topic)
+        (
+            status,
+            receiver,
+            replay,
+            open_topic,
+            service.retry_after,
+            service.subscribe_error_pad,
+        )
     };
     if let Some(status) = status {
-        return (StatusCode::from_u16(status).unwrap(), "subscribe failed").into_response();
+        let mut body = "subscribe failed".to_owned();
+        if let Some(pad) = error_pad {
+            body.push_str(&"x".repeat(pad));
+        }
+        let mut response = (StatusCode::from_u16(status).unwrap(), body).into_response();
+        if let Some(seconds) = retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, seconds.to_string().parse().unwrap());
+        }
+        return response;
     }
     let open = format!("{}\n", json!({"event":"open","topic":open_topic}));
     let initial =
@@ -553,6 +626,17 @@ fn truncation_is_unicode_safe_and_bounded() {
     assert!(cut.ends_with("\n[truncated]"));
     assert!(cut.is_char_boundary(cut.len()));
     assert_eq!(truncate("short", 20), "short");
+    // Exactly max_bytes stays whole; one byte over drops to a boundary cut.
+    assert_eq!(truncate("abc", 3), "abc");
+    assert_eq!(truncate("abcd", 3), "abc");
+    // max_bytes at the suffix length never appends the suffix.
+    assert_eq!(truncate(&"a".repeat(20), 12), "a".repeat(12));
+    assert_eq!(truncate(&"a".repeat(20), 13), "a
+[truncated]");
+    assert_eq!(truncate(&"a".repeat(20), 15), "aaa
+[truncated]");
+    assert_eq!(truncate("🪐🪐🪐", 8), "🪐🪐");
+    assert_eq!(truncate("🪐🪐🪐", 7), "🪐");
 }
 
 #[test]
@@ -663,6 +747,13 @@ fn preparation_rejects_unapproved_rooms_and_edits() {
     let reply = || DeliveryBody::Reply(Message::text("hello"));
     assert!(prepare(&settings, &intent("in", RoomKind::Direct, reply())).is_ok());
     assert!(prepare(&settings, &intent("out", RoomKind::Direct, reply())).is_ok());
+    // Threads are not sendable even on a direct room in a mapped topic.
+    let mut threaded = intent("in", RoomKind::Direct, reply());
+    threaded.room.thread = Some("thread-1".into());
+    assert!(matches!(
+        prepare(&settings, &threaded),
+        Err(PreparationFailure::Rejected)
+    ));
     assert!(matches!(
         prepare(&settings, &intent("other", RoomKind::Direct, reply())),
         Err(PreparationFailure::Rejected)
@@ -1288,3 +1379,594 @@ async fn disabling_adapter_stops_input() {
     assert!(fixture.published().is_empty());
     gateway.shutdown().await.unwrap();
 }
+
+#[test]
+fn scope_keys_are_deterministic_hex_and_input_dependent() {
+    let key = crate::scope_key(&["alpha", "beta"]);
+    assert_eq!(key.len(), 16);
+    assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(key, crate::scope_key(&["alpha", "beta"]));
+    assert_ne!(key, crate::scope_key(&["alpha", "gamma"]));
+    // Parts are length-separated: ("ab","c") and ("a","bc") must differ.
+    assert_ne!(
+        crate::scope_key(&["ab", "c"]),
+        crate::scope_key(&["a", "bc"])
+    );
+}
+
+#[test]
+fn connection_keys_and_topic_scopes_track_the_endpoint_and_topics() {
+    let make = |inbound: &str, publish: &str| {
+        serde_json::from_value::<Settings>(json!({
+            "role": "bidirectional",
+            "endpoint": "https://ntfy.example",
+            "inbound_topic": inbound,
+            "publish_topic": publish
+        }))
+        .unwrap()
+    };
+    let a = make("in-a", "out-a");
+    let b = make("in-b", "out-a");
+    let key = a.connection_key();
+    assert_eq!(key.len(), 16);
+    assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(key, a.connection_key());
+    assert_ne!(key, b.connection_key());
+    let publish_only = serde_json::from_value::<Settings>(json!({
+        "role": "publish_only",
+        "endpoint": "https://ntfy.example",
+        "publish_topic": "out-a"
+    }))
+    .unwrap();
+    assert_ne!(key, publish_only.connection_key());
+    assert_eq!(a.topic_scope("in-a").len(), 16);
+    assert_ne!(a.topic_scope("in-a"), a.topic_scope("out-a"));
+}
+
+#[test]
+fn endpoint_urls_require_https_or_an_explicit_loopback_port() {
+    let endpoint_url = |endpoint: &str| {
+        serde_json::from_value::<Settings>(json!({
+            "role": "publish_only",
+            "endpoint": endpoint,
+            "publish_topic": "alerts"
+        }))
+        .unwrap()
+        .endpoint_url()
+    };
+    assert!(endpoint_url("https://ntfy.example").is_ok());
+    assert!(endpoint_url("http://localhost:8080").is_ok());
+    assert!(endpoint_url("http://127.0.0.1:8080/base/path").is_ok());
+    // Plain http only survives with an explicit loopback port.
+    assert!(endpoint_url("http://localhost").is_err());
+    assert!(endpoint_url("http://ntfy.example").is_err());
+    assert!(endpoint_url("http://ntfy.example:8080").is_err());
+    // Credentials, query, and fragments are never allowed.
+    assert!(endpoint_url("https://user@ntfy.example").is_err());
+    assert!(endpoint_url("https://user:pass@ntfy.example").is_err());
+    assert!(endpoint_url("https://ntfy.example/?x=1").is_err());
+    assert!(endpoint_url("https://ntfy.example/#frag").is_err());
+    // The path must be single-quoted plain text within bounds.
+    assert!(endpoint_url("https://ntfy.example/a%20b").is_err());
+    assert!(endpoint_url("https://ntfy.example/a//b").is_err());
+    let long = format!("https://ntfy.example/{}", "a".repeat(513));
+    assert!(endpoint_url(&long).is_err());
+    assert_eq!(
+        endpoint_url("https://ntfy.example/base/").unwrap().path(),
+        "/base"
+    );
+}
+
+#[test]
+fn credential_replacement_tracks_connection_relevant_fields() {
+    let base = json!({
+        "role": "publish_only",
+        "endpoint": "https://ntfy.example",
+        "publish_topic": "alerts",
+        "max_bytes": 512
+    });
+    assert!(!crate::replace_credential(&base, &base));
+    for key in ["endpoint", "inbound_topic", "publish_topic", "role", "ca_cert"] {
+        let mut changed = base.clone();
+        changed[key] = json!("different");
+        assert!(crate::replace_credential(&base, &changed), "{key}");
+    }
+    let mut unrelated = base.clone();
+    unrelated["max_bytes"] = json!(4096);
+    assert!(!crate::replace_credential(&base, &unrelated));
+}
+
+#[test]
+fn auth_enforces_secret_bounds() {
+    assert!(Auth::parse(&"t".repeat(4096)).is_ok());
+    assert!(matches!(
+        Auth::parse(&"t".repeat(4097)),
+        Err(crate::ApiError::Credentials)
+    ));
+    assert!(matches!(
+        Auth::parse("   "),
+        Err(crate::ApiError::Credentials)
+    ));
+    assert!(matches!(
+        Auth::parse("bad\ntoken"),
+        Err(crate::ApiError::Credentials)
+    ));
+    assert!(matches!(
+        Auth::parse("user:"),
+        Err(crate::ApiError::Credentials)
+    ));
+    assert!(matches!(
+        Auth::parse(":pass"),
+        Err(crate::ApiError::Credentials)
+    ));
+    assert!(matches!(
+        Auth::parse("user:pass").unwrap(),
+        Auth::Basic(_)
+    ));
+    assert!(matches!(Auth::parse("token").unwrap(), Auth::Bearer(_)));
+    assert!(Auth::parse("user:pass").unwrap().is_basic());
+    assert!(!Auth::parse("token").unwrap().is_basic());
+}
+
+#[test]
+fn basic_credentials_require_an_https_endpoint() {
+    let https = reqwest::Url::parse("https://ntfy.example").unwrap();
+    let http = reqwest::Url::parse("http://127.0.0.1:8080").unwrap();
+    assert!(crate::api::Api::new(https.clone(), "user:pass", None).is_ok());
+    assert!(matches!(
+        crate::api::Api::new(http.clone(), "user:pass", None),
+        Err(crate::ApiError::Configuration)
+    ));
+    assert!(crate::api::Api::new(http, "bearer-token", None).is_ok());
+}
+
+#[test]
+fn adapter_reports_transport_readiness_installation_and_descriptor() {
+    let settings = |role: &str| {
+        serde_json::from_value::<Settings>(json!({
+            "role": role,
+            "endpoint": "https://ntfy.example",
+            "inbound_topic": "in",
+            "publish_topic": "out"
+        }))
+        .unwrap()
+    };
+    let adapter = |role: &str| {
+        let api = crate::api::Api::new(
+            reqwest::Url::parse("https://ntfy.example").unwrap(),
+            "token",
+            None,
+        )
+        .unwrap();
+        crate::Ntfy(Arc::new(crate::Connection {
+            api,
+            settings: settings(role),
+            status: Arc::new(Mutex::new(json!({}))),
+        }))
+    };
+    assert!(adapter("publish_only").initial_transport_ready());
+    assert!(!adapter("bidirectional").initial_transport_ready());
+    let installation = adapter("bidirectional").verified_installation().unwrap();
+    assert_eq!(installation.origin.as_deref(), Some("https://ntfy.example"));
+    assert!(installation.installation.starts_with("ntfy:"));
+
+    let factory = crate::Factory {
+        settings: settings("bidirectional"),
+        status: Arc::new(Mutex::new(json!({}))),
+    };
+    let descriptor = mercury_gateway_core::messaging::AdapterFactory::descriptor(&factory);
+    assert_eq!(descriptor.platform, "ntfy");
+}
+
+#[test]
+fn default_endpoint_is_the_public_ntfy_service() {
+    let settings: Settings = serde_json::from_value(json!({
+        "role": "publish_only",
+        "publish_topic": "alerts"
+    }))
+    .unwrap();
+    assert_eq!(settings.endpoint, "https://ntfy.sh");
+    assert!(settings.endpoint_url().is_ok());
+}
+
+/// ntfy senders are shared actors, so every requester command is refused by
+/// authority — which is exactly what distinguishes a parsed command (refused)
+/// from a text that fell through to a plain message (done).
+async fn wait_command_refused(gateway: &RunningGateway, suffix: &str) {
+    wait_input_state(gateway, suffix, "refused").await;
+}
+
+#[tokio::test]
+async fn bidirectional_tolerates_a_denied_home_destination() {
+    let root = tempfile::tempdir().unwrap();
+    install_ntfy_package(root.path());
+    let fixture = Fixture::start().await;
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    let mut settings = bidirectional_settings(&fixture, "in", "out", &["in"]);
+    settings["access"]["scope"] = json!({"denied_destinations": ["out"]});
+    configure_and_enroll(&gateway, "ntfy-bi-denied", settings).await;
+    let status = wait_status(&gateway, |status| {
+        status["verification"]["ntfy-bi-denied"]["read_ready"] == true
+    })
+    .await;
+    // A denied home only clears the publish route; the read side still subscribes.
+    assert!(status["verification"]["ntfy-bi-denied"]["home_route"].is_null());
+    assert_eq!(fixture.subscribe_requests().len(), 1);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_since_checkpoint_retries_without_since() {
+    let root = tempfile::tempdir().unwrap();
+    install_ntfy_package(root.path());
+    let fixture = Fixture::start().await;
+    fixture.set_subscribe_status(Some(400));
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    let mut settings = bidirectional_settings(&fixture, "in", "out", &["in"]);
+    settings["baseline"] = json!("baseline-id");
+    configure_and_enroll(&gateway, "ntfy-since", settings).await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while fixture.subscribe_requests().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the rejected since resume retries without a since filter");
+    let requests = fixture.subscribe_requests();
+    assert_eq!(requests[0].2.as_deref(), Some("baseline-id"));
+    assert_eq!(requests[1].2, None);
+    // The retry without since hits the terminal rejection path.
+    wait_status(&gateway, |status| {
+        status["verification"]["ntfy-since"]["error"] == "rejected"
+    })
+    .await;
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_subscribe_without_since_is_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    install_ntfy_package(root.path());
+    let fixture = Fixture::start().await;
+    fixture.set_subscribe_status(Some(400));
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    configure_and_enroll(
+        &gateway,
+        "ntfy-rejected",
+        bidirectional_settings(&fixture, "in", "out", &["in"]),
+    )
+    .await;
+    wait_status(&gateway, |status| {
+        status["verification"]["ntfy-rejected"]["error"] == "rejected"
+    })
+    .await;
+    assert_eq!(fixture.subscribe_requests().len(), 1);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stream_lines_reassemble_at_and_beyond_the_limits() {
+    let root = tempfile::tempdir().unwrap();
+    install_ntfy_package(root.path());
+    let fixture = Fixture::start().await;
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    configure_and_enroll(
+        &gateway,
+        "ntfy-limits",
+        bidirectional_settings(&fixture, "in", "out", &["in"]),
+    )
+    .await;
+    wait_status(&gateway, |status| {
+        status["verification"]["ntfy-limits"]["read_ready"] == true
+    })
+    .await;
+
+    // A multi-kilobyte line split across two stream reads reassembles.
+    fixture.push_segment(&format!(
+        "{}{}",
+        r#"{"event":"message","id":"big","topic":"in","time":1700000001,"message":""#,
+        "y".repeat(2000)
+    ));
+    fixture.push_segment("\"}\n");
+    wait_input_state(&gateway, ":big", "done").await;
+
+    // A line exactly at the 64KiB boundary is still processed.
+    let base = json!({"event":"message","id":"exact","topic":"in","time":1700000002,"message":""});
+    let mut value = base.clone();
+    value["message"] = json!("x".repeat(65536 - base.to_string().len()));
+    fixture.push_raw(&format!("{value}"));
+    wait_input_state(&gateway, ":exact", "done").await;
+
+    // A line past the limit is skipped without breaking the stream.
+    let mut value = base.clone();
+    value["id"] = json!("over");
+    value["message"] = json!("x".repeat(65536 - base.to_string().len() + 128));
+    fixture.push_raw(&format!("{value}"));
+    fixture.push_message("after", "in", "after the big line", None);
+    wait_input_state(&gateway, ":after", "done").await;
+    let status = gateway.messaging_status().await.unwrap();
+    assert!(input_row(&status, ":over").is_none());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn message_time_uses_the_event_time_with_a_clock_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    install_ntfy_package(root.path());
+    let fixture = Fixture::start().await;
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    configure_and_enroll(
+        &gateway,
+        "ntfy-times",
+        bidirectional_settings(&fixture, "in", "out", &["in"]),
+    )
+    .await;
+    wait_status(&gateway, |status| {
+        status["verification"]["ntfy-times"]["read_ready"] == true
+    })
+    .await;
+
+    // A missing/zero event time falls back to the local clock in seconds.
+    fixture.push_raw("{\"event\":\"message\",\"id\":\"t0\",\"topic\":\"in\",\"time\":0,\"message\":\"m\"}");
+    wait_input_state(&gateway, ":t0", "done").await;
+    let checkpoint: Value =
+        serde_json::from_str(&committed_checkpoint(root.path())).unwrap();
+    let fallback = checkpoint["time"].as_i64().unwrap();
+    assert!((1_000_000_000..2_000_000_000).contains(&fallback), "{fallback}");
+
+    // A positive event time wins over the clock.
+    fixture.push_raw(
+        "{\"event\":\"message\",\"id\":\"t2\",\"topic\":\"in\",\"time\":2100000000,\"message\":\"m\"}",
+    );
+    wait_input_state(&gateway, ":t2", "done").await;
+    let checkpoint: Value =
+        serde_json::from_str(&committed_checkpoint(root.path())).unwrap();
+    assert_eq!(checkpoint["time"].as_i64().unwrap(), 2_100_000_000);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn publish_rate_limit_records_and_obeys_a_bounded_cooldown() {
+    let root = tempfile::tempdir().unwrap();
+    install_ntfy_package(root.path());
+    let fixture = Fixture::start().await;
+    fixture.set_publish_status(Some(429));
+    fixture.set_retry_after(Some(5));
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    configure_and_enroll(
+        &gateway,
+        "ntfy-cooldown",
+        publish_only_settings(&fixture, "alerts"),
+    )
+    .await;
+    let status = wait_status(&gateway, |status| {
+        status["verification"]["ntfy-cooldown"]["home_route"].is_string()
+    })
+    .await;
+    let route = status["verification"]["ntfy-cooldown"]["home_route"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    dispatch(
+        &gateway,
+        "messaging.send",
+        &json!({"route": route, "request_id": "cd-1", "text": "first"}),
+        true,
+    )
+    .await
+    .unwrap();
+    wait_published(&fixture, 1).await;
+
+    // The Retry-After hint lands as a stored cooldown close to five seconds out.
+    let db = mercury_engine::db::open(root.path()).unwrap();
+    let until: i64 = db
+        .query_row(
+            "SELECT until_ms FROM messaging_ntfy_cooldowns WHERE topic = 'alerts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let remaining = until - now_ms();
+    assert!((3_000..7_000).contains(&remaining), "{remaining}");
+
+    // A second send inside the window is deferred instead of hitting the API.
+    dispatch(
+        &gateway,
+        "messaging.send",
+        &json!({"route": route, "request_id": "cd-2", "text": "second"}),
+        true,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(fixture.published().len(), 1);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn subscribe_rate_limit_honors_the_retry_after_hint() {
+    let root = tempfile::tempdir().unwrap();
+    install_ntfy_package(root.path());
+    let fixture = Fixture::start().await;
+    fixture.set_subscribe_status(Some(429));
+    fixture.set_retry_after(Some(7));
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    configure_and_enroll(
+        &gateway,
+        "ntfy-sub-rl",
+        bidirectional_settings(&fixture, "in", "out", &["in"]),
+    )
+    .await;
+    wait_status(&gateway, |status| {
+        status["verification"]["ntfy-sub-rl"]["error"] == "rate_limited"
+    })
+    .await;
+    // The seven-second hint spaces the retry well past the one-second fallback.
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert_eq!(fixture.subscribe_requests().len(), 1);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn response_and_error_bodies_are_bounded_exactly() {
+    let root = tempfile::tempdir().unwrap();
+    install_ntfy_package(root.path());
+    let fixture = Fixture::start().await;
+    fixture.set_publish_pad_to(Some(65536));
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    configure_and_enroll(
+        &gateway,
+        "ntfy-pad",
+        publish_only_settings(&fixture, "alerts"),
+    )
+    .await;
+    let status = wait_status(&gateway, |status| {
+        status["verification"]["ntfy-pad"]["home_route"].is_string()
+    })
+    .await;
+    let route = status["verification"]["ntfy-pad"]["home_route"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    dispatch(
+        &gateway,
+        "messaging.send",
+        &json!({"route": route, "request_id": "pad-1", "text": "send"}),
+        true,
+    )
+    .await
+    .unwrap();
+    wait_published(&fixture, 1).await;
+    // A publish response of exactly 64KiB is still accepted.
+    wait_status(&gateway, |status| {
+        status["verification"]["ntfy-pad"]["publish_ready"] == true
+    })
+    .await;
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn subscribe_error_bodies_are_bounded_exactly() {
+    let root = tempfile::tempdir().unwrap();
+    install_ntfy_package(root.path());
+    let fixture = Fixture::start().await;
+    fixture.set_subscribe_status(Some(429));
+    fixture.set_retry_after(Some(30));
+    // "subscribe failed" (17 bytes) + 4079 pad bytes = exactly the 4KiB bound.
+    fixture.set_subscribe_error_pad(Some(4079));
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    configure_and_enroll(
+        &gateway,
+        "ntfy-err-pad",
+        bidirectional_settings(&fixture, "in", "out", &["in"]),
+    )
+    .await;
+    wait_status(&gateway, |status| {
+        status["verification"]["ntfy-err-pad"]["error"] == "rate_limited"
+    })
+    .await;
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_echo_rows_are_cleared_after_publish() {
+    let root = tempfile::tempdir().unwrap();
+    install_ntfy_package(root.path());
+    let fixture = Fixture::start().await;
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    configure_and_enroll(
+        &gateway,
+        "ntfy-pending",
+        bidirectional_settings(&fixture, "same", "same", &["same"]),
+    )
+    .await;
+    wait_status(&gateway, |status| {
+        status["verification"]["ntfy-pending"]["read_ready"] == true
+    })
+    .await;
+    fixture.push_message("m1", "same", "hello", None);
+    wait_published(&fixture, 1).await;
+    let db = mercury_engine::db::open(root.path()).unwrap();
+    let pending: i64 = db
+        .query_row("SELECT COUNT(*) FROM messaging_ntfy_pending_echoes", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(pending, 0);
+    let confirmed: i64 = db
+        .query_row("SELECT COUNT(*) FROM messaging_ntfy_echoes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(confirmed, 1);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn slash_commands_dispatch_as_commands_not_messages() {
+    let root = tempfile::tempdir().unwrap();
+    install_ntfy_package(root.path());
+    let fixture = Fixture::start().await;
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    let mut settings = bidirectional_settings(&fixture, "in", "out", &["in"]);
+    settings["access"]["operators"] = json!(["in"]);
+    configure_and_enroll(&gateway, "ntfy-commands", settings).await;
+    wait_status(&gateway, |status| {
+        status["verification"]["ntfy-commands"]["read_ready"] == true
+    })
+    .await;
+
+    // Every recognized command is parsed and refused by shared-actor authority;
+    // a deleted match arm would fall through to a plain message (done) instead.
+    for (id, text) in [
+        ("q1", "/queue"),
+        ("h1", "/history"),
+        ("c1", "/cpa scan"),
+        ("m0", "/model"),
+        ("m1", "/model gpt4o"),
+        ("s1", "/sethome"),
+        ("s2", "/set-home"),
+        ("f1", "/fetch-result act-9"),
+        ("b1", "/bg cleanup"),
+        ("k1", "/skill mytool do things"),
+        ("v0", "/voice"),
+        ("v1", "/voice on"),
+        ("v2", "/voice off"),
+        ("v3", "/voice notes"),
+        ("v4", "/voice toggle"),
+    ] {
+        fixture.push_message(id, "in", text, None);
+        wait_command_refused(&gateway, &format!(":{id}")).await;
+    }
+
+    // Arg-required commands fall through to plain messages when the arg is empty.
+    fixture.push_message("f2", "in", "/fetch-result", None);
+    wait_input_state(&gateway, ":f2", "done").await;
+    fixture.push_message("b2", "in", "/bg", None);
+    wait_input_state(&gateway, ":b2", "done").await;
+    fixture.push_message("k2", "in", "/skill oneword", None);
+    wait_input_state(&gateway, ":k2", "done").await;
+
+    // "/mute" stays last: the first toggle mutes, the second unmutes.
+    fixture.push_message("u1", "in", "/mute bogus", None);
+    wait_command_refused(&gateway, ":u1").await;
+    fixture.push_message("u2", "in", "/mute", None);
+    wait_command_refused(&gateway, ":u2").await;
+    fixture.push_message("u3", "in", "/mute", None);
+    wait_command_refused(&gateway, ":u3").await;
+
+    // Only the empty-arg strings reached the model as messages.
+    assert_eq!(model.requests().len(), 3);
+    gateway.shutdown().await.unwrap();
+}
+
+

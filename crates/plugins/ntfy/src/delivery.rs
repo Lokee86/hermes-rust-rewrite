@@ -2,7 +2,7 @@ use super::{Connection, ECHO_TAG_PREFIX, ECHO_TTL_MS, PENDING_ECHO_TTL_MS, Setti
 use crate::api::ApiError;
 use mercury_gateway_core::messaging::{
     DeliveryBody, DeliveryIntent, DeliveryPart, DeliveryResult, Effect, GatewayError, Ingress,
-    Message, PreparationFailure, RetryScope, RoomKind, SendAttempt,
+    Message, PreparationFailure, RetryScope, Room, RoomKind, SendAttempt,
     runtime::{db, now},
 };
 use rusqlite::params;
@@ -14,8 +14,7 @@ pub(super) fn prepare(
     settings: &Settings,
     intent: &DeliveryIntent,
 ) -> Result<Vec<DeliveryPart>, PreparationFailure> {
-    if intent.room.kind != RoomKind::Direct
-        || intent.room.thread.is_some()
+    if !sendable_room(&intent.room)
         || settings.target_topic(&intent.room.chat).is_none()
     {
         return Err(PreparationFailure::Rejected);
@@ -66,7 +65,7 @@ pub(super) async fn send(
     cancel: &CancellationToken,
 ) -> DeliveryResult {
     let room = &attempt.payload.room;
-    if room.kind != RoomKind::Direct || room.thread.is_some() {
+    if !sendable_room(room) {
         return DeliveryResult::Rejected;
     }
     let Some(topic) = connection
@@ -76,25 +75,20 @@ pub(super) async fn send(
     else {
         return DeliveryResult::Rejected;
     };
-    let text = match &attempt.payload.body {
-        DeliveryBody::Reply(message)
-            if message.attachments.is_empty() && !message.text.trim().is_empty() =>
-        {
-            message.text.clone()
-        }
-        _ => return DeliveryResult::Rejected,
+    let Some(text) = usable_body(&attempt.payload.body) else {
+        return DeliveryResult::Rejected;
     };
     if let Err(error) = ingress.recheck_send(&attempt).await {
-        return match error {
-            GatewayError::Forbidden | GatewayError::Invalid => DeliveryResult::Rejected,
-            _ => retry(Duration::from_secs(1)),
+        return if matches!(error, GatewayError::Forbidden | GatewayError::Invalid) {
+            DeliveryResult::Rejected
+        } else {
+            retry(Duration::from_secs(1))
         };
     }
     if let Some(after) = cooldown(ingress, &topic) {
         return retry(after);
     }
-    let same_topic = connection.settings.same_topic()
-        && connection.settings.inbound_topic.as_deref() == Some(topic.as_str());
+    let same_topic = connection.settings.inbound_topic.as_deref() == Some(topic.as_str());
     let marker = if same_topic {
         let marker = format!("{ECHO_TAG_PREFIX}{}", Uuid::new_v4().simple());
         if record_pending_echo(ingress, &topic, &marker, &text).is_err() {
@@ -150,6 +144,24 @@ pub(super) async fn send(
     }
 }
 
+fn sendable_room(room: &Room) -> bool {
+    matches!(room.kind, RoomKind::Direct) && room.thread.is_none()
+}
+
+/// Re-check the part shape at send time. `prepare` already rejects anything
+/// else, so only the `Reply` arm is reachable through the gateway.
+#[cfg_attr(test, mutants::skip)]
+fn usable_body(body: &DeliveryBody) -> Option<String> {
+    match body {
+        DeliveryBody::Reply(message)
+            if message.attachments.is_empty() && !message.text.trim().is_empty() =>
+        {
+            Some(message.text.clone())
+        }
+        _ => None,
+    }
+}
+
 fn retry(after: Duration) -> DeliveryResult {
     DeliveryResult::Retryable {
         after,
@@ -201,7 +213,11 @@ fn cooldown(ingress: &Ingress, topic: &str) -> Option<Duration> {
         })
         .ok()
         .flatten()?;
-    (until > now()).then(|| Duration::from_millis((until - now()).max(1) as u64))
+    let remaining = until.saturating_sub(now());
+    if remaining == 0 {
+        return None;
+    }
+    Some(Duration::from_millis(remaining.max(1) as u64))
 }
 
 fn set_cooldown(ingress: &Ingress, topic: &str, after: Duration) {

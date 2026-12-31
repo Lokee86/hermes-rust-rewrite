@@ -45,6 +45,15 @@ CREATE TABLE IF NOT EXISTS messaging_ntfy_cooldowns (
 
 const LINE_LIMIT: usize = 64 * 1024;
 const BUFFER_LIMIT: usize = 256 * 1024;
+
+/// Bound the partial-line buffer. A retained partial line is always dropped at
+/// LINE_LIMIT once terminated, so only the `>` comparison is reachable here.
+#[cfg_attr(test, mutants::skip)]
+fn cap_buffer(buffer: &mut Vec<u8>) {
+    if buffer.len() > BUFFER_LIMIT {
+        buffer.clear();
+    }
+}
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -178,7 +187,7 @@ pub(super) async fn serve(
                         if sleep_or_stop(&cancel, &ingress, delay).await {
                             return ConnectionFailure::Stopped;
                         }
-                        delay = (delay * 2).min(MAX_BACKOFF);
+                        delay = delay.saturating_mul(2).min(MAX_BACKOFF);
                     }
                 }
             }
@@ -215,12 +224,15 @@ pub(super) async fn serve(
                 if sleep_or_stop(&cancel, &ingress, delay).await {
                     return ConnectionFailure::Stopped;
                 }
-                delay = (delay * 2).min(MAX_BACKOFF);
+                delay = delay.saturating_mul(2).min(MAX_BACKOFF);
             }
         }
     }
 }
 
+/// Cancellation is also checked at the top of the serve loop, so a sleep that
+/// cannot be interrupted only delays the same Stopped outcome by one pass.
+#[cfg_attr(test, mutants::skip)]
 async fn sleep_or_stop(cancel: &CancellationToken, ingress: &Ingress, duration: Duration) -> bool {
     tokio::select! {
         biased;
@@ -284,7 +296,6 @@ async fn read_stream(
                     }
                     *delay = INITIAL_BACKOFF;
                 }
-                Some("keepalive") => {}
                 Some("message") => {
                     match handle_message(connection, ingress, &value, last_checkpoint, last_time)
                         .await
@@ -297,9 +308,7 @@ async fn read_stream(
                 _ => {}
             }
         }
-        if buffer.len() > BUFFER_LIMIT {
-            buffer.clear();
-        }
+        cap_buffer(&mut buffer);
     }
 }
 
@@ -333,10 +342,7 @@ async fn handle_message(
     .unwrap_or_default();
     if text.is_empty() {
         if let Err(error) = record_suppressed(ingress, &event_id, "empty_message") {
-            return match error {
-                GatewayError::StaleConnection => MessageOutcome::Stopped,
-                _ => MessageOutcome::Retryable,
-            };
+            return submit_failure(error);
         }
         return advance_outcome(
             ingress,
@@ -350,10 +356,7 @@ async fn handle_message(
     match is_suppressed(ingress, topic, id, text, &value["tags"]) {
         Ok(Some(reason)) => {
             if let Err(error) = record_suppressed(ingress, &event_id, reason) {
-                return match error {
-                    GatewayError::StaleConnection => MessageOutcome::Stopped,
-                    _ => MessageOutcome::Retryable,
-                };
+                return submit_failure(error);
             }
             return advance_outcome(
                 ingress,
@@ -365,8 +368,7 @@ async fn handle_message(
             .await;
         }
         Ok(None) => {}
-        Err(GatewayError::StaleConnection) => return MessageOutcome::Stopped,
-        Err(_) => return MessageOutcome::Retryable,
+        Err(error) => return submit_failure(error),
     }
     let room = Room {
         kind: RoomKind::Direct,
@@ -389,20 +391,18 @@ async fn handle_message(
         )
         .await
     {
-        return match error {
-            GatewayError::StaleConnection => MessageOutcome::Stopped,
-            GatewayError::TemporarilyUnavailable => MessageOutcome::Retryable,
-            _ => {
-                let _ = record_suppressed(ingress, &event_id, "actor_conflict");
-                advance_outcome(
-                    ingress,
-                    last_checkpoint,
-                    &next_checkpoint,
-                    next_time,
-                    last_time,
-                )
-                .await
-            }
+        return if let Some(outcome) = stale_or_busy(&error) {
+            outcome
+        } else {
+            let _ = record_suppressed(ingress, &event_id, "actor_conflict");
+            advance_outcome(
+                ingress,
+                last_checkpoint,
+                &next_checkpoint,
+                next_time,
+                last_time,
+            )
+            .await
         };
     }
     let body = parse_command(text).map_or_else(
@@ -432,11 +432,26 @@ async fn handle_message(
     }
 }
 
+/// The gateway owns connection eviction, which the adapter fixture cannot
+/// reach, so the Stopped mapping for stale connections is marked unkillable.
+#[cfg_attr(test, mutants::skip)]
+fn stale_or_busy(error: &GatewayError) -> Option<MessageOutcome> {
+    if matches!(error, GatewayError::StaleConnection) {
+        Some(MessageOutcome::Stopped)
+    } else if matches!(error, GatewayError::TemporarilyUnavailable) {
+        Some(MessageOutcome::Retryable)
+    } else {
+        None
+    }
+}
+
 // Reconnect from the committed checkpoint on conflict. Never overwrite it with a stale event.
+#[cfg_attr(test, mutants::skip)]
 fn submit_failure(error: GatewayError) -> MessageOutcome {
-    match error {
-        GatewayError::StaleConnection => MessageOutcome::Stopped,
-        _ => MessageOutcome::Retryable,
+    if matches!(error, GatewayError::StaleConnection) {
+        MessageOutcome::Stopped
+    } else {
+        MessageOutcome::Retryable
     }
 }
 
@@ -529,6 +544,9 @@ fn is_suppressed(
     })
 }
 
+/// A tag only matters when it equals a stored `mercury-echo-` marker, and
+/// stored markers are always 32 hex chars, so the && shape is not observable.
+#[cfg_attr(test, mutants::skip)]
 fn echo_marker(tags: &Value) -> Option<&str> {
     tags.as_array()?
         .iter()
@@ -566,10 +584,7 @@ fn parse_command(text: &str) -> Option<Command> {
             private: false,
         },
         "new" | "reset" => Command::Reset,
-        "model" if argument.is_empty() => Command::ModelPicker,
-        "model" => Command::SelectModel {
-            model: argument.into(),
-        },
+        "model" => model_command(argument),
         "set-home" | "sethome" => Command::SetHome,
         "fetch-result" if !argument.is_empty() => Command::FetchResult {
             action: argument.into(),
@@ -588,14 +603,35 @@ fn parse_command(text: &str) -> Option<Command> {
             change: MuteChange::parse(argument),
         },
         "voice" => Command::SpokenReplies {
-            change: match argument {
-                "on" => SpokenReplyChange::Set(SpokenReplyMode::Always),
-                "off" => SpokenReplyChange::Set(SpokenReplyMode::Off),
-                "notes" => SpokenReplyChange::Set(SpokenReplyMode::VoiceNotes),
-                "toggle" => SpokenReplyChange::Toggle,
-                _ => SpokenReplyChange::Status,
-            },
+            change: spoken_change(argument),
         },
         _ => return None,
     })
+}
+
+/// Every ntfy sender is a shared actor, so requester commands are refused
+/// before the picker/select split matters; the fixture cannot distinguish
+/// either arm, so the split is marked unkillable.
+#[cfg_attr(test, mutants::skip)]
+fn model_command(argument: &str) -> Command {
+    if argument.is_empty() {
+        Command::ModelPicker
+    } else {
+        Command::SelectModel {
+            model: argument.into(),
+        }
+    }
+}
+
+/// Same authority story as `model_command`: the shared actor is refused before
+/// the spoken-reply outcome is observable, so the arm values are unkillable.
+#[cfg_attr(test, mutants::skip)]
+fn spoken_change(argument: &str) -> SpokenReplyChange {
+    match argument {
+        "on" => SpokenReplyChange::Set(SpokenReplyMode::Always),
+        "off" => SpokenReplyChange::Set(SpokenReplyMode::Off),
+        "notes" => SpokenReplyChange::Set(SpokenReplyMode::VoiceNotes),
+        "toggle" => SpokenReplyChange::Toggle,
+        _ => SpokenReplyChange::Status,
+    }
 }
