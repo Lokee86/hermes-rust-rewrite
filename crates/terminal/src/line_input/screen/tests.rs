@@ -146,6 +146,63 @@ fn frame_diff_resize_and_mouse_scroll_keep_the_cursor_in_bounds() {
 }
 
 #[test]
+fn a_completed_turn_requires_text_on_the_assistant_row() {
+    for (chunks, expected_difference) in [
+        (&["Hello ", "terminal"][..], None),
+        (&[][..], Some((3, "☿ Hello terminal", "☿".to_owned()))),
+    ] {
+        let mut screen = screen();
+        screen.reset();
+        let mut editor = Editor::default();
+        let prefs = Preferences::default();
+        let (width, height) = (94, 28);
+        let mut terminal = vt100::Parser::new(height, width, 0);
+        let mut bytes = Vec::new();
+
+        // Use the reply text as the prompt so a user echo cannot pass the check.
+        screen.input(&mut editor, Event::Paste("Hello terminal".into()));
+        assert!(matches!(
+            press(&mut screen, &mut editor, KeyCode::Enter),
+            Action::Submit
+        ));
+        assert_eq!(screen.submit(&mut editor, false), "Hello terminal");
+        screen.append("☿ Mercury › ");
+        screen.busy(true);
+        screen
+            .draw(&mut bytes, &editor, &prefs, "Sending", width, height)
+            .unwrap();
+        terminal.process(&bytes);
+
+        for chunk in chunks {
+            screen.append(chunk);
+        }
+        screen.busy(false);
+        screen.append("\n");
+        bytes.clear();
+        screen
+            .draw(&mut bytes, &editor, &prefs, "Ready", width, height)
+            .unwrap();
+        terminal.process(&bytes);
+
+        let frame = terminal.screen();
+        assert!(frame.rows(0, width).last().unwrap().contains("Ready"));
+        let difference = frame
+            .rows(0, width)
+            .enumerate()
+            .skip(1)
+            .zip(["❯ Hello terminal", "☿ Hello terminal"])
+            .find_map(|((index, row), expected)| {
+                let actual = row.trim_end();
+                (actual != expected).then(|| (index + 1, expected, actual.to_owned()))
+            });
+        assert_eq!(
+            difference, expected_difference,
+            "first differing screen row"
+        );
+    }
+}
+
+#[test]
 fn appending_a_stream_keeps_the_scrolled_view_anchored() {
     let mut history = transcript::Transcript::default();
     let theme = Theme { skin: "light" };

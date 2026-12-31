@@ -43,6 +43,13 @@ async fn model(Json(request): Json<Value>) -> ([(header::HeaderName, &'static st
             format!("data: {frame}\n\n"),
         );
     }
+    if text == "stop without text" {
+        let frame = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!("data: {frame}\n\ndata: [DONE]\n\n"),
+        );
+    }
     if matches!(text, "check time" | "ask color") {
         let tool = if text == "ask color" {
             let args =
@@ -250,6 +257,47 @@ async fn interactive_chat_restores_the_terminal() -> Result<()> {
     result?
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_reply_survives_owner_restart_and_resume() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let url = fixture().await?;
+    let result = async {
+        let chat_root = root.to_owned();
+        let chat_url = url.clone();
+        tokio::task::spawn_blocking(move || {
+            exercise_tui(
+                &chat_root,
+                &chat_url,
+                &["chat"],
+                None,
+                &[
+                    ("Type a message", "stop without text\r"),
+                    ("before returning a usable answer", "from terminal\r"),
+                    ("☿ Hello terminal", "\x11"),
+                ],
+            )
+        })
+        .await??;
+        stop(root).await?;
+
+        let resume_root = root.to_owned();
+        tokio::task::spawn_blocking(move || {
+            exercise_tui(
+                &resume_root,
+                &url,
+                &["--resume", "latest", "chat"],
+                None,
+                &[("☿ Hello terminal", "\x11")],
+            )
+        })
+        .await?
+    }
+    .await;
+    stop(root).await?;
+    result
+}
+
 // Windows ConPTY requests the initial cursor position before rendering.
 fn answer_cursor_query(bytes: &[u8], input: &mut impl Write) -> Result<()> {
     if bytes.windows(4).any(|window| window == b"\x1b[6n") {
@@ -260,11 +308,15 @@ fn answer_cursor_query(bytes: &[u8], input: &mut impl Write) -> Result<()> {
 }
 
 fn chat_pty(root: &Path, url: &str, bare: bool, seed: bool) -> Result<()> {
+    let args: &[&str] = match (bare, seed) {
+        (true, _) => &[],
+        (false, true) => &["chat", "-q", "from pipe"],
+        (false, false) => &["chat"],
+    };
     exercise_tui(
         root,
         url,
-        bare,
-        seed,
+        args,
         None,
         &[
             (if seed { "Hello pipe" } else { "❯" }, "/model\r"),
@@ -323,8 +375,7 @@ fn windows_repaint_needs_both_controls_in_their_screen_rows() {
 fn exercise_tui(
     root: &Path,
     url: &str,
-    bare: bool,
-    seed: bool,
+    args: &[&str],
     host: Option<&Path>,
     steps: &[(&str, &str)],
 ) -> Result<()> {
@@ -348,13 +399,7 @@ fn exercise_tui(
     cmd.env("MERCURY_MODEL", "fixture-model");
     cmd.arg("--data-dir");
     cmd.arg(root);
-    if !bare {
-        cmd.arg("chat");
-        if seed {
-            cmd.arg("-q");
-            cmd.arg("from pipe");
-        }
-    }
+    cmd.args(args);
     let mut child = pair.slave.spawn_command(cmd)?;
     drop(pair.slave);
     let mut input = pair.master.take_writer()?;

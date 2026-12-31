@@ -77,8 +77,7 @@ async fn profile_plugin_runs_from_the_palette_and_refreshes_after_toggle() -> Re
         exercise_tui(
             &root,
             "http://127.0.0.1:1/v1",
-            true,
-            false,
+            &[],
             Some(&host),
             &[
                 ("❯", "/plugins\r"),
@@ -131,8 +130,7 @@ async fn routed_submissions_follow_the_destination_once() -> Result<()> {
             exercise_tui(
                 &root,
                 &url,
-                false,
-                false,
+                &["chat"],
                 Some(&host),
                 &[
                     ("Type a message", "from terminal\r"),
