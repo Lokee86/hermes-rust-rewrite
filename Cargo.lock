@@ -5879,6 +5879,7 @@ dependencies = [
  "mercury-local-prompt-history-plugin",
  "mercury-management-plugin",
  "mercury-moa-plugin",
+ "mercury-ntfy-plugin",
  "mercury-openai-plugin",
  "mercury-optimization-plugin",
  "mercury-pdf-plugin",
@@ -6083,6 +6084,29 @@ dependencies = [
  "rustfft",
  "serde_json",
  "tokenizers",
+]
+
+[[package]]
+name = "mercury-ntfy-plugin"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "flate2",
+ "futures-util",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mutants",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]

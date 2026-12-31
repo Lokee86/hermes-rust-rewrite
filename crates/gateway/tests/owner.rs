@@ -292,6 +292,10 @@ async fn bundled_gateway_registers_discord_for_the_profile_owner() {
             cfg!(feature = "qqbot")
         );
         assert_eq!(
+            methods.contains(&json!(format!("messaging.profile.ntfy.{method}"))),
+            cfg!(feature = "ntfy")
+        );
+        assert_eq!(
             methods.contains(&json!(format!("messaging.profile.raft.{method}"))),
             cfg!(feature = "raft")
         );

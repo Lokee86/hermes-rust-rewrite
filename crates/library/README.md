@@ -434,6 +434,8 @@ so callers can show the operator what stayed behind.
 | DingTalk, WeCom including callback mode, Yuanbao | Unsupported upstream Labs integrations. Leave them inactive. |
 | IRC (`irc`) | A bundled stock adapter built with the gateway's optional `irc` feature, not an upstream catalog package. Upstream IRC platform bindings stay behind with the other inactive bindings; configure IRC in the destination profile. |
 
+The optional ntfy plugin checks its own `ntfy` catalog package in the profile; it is not part of the library import rows above.
+
 The preview checks platform sections in `config.yaml` and legacy
 `gateway.json`, plugin enablement lists, known package directories and
 `.env` variable names. The same package names work in lists and under
