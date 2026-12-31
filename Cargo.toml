@@ -33,6 +33,7 @@ members = [
     "crates/plugins/management",
     "crates/plugins/feishu",
     "crates/plugins/qqbot",
+    "crates/plugins/simplex",
     "crates/plugins/mattermost",
     "crates/plugins/email",
     "crates/plugins/ntfy",

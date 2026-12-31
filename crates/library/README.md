@@ -431,6 +431,7 @@ so callers can show the operator what stayed behind.
 | Source | Review in the destination profile |
 | --- | --- |
 | Feishu/Lark (`feishu`), Weixin (`weixin`), QQ Bot (`qqbot`) | Check catalog availability and the installed package's pin, provenance and enablement. Review the account and routing before reauthorizing. The default gateway build has no live transport for these packages; the optional `feishu` plugin feature provides a native Feishu/Lark transport. The optional `qqbot` plugin feature provides a native QQ Bot transport. |
+| SimpleX (`simplex`) | A bundled stock adapter built with the gateway's optional `simplex` feature, not an upstream catalog package. Upstream SimpleX platform bindings stay behind with the other inactive bindings; configure SimpleX in the destination profile. |
 | DingTalk, WeCom including callback mode, Yuanbao | Unsupported upstream Labs integrations. Leave them inactive. |
 | IRC (`irc`) | A bundled stock adapter built with the gateway's optional `irc` feature, not an upstream catalog package. Upstream IRC platform bindings stay behind with the other inactive bindings; configure IRC in the destination profile. |
 

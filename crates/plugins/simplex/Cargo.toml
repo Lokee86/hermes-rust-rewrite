@@ -1,0 +1,27 @@
+[package]
+name = "mercury-simplex-plugin"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+futures-util = "0.3"
+mercury-gateway-core = { path = "../../gateway/core", features = ["voice-codec"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { workspace = true, features = ["fs", "net", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+tokio-util.workspace = true
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+mercury-engine = { path = "../../engine" }
+# `#[cfg_attr(test, mutants::skip)]` marks comparisons the fixture can never reach.
+mutants = "0.0.3"
+axum = { version = "0.8", features = ["ws"] }
+flate2 = "1"
+mercury-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
+tempfile = "3"

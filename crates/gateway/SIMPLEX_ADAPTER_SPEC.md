@@ -30,6 +30,19 @@ Send supported text or structured composed media and capture the daemon's confir
 
 Use scripted daemon responses through the production adapter and Mercury owner. Cover identical numeric IDs from two stores, a forged or stale command correlation, replay overlap, late file completion after restart, forbidden transfer before `/freceive`, path escape, DM or group grants removed before delivery, and lost `/_send` response with and without exact evidence. Run shared conformance and `cargo test --locked --workspace`. In a real direct contact and joined group, verify pairing, denied access, text commands, quote-capable reply if enabled, image/voice/file both ways, daemon and gateway restart, and a scheduled result to its verified group or contact. Record daemon version and supported history and media behavior. [Hermes SimpleX fixtures](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/tests/gateway/test_simplex_inbound_files.py)
 
+## Implementation status
+
+The stock plugin lives in [`crates/plugins/simplex`](../plugins/simplex/src/lib.rs) as `mercury-simplex-plugin` and is registered by the gateway's optional `simplex` feature with platform key `simplex`. The loopback fixture tests cover endpoint and policy validation, optional catalog package gating, direct and group routing, verified destinations, quotes, inbound and outbound XFTP media, authorization before `/freceive`, path, symlink and size refusal, deferred and late completion across restart, bounded history repair with duplicate suppression and gap reporting, isolated numeric IDs across stores, stale correlations, contact auto-accept, approval and clarification controls, and removed grants refusing delivery.
+
+Limitations:
+
+- The bundled catalog has no `simplex` package, so the stock plugin is available without one. If a profile catalog offers a `simplex` platform package, it must be installed, trusted and enabled.
+- The fixture exercises the documented SimpleX daemon WebSocket protocol. A live SimpleX daemon and clients have not been run in this tree; daemon version, command and response shapes, history behavior and the XFTP file lifecycle still need live verification.
+- Voice-note intake uses the shared audio preparation and transcription path. The fixture does not exercise a real Ogg/Opus voice note or native transcription.
+- Outbound images use native image content, audio files use native voice content, and other files including video use file content. Outbound files are staged under the profile's `simplex-exchange` directory and kept until the daemon reports `sndFileCompleteXFTP`; failed or ambiguous sends keep their staged copy for owner resolution. Ambiguous sends are not automatically resent.
+- Interactive prompts use text replies (`/approve`, `/approve-session`, `/approve-always`, `/deny`, `/clarify`). Model-menu and progress rendering are text-only; editing, threads and native reactions are out of scope.
+- History repair is bounded to 50 items per page and four pages. An inaccessible, refused or over-bound query reports a gap, and initial discovery establishes a baseline without ingesting historical scrollback.
+
 ## Scope
 
 Keep the SimpleX cryptographic transport and daemon database owned by SimpleX. Exclude standalone senders, direct reads of the daemon database, and Desktop UI. [Backend parity scope](../../BACKEND_PARITY_PLAN.md#scope)

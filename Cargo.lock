@@ -5914,6 +5914,7 @@ dependencies = [
  "mercury-relay-plugin",
  "mercury-reliquary-plugin",
  "mercury-signal-plugin",
+ "mercury-simplex-plugin",
  "mercury-slack-plugin",
  "mercury-subscription-proxy-plugin",
  "mercury-teams-plugin",
@@ -6295,6 +6296,28 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "mercury-simplex-plugin"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "flate2",
+ "futures-util",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mutants",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "url",
  "uuid",
 ]
 
