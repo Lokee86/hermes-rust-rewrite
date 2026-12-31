@@ -26,6 +26,7 @@ irc = ["dep:mercury-irc-plugin"]
 signal = ["signal-delivery"]
 feishu = ["dep:mercury-feishu-plugin"]
 qqbot = ["dep:mercury-qqbot-plugin"]
+email = ["dep:mercury-email-plugin"]
 ntfy = ["dep:mercury-ntfy-plugin"]
 raft = ["dep:mercury-raft-plugin"]
 warlock = ["mercury-gateway-core/warlock"]
@@ -63,6 +64,7 @@ mercury-irc-plugin = { path = "../plugins/irc", optional = true }
 mercury-signal-plugin = { path = "../plugins/signal", optional = true }
 mercury-feishu-plugin = { path = "../plugins/feishu", optional = true }
 mercury-qqbot-plugin = { path = "../plugins/qqbot", optional = true }
+mercury-email-plugin = { path = "../plugins/email", optional = true }
 mercury-ntfy-plugin = { path = "../plugins/ntfy", optional = true }
 mercury-raft-plugin = { path = "../plugins/raft", optional = true }
 mercury-relay-plugin = { path = "../plugins/relay", optional = true }

@@ -5782,6 +5782,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-email-plugin"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "flate2",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mutants",
+ "rcgen",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
 name = "mercury-engine"
 version = "0.6.0"
 dependencies = [
@@ -5868,6 +5892,7 @@ dependencies = [
  "mercury-codex-runtime-plugin",
  "mercury-computer-use-plugin",
  "mercury-discord-plugin",
+ "mercury-email-plugin",
  "mercury-engine",
  "mercury-feishu-plugin",
  "mercury-gateway-core",

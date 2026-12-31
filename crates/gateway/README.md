@@ -723,6 +723,8 @@ See the [messaging plan](../../BACKEND_PARITY_PLAN.md#messaging-implementation-o
 
 [Package migration and Labs](ADAPTER_CONTRACT.md#package-migration-and-labs) covers installed Feishu/Lark, Weixin and QQ Bot packages and unsupported DingTalk, WeCom and Yuanbao entries. The default build has no messaging adapter for them; the optional `feishu` feature registers the [Feishu/Lark plugin](../plugins/feishu/src/lib.rs). The optional `qqbot` feature registers the [QQ Bot](../plugins/qqbot/src/lib.rs) plugin, and the optional `ntfy` feature registers the [ntfy](../plugins/ntfy/src/lib.rs) plugin.
 
+The optional `email` feature registers the [Email IMAP/SMTP plugin](../plugins/email/src/lib.rs). It requires a trusted, enabled `email` platform catalog package and stores one private mailbox credential per connection. The fixture-only plugin covers implicit TLS, STARTTLS, password and static XOAUTH2 enrollment, header-first sender policy, MIME attachments, threaded SMTP replies, UIDVALIDITY recovery and uncertain-delivery reconciliation; live mailbox acceptance remains separate. [Email spec](EMAIL_ADAPTER_SPEC.md)
+
 Requests use JSON-RPC 2.0 IDs and object parameters. Unknown methods return `-32601`; malformed JSON returns `-32700`; invalid arguments return `-32602`; state/policy refusals include `error.data.reason` and, for stale fences, current revision/generation. Each listener serves its configured profile. Batch JSON-RPC requests are not supported.
 
 ### Recovering a conversation or its workspace

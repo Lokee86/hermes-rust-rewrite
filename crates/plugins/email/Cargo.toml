@@ -1,0 +1,29 @@
+[package]
+name = "mercury-email-plugin"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+mercury-gateway-core = { path = "../../gateway/core" }
+ring = "0.17"
+rusqlite = { version = "0.43", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { workspace = true, features = ["net", "io-util", "time", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util.workspace = true
+webpki-roots = "1.0"
+
+[dev-dependencies]
+# Exercise protocol fixtures in the default test build, including mutation tests.
+flate2 = "1"
+mutants = "0.0.3"
+mercury-engine = { path = "../../engine" }
+mercury-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
+rcgen = "0.14"
+tempfile = "3"
