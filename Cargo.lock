@@ -5903,6 +5903,7 @@ dependencies = [
  "mercury-library",
  "mercury-local-prompt-history-plugin",
  "mercury-management-plugin",
+ "mercury-mattermost-plugin",
  "mercury-moa-plugin",
  "mercury-ntfy-plugin",
  "mercury-openai-plugin",
@@ -6082,6 +6083,25 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "mercury-mattermost-plugin"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures-util",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
 ]
 
 [[package]]
