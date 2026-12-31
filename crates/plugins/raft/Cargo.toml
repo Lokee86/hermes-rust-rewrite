@@ -1,0 +1,19 @@
+[package]
+name = "mercury-raft-plugin"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+axum = "0.8"
+mercury-gateway-core = { path = "../../gateway/core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { workspace = true, features = ["net", "time", "sync"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+mercury-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tempfile = "3"

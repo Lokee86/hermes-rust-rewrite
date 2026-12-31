@@ -711,7 +711,7 @@ For saved chats, start with `session.list` and `{"scope":"stored","limit":50}`. 
 
 The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. Build with `--features signal` for [opt-in direct Signal text](SIGNAL_ADAPTER_SPEC.md#direct-text-in-one-profile). It uses an operator-linked local daemon and stays disabled until the profile owner enables it. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin and document plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
 
-The optional `relay` feature adds a [separately enrolled Relay connector](../plugins/relay/README.md) for Telegram direct text. The experimental v1 connector has local fixture coverage only. Leave the feature off to keep the default registrations.
+The optional `relay` feature adds a [separately enrolled Relay connector](../plugins/relay/README.md) for Telegram direct text. The experimental v1 connector has local fixture coverage only. Leave the feature off to keep the default registrations. The optional `raft` feature adds the [Raft plugin](../plugins/raft/src/lib.rs) for authenticated wake and activity drain.
 
 The optional [channel handoff queue](#channel-handoffs) uses the same routes and outbox as `messaging.send`. Build with `--features handoff` and opt in per profile.
 

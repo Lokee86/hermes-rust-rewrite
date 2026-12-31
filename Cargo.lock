@@ -5882,6 +5882,7 @@ dependencies = [
  "mercury-optimization-plugin",
  "mercury-pdf-plugin",
  "mercury-qqbot-plugin",
+ "mercury-raft-plugin",
  "mercury-relay-plugin",
  "mercury-reliquary-plugin",
  "mercury-signal-plugin",
@@ -6130,6 +6131,21 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tokio-util",
+]
+
+[[package]]
+name = "mercury-raft-plugin"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "mercury-gateway-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "tokio-util",
 ]
 
