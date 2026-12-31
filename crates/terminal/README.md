@@ -190,6 +190,8 @@ Set `SESSION` to the identifier from the session list or the `Session` line on s
 
 Run `mercury-cli chat` in an interactive terminal to open the full-screen editor. Type `/help` for commands or `/status` for the session. Use `/new` to switch to a new conversation, `/cancel` to interrupt the current turn and `/quit` to leave.
 
+Interactive replies and resumed history keep tabs and newlines. The terminal filters other control characters before displaying the text in either editor.
+
 ## Follow a goal
 
 Enter `/goal OBJECTIVE` in chat. Keep the session open to see each turn stream into the conversation. Use `/goal status` to check progress. A completed turn can leave the goal running if there are still criteria to meet. Goals can use multiple model calls. Use `/goal pause` to pause future turns and `/cancel` to interrupt an active turn.

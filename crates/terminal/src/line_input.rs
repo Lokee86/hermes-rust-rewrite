@@ -119,22 +119,7 @@ pub fn set_commands(commands: Vec<SlashCommand>) -> io::Result<()> {
 /// Print a notification or response chunk while preserving the active draft.
 pub fn write(text: &str) -> io::Result<()> {
     let mut state = display().lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = io::stdout().lock();
-    if let Some(screen) = state.screen.as_mut() {
-        screen.append(&clean(text));
-        state.draw(&mut out)?;
-    } else if !state.active {
-        out.write_all(clean(text).as_bytes())?;
-    } else {
-        state.clear(&mut out)?;
-        state.pending.push_str(&clean(text));
-        if let Some(end) = state.pending.rfind('\n') {
-            let ready: String = state.pending.drain(..=end).collect();
-            out.write_all(ready.replace('\n', "\r\n").as_bytes())?;
-        }
-        state.draw(&mut out)?;
-    }
-    out.flush()
+    state.write_text(&mut io::stdout().lock(), text)
 }
 
 /// Clear the interactive screen using trusted terminal commands and redraw the draft.
@@ -326,6 +311,25 @@ struct Display {
     last_status: String,
 }
 impl Display {
+    fn write_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        let text = clean(text);
+        if let Some(screen) = self.screen.as_mut() {
+            screen.append(&text);
+            self.draw(out)?;
+        } else if !self.active {
+            out.write_all(text.as_bytes())?;
+        } else {
+            self.clear(out)?;
+            self.pending.push_str(&text);
+            if let Some(end) = self.pending.rfind('\n') {
+                let ready: String = self.pending.drain(..=end).collect();
+                out.write_all(ready.replace('\n', "\r\n").as_bytes())?;
+            }
+            self.draw(out)?;
+        }
+        out.flush()
+    }
+
     fn finish(&mut self, out: &mut impl Write) {
         if self.active {
             let _ = self.clear(out);
@@ -1109,6 +1113,43 @@ mod tests {
         editor.insert("hello\nworld\x1b[2J\u{7}");
         assert_eq!(editor.text, "hello\nworld[2J");
         assert_eq!(editor.history.len(), 0);
+    }
+
+    #[test]
+    fn reply_output_filters_controls_in_all_display_modes() {
+        let reply = "界\x1b[2J\u{009b}0m\tend\r\u{7}\nnext\n";
+        let mut inactive = Display::default();
+        let mut bytes = Vec::new();
+        inactive.write_text(&mut bytes, reply).unwrap();
+        assert_eq!(bytes, "界[2J0m\tend\nnext\n".as_bytes());
+
+        let mut screen = screen::Screen::new(crate::banner::Info::default(), "default", None);
+        screen.reset();
+        for screen in [None, Some(screen)] {
+            let mut display = Display {
+                screen,
+                active: true,
+                size: Some((80, 18)),
+                ..Default::default()
+            };
+            bytes.clear();
+            display.write_text(&mut bytes, reply).unwrap();
+            let output = std::str::from_utf8(&bytes).unwrap();
+            assert!(!output.contains("\x1b[2J"));
+            assert!(!output.contains(['\u{009b}', '\u{7}']));
+            let mut parser = vt100::Parser::new(18, 80, 0);
+            parser.process(&bytes);
+            let visible = parser.screen().contents();
+            assert!(visible.contains("界[2J0m"), "{visible}");
+            assert!(
+                visible.lines().any(|line| line.ends_with("end")),
+                "{visible}"
+            );
+            assert!(
+                visible.lines().any(|line| line.trim() == "next"),
+                "{visible}"
+            );
+        }
     }
 
     #[test]

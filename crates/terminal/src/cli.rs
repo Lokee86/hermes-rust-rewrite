@@ -886,7 +886,7 @@ fn display_event(ui: &mut Ui, busy: &mut bool, event: Event) -> Result<()> {
             ui.session = Some(id);
             let _ = ui.commands.send(Command::Discover);
         }
-        Event::History(text) | Event::Delta(text) => write(&terminal_text(&text))?,
+        Event::History(text) | Event::Delta(text) => write(&text)?,
         Event::Done => return finish_turn(busy, None),
         Event::Error(error) => return finish_turn(busy, Some(&error)),
         Event::Draft(text) => crate::line_input::draft(&text)?,
