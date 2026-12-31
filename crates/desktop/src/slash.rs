@@ -441,6 +441,26 @@ fn native_commands_show_the_installed_version_and_save_a_mercury_transcript() {
     assert!(!owner_goal_command("/plan") && !owner_goal_command("/btw"));
 }
 
+fn plugin_command(app: &Mercury, word: &str) -> bool {
+    app.slash.catalog.iter().any(|item| item.name == word)
+        || word == "/cpa" || word == "/identity" && app.profile_settings.saved.memory_ego_enabled
+}
+
+#[tokio::test]
+async fn plugin_command_matches_the_catalog_name_exactly() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.slash.catalog.push(Item { name: "/glow".into(), description: "glow".into(), group: "Plugin" });
+        app.composer = text_editor::Content::with_text("/glowing");
+        let _ = run_with_origin(&mut app, "/glowing", true).unwrap();
+        assert_eq!(app.composer.text(), "/glowing", "a near-miss catalog name stays an ordinary command");
+        assert!(app.banner.take().unwrap().error);
+        app.composer = text_editor::Content::with_text("/glow notes");
+        let _ = run_with_origin(&mut app, "/glow notes", true).unwrap();
+        assert!(app.composer.text().is_empty(), "a catalog word dispatches to its plugin");
+    });
+}
+
 #[test]
 fn slash_reasoning_persistent_needs_a_direct_codex_astra_route() {
     use mercury_engine::{ProviderKind, models::Model};
@@ -493,8 +513,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
             app.composer = text_editor::Content::new(); let _ = app.save_draft(); app.slash.reset_picker();
         }
     };
-    if canonical.is_none() && (app.slash.catalog.iter().any(|item| item.name == word)
-        || word == "/cpa" || word == "/identity" && app.profile_settings.saved.memory_ego_enabled) {
+    if canonical.is_none() && plugin_command(app, &word) {
         clear(app);
         return Some(app.run_plugin_command(word[1..].to_owned(),arg.to_owned()));
     }
@@ -551,6 +570,10 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
             let next = if arg.is_empty() { skins[(current + 1) % skins.len()] } else {
                 match skins.iter().find(|s| s.label().eq_ignore_ascii_case(arg)) { Some(s) => *s, None => { app.error(tr("Unknown theme.")); return Some(Task::none()); } } };
             app.update(Message::Appearance(super::appearance::Action::Skin(next)))
+        }
+        #[cfg(feature = "moa")]
+        Some("/moa") if from_composer && app.connections.config.mode == crate::connections::Mode::Local => {
+            return None;
         }
         Some("/queue") => {
             if arg.is_empty() { clear(app); app.note(tr("Use /queue <prompt>.")); return Some(Task::none()); }

@@ -8,6 +8,7 @@ pub(super) use batch::Claim;
 mod recovery;
 mod prompt_hooks;
 mod receipt;
+mod origin;
 pub(crate) use prompt_hooks::RoutedSubmissions;
 pub(super) use receipt::Receipt;
 use group::GroupMember;
@@ -42,6 +43,13 @@ pub(super) struct ChannelExecution {
     pub first_tool_feedback: Option<messaging::FirstToolFeedback>,
     #[serde(skip)]
     pub approval_context: Option<messaging::ToolApprovalContext>,
+}
+
+fn plain_memory_input(text: &str, attachments: &[Attachment], config: &Config) -> bool {
+    attachments.is_empty()
+        && mercury_engine::references::parse(text).is_empty()
+        && !mercury_engine::memory_capture::contains_inline_data(text)
+        && !config.contains_credential(text)
 }
 
 fn session_workspace(cwd: Option<&Path>, dir: &Path) -> bool {
@@ -401,6 +409,7 @@ impl Authority {
                 internal_background: false,
                 model_route_pinned: None,
                 channel: None,
+                mixture: false,
                 ordinary_chat: false,
                 member_turn: None,
                 verified_login: None,
@@ -688,22 +697,16 @@ enum AdmissionOrigin<'a> {
 }
 
 impl AdmissionOrigin<'_> {
-    fn client_turn(&self) -> Option<ClientTurn> {
-        match self {
-            Self::Chat { client_turn, .. } => client_turn.clone(),
-            _ => None,
+    // Decide once at admission. A merged prompt, replay or connector message cannot
+    // turn into a paid plugin call by starting with the same text.
+    fn mixture(&self, text: &str, enabled: bool, files: bool, bot: bool, governed: bool) -> Result<bool, RpcError> {
+        if !self.local_native() || !text.split_whitespace().next().is_some_and(|word| word.eq_ignore_ascii_case("/moa")) {
+            return Ok(false);
         }
-    }
-
-    /// A local-native desktop client captures draft blobs itself and
-    /// submits full objects without gateway staging, so the staged
-    /// digest fence does not apply to its Chat admissions; admission
-    /// still integrity-checks those blobs (`validate_snapshot`), and
-    /// the generation>1 exact-match fence below still applies. Every
-    /// other Chat admission (remote canonical, HTTP login) and every
-    /// Member admission remains fenced.
-    fn local_native(&self) -> bool {
-        matches!(self, Self::Chat { local_native: true, .. })
+        if !enabled || files || bot || governed || self.client_turn().is_some() {
+            return Err(RpcError::invalid("Mixtures require an enabled plugin and a text-only local owner chat"));
+        }
+        Ok(true)
     }
 
     /// The actor this admission belongs to. A producer class is never an operator:
@@ -1133,7 +1136,7 @@ impl Shared {
             route_generation: authority.route.generation, peer_admission: None, client_turn: None,
             result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, model_route_pinned: None, channel: None,
             committed_ns: None, python_selection: None, python_delivery: None, internal_background: false,
-            capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None, member_turn: None, verified_login: None, governed_memory: None,
+            capture: None, memory_retention: None, mixture: false, ordinary_chat: false, legacy_turn_hint: None, group: None, member_turn: None, verified_login: None, governed_memory: None,
             actor: Some(producer),
             workspace,
             submitter: None,
@@ -1211,13 +1214,12 @@ impl Shared {
         let governed_memory = accepts_profile_memory.then(|| {
             self.prepare_governed_memory(&session, &summary, verified_login.as_ref())
         }).flatten();
-        let ordinary_chat = governed_memory.is_some() || matches!(origin, AdmissionOrigin::Chat { .. })
+        let mixture = origin.mixture(&text, self.mixture_plugin.is_some(), !attachments.is_empty(),
+            summary.bot.is_some(), governed_memory.is_some())?;
+        let chat = matches!(origin, AdmissionOrigin::Chat { .. }) && !mixture;
+        let ordinary_chat = governed_memory.is_some() || chat
             && accepts_profile_memory && self.prepare_plain_memory(&session, &summary).await;
-        let python_selection = if matches!(origin, AdmissionOrigin::Chat { .. })
-            && attachments.is_empty()
-            && mercury_engine::references::parse(&text).is_empty()
-            && !mercury_engine::memory_capture::contains_inline_data(&text)
-            && !config.contains_credential(&text)
+        let python_selection = if chat && plain_memory_input(&text, &attachments, &config)
             && self.python_source_is_active(&summary, &lock(&session.settings))
         {
             self.python_selection_at_admission()
@@ -1268,6 +1270,7 @@ impl Shared {
             },
             channel: None,
             // Freeze native memory admission at submission. REL access also checks the binding.
+            mixture,
             ordinary_chat,
             capture: None,
             memory_retention: None,

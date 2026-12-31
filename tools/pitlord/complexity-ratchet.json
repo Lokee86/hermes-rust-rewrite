@@ -78,7 +78,7 @@
     "crates/engine/src/shell/policy/path.rs#read_from_start": 26,
     "crates/engine/src/tools.rs#parse": 26,
     "crates/gateway/src/auth.rs#authorize": 28,
-    "crates/gateway/src/authority.rs#admit": 75,
+    "crates/gateway/src/authority.rs#admit": 74,
     "crates/gateway/src/authority.rs#resume_queue": 30,
     "crates/gateway/src/authority.rs#submit_chat": 45,
     "crates/gateway/src/catalog.rs#catalog_edit": 57,

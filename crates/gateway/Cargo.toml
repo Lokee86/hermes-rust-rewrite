@@ -13,6 +13,7 @@ harness = false
 
 [features]
 handoff = ["dep:mercury-handoff-plugin"]
+moa = ["dep:mercury-moa-plugin"]
 prompt-history = ["dep:mercury-local-prompt-history-plugin"]
 openai-server = ["dep:mercury-openai-plugin"]
 a2a = ["dep:mercury-a2a-plugin"]
@@ -40,6 +41,7 @@ management = ["dep:mercury-management-plugin"]
 mercury-claude-api-plugin = { path = "../providers/claude-api" }
 mercury-handoff-plugin = { path = "../plugins/handoff", optional = true }
 mercury-local-prompt-history-plugin = { path = "../plugins/prompt-history", optional = true }
+mercury-moa-plugin = { path = "../plugins/moa", optional = true }
 mercury-openai-plugin = { path = "../plugins/openai", optional = true }
 mercury-a2a-plugin = { path = "../plugins/a2a", optional = true }
 mercury-acp-plugin = { path = "../plugins/acp", optional = true }

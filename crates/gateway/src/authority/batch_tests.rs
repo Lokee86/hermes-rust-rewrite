@@ -8,6 +8,24 @@ mod tests {
     use crate::GenerationOptions;
     use serde_json::json;
 
+    #[test]
+    fn only_an_enabled_local_owner_chat_can_select_a_mixture() {
+        let chat = |local_native| AdmissionOrigin::Chat {
+            login: None, expected_route_generation: None, actor: EffectActor::operator(None),
+            local_native, client_turn: None,
+        };
+        let prompt = "/moa --preset review question";
+        let local = chat(true);
+        assert!(local.mixture(prompt, true, false, false, false).unwrap());
+        assert!(local.mixture(prompt, false, false, false, false).is_err());
+        assert!(local.mixture(prompt, true, true, false, false).is_err());
+        assert!(local.mixture(prompt, true, false, true, false).is_err());
+        assert!(local.mixture(prompt, true, false, false, true).is_err());
+        assert!(!local.mixture("/moat question", false, false, false, false).unwrap());
+        assert!(!chat(false).mixture(prompt, true, false, false, false).unwrap());
+        assert!(!AdmissionOrigin::Channel.mixture(prompt, true, false, false, false).unwrap());
+    }
+
     fn receipt(id: &str, text: &str) -> Receipt {
         Receipt {
             id: id.into(),
@@ -40,6 +58,7 @@ mod tests {
             unattended: false,
             model_route_pinned: None,
             channel: None,
+            mixture: false,
             ordinary_chat: false,
             member_turn: None,
             verified_login: None,
@@ -153,6 +172,7 @@ mod tests {
     #[test]
     fn every_independent_shape_is_a_fifo_boundary() {
         let boundaries: Vec<(&str, fn(&mut Receipt))> = vec![
+            ("mixture", |row| row.mixture = true),
             ("parked", |row| row.status = "parked".into()),
             ("other route", |row| row.route_generation = 2),
             ("no actor", |row| row.actor = None),

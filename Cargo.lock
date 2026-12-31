@@ -5877,6 +5877,7 @@ dependencies = [
  "mercury-library",
  "mercury-local-prompt-history-plugin",
  "mercury-management-plugin",
+ "mercury-moa-plugin",
  "mercury-openai-plugin",
  "mercury-optimization-plugin",
  "mercury-pdf-plugin",

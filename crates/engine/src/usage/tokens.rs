@@ -113,3 +113,11 @@ impl Meter {
         }
     }
 }
+
+#[test]
+fn anthropic_missing_usage_does_not_create_a_reported_zero() {
+    use serde_json::json;
+    assert_eq!(Usage::anthropic(&Value::Null), None);
+    assert_eq!(Usage::anthropic(&json!({})), None);
+    assert_eq!(Usage::anthropic(&json!({"input_tokens":0, "output_tokens":0})), Some(Usage::default()));
+}

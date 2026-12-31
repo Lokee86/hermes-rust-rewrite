@@ -233,9 +233,11 @@ The optional browser plugin (the gateway's `browser` feature, off by default) re
 
 | Adapter | Support |
 | --- | --- |
-| [Named mixtures](../crates/plugins/moa/src/lib.rs) | Optional Rust adapter and [one-shot runner](../crates/plugins/moa/examples/mixture.rs) for saved endpoints with structured output. No chat command or automatic startup. |
+| [Named mixtures](../crates/plugins/moa/src/lib.rs) | Optional Rust adapter and [one-shot runner](../crates/plugins/moa/examples/mixture.rs) for saved endpoints with structured output. The optional `moa` Desktop build feature adds local chat support. |
 | [Codex app-server](#codex-app-server) | Optional, one-turn gateway CLI client. Mercury 0.5.0 with Codex CLI 0.169.0 on Windows. Conversation only, with an isolated runtime home and no action grants. |
 | [Subscription proxy](#subscription-proxy) | Optional local gateway CLI listener for one profile's OpenAI-compatible subscription account. No listener and no traffic capture unless the profile opts in and the operator starts it. |
+
+With the optional `moa` feature enabled, enter `/moa --preset review Compare these alternatives` in a local owner chat. Use `/moa Compare these alternatives` for the default preset. The plugin sends only the question to the preset endpoints. Each call may incur costs. The command takes no attachments, uses no tools and leaves the ordinary model selected. **Stop** cancels outstanding calls. Reopen the conversation to see the ordered outcomes and reported usage, including partial failures and stopped turns. Ordinary chat requires neither this feature nor a preset file.
 
 Create `moa.json` in the selected Mercury profile. Replace each example ID with a saved endpoint ID from that profile and each model with a model available there. Use reviewed presets, explicit `endpoint:<id>` targets with saved keys, and model IDs without `opencode/` or `opencode-go/` prefixes. Endpoint groups and keyless routes are excluded.
 

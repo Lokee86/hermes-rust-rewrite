@@ -19,12 +19,7 @@ async fn main() -> Result<()> {
         args.next().is_none(),
         "Expected profile directory and optional preset name"
     );
-    let file = std::fs::File::open(home.join("moa.json"))?;
-    ensure!(
-        file.metadata()?.len() <= 65536,
-        "Preset file exceeds 64 KiB"
-    );
-    let presets: Presets = serde_json::from_reader(file.take(65537))?;
+    let presets = Presets::load(&home)?;
     let mut input = String::new();
     std::io::stdin().take(32769).read_to_string(&mut input)?;
     let report = presets

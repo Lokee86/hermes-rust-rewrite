@@ -97,6 +97,19 @@ impl Slot {
 }
 
 impl Presets {
+    pub fn load(home: &Path) -> Result<Self> {
+        use std::io::Read;
+        let path = home.join("moa.json");
+        let meta = std::fs::symlink_metadata(&path)?;
+        ensure!(
+            meta.is_file() && meta.len() <= 65536,
+            "Expected a preset file of at most 64 KiB"
+        );
+        Ok(serde_json::from_reader(
+            std::fs::File::open(path)?.take(65537),
+        )?)
+    }
+
     /// Resolve every slot before submitting the prompt. No tool is offered to any member.
     pub async fn run(
         &self,
@@ -169,7 +182,9 @@ impl Presets {
 async fn open(slot: &Slot, home: &Path, cancel: &CancellationToken) -> Result<CompletionInference> {
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => anyhow::bail!("Mixture cancelled before dispatch"),
+        _ = cancel.cancelled() => Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted, "Mixture cancelled before dispatch",
+        ).into()),
         route = slot.open(home) => route.map_err(|_| anyhow::anyhow!("Cannot resolve mixture endpoint or model")),
     }
 }
@@ -221,6 +236,78 @@ async fn ask(
     } else {
         (Outcome::Failed, None)
     }
+}
+
+/// One explicit local chat turn. Never change the session's ordinary provider.
+pub async fn chat(
+    home: &Path,
+    text: &str,
+    stop: &CancellationToken,
+) -> Result<mercury_engine::Turn> {
+    use mercury_engine::{Entry, Status, Turn};
+    let (command, args) = text
+        .trim()
+        .split_once(char::is_whitespace)
+        .context("Enter a mixture question")?;
+    ensure!(command.eq_ignore_ascii_case("/moa"), "Expected /moa");
+    let args = args.trim();
+    let (name, question) = match args.strip_prefix("--preset") {
+        Some(named) if named.is_empty() || !named.starts_with(char::is_whitespace) => {
+            anyhow::bail!("Expected --preset followed by a name and question")
+        }
+        Some(named) => {
+            let (name, question) = named
+                .trim()
+                .split_once(char::is_whitespace)
+                .context("Expected a preset name and question")?;
+            (Some(name), question.trim())
+        }
+        None => (None, args.trim()),
+    };
+    let presets = Presets::load(home).context("Check the profile mixture presets")?;
+    let mut report = match presets.run(home, name, question, stop).await {
+        Ok(report) => report,
+        Err(error) if error.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted) => Report {
+            preset: name.unwrap_or(&presets.default_preset).into(),
+            advisors: Vec::new(),
+            advisor_spend: Vec::new(),
+            aggregator: Outcome::Skipped,
+            aggregator_spend: None,
+            answer: None,
+        },
+        Err(error) => return Err(error),
+    };
+    let status = if stop.is_cancelled() {
+        Status::Interrupted
+    } else if report.answer.is_none() {
+        Status::Failed("No aggregate answer".into())
+    } else {
+        Status::Complete
+    };
+    let answer = report.answer.take().unwrap_or_default();
+    let mut usage = serde_json::to_value(&report)?;
+    usage
+        .as_object_mut()
+        .context("Expected a mixture report")?
+        .remove("answer");
+    // Keep spend and outcomes with the turn in the same history transaction,
+    // including on Stop. Avoid introducing a second profile-wide transcript.
+    let usage = usage.to_string().replace('`', "\\u0060");
+    let text_with_usage = format!("{answer}\n\nMixture usage\n\n```json\n{usage}\n```");
+    Ok(Turn {
+        prompt: text.to_owned(),
+        model: format!("moa/{}", report.preset),
+        status,
+        entries: vec![Entry::Assistant {
+            text: text_with_usage,
+            calls: vec![],
+            continuation: None,
+        }],
+        attachments: vec![],
+        context: String::new(),
+        message_times: vec![],
+    })
 }
 
 #[cfg(test)]

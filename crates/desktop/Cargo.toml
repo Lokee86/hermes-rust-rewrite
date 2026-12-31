@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [features]
 openai-server = ["mercury-gateway/openai-server"]
+moa = ["mercury-gateway/moa"]
 prompt-history = ["mercury-gateway/prompt-history", "dep:mercury-local-prompt-history-plugin"]
 warlock = ["mercury-gateway/warlock", "mercury-engine/warlock"]
 default = ["reliquary", "onboarding-guide", "portal-billing", "image-generation"]
@@ -74,7 +75,7 @@ accesskit_consumer = "0.39.3"
 # call, so a mutant of it cannot be told apart from the real thing in CI.
 mutants = "0.0.3"
 # Exercise optional integrations in tests and mutation checks.
-mercury-desktop = { path = ".", default-features = false, features = ["warlock", "video-frames", "pdf-pages", "prompt-history"] }
+mercury-desktop = { path = ".", default-features = false, features = ["warlock", "video-frames", "pdf-pages", "prompt-history", "moa"] }
 mercury-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }
 iced_core = "0.14"
 iced_runtime = "0.14"

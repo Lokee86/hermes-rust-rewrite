@@ -17,6 +17,9 @@ pub fn register_model_providers() -> anyhow::Result<()> {
     mercury_claude_api_plugin::register()
 }
 
+#[cfg(any(feature = "document", feature = "image-generation"))]
+mod media_plugins;
+
 pub struct Gateway;
 
 const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
@@ -40,6 +43,10 @@ fn configure_optional_plugins(config: &mut GatewayConfig) {
     {
         config.peer_adapter = Some(mercury_a2a_plugin::load);
     }
+    #[cfg(feature = "moa")]
+    {
+        config.mixture_plugin = Some(|home, text, stop| Box::pin(mercury_moa_plugin::chat(home, text, stop)));
+    }
     #[cfg(feature = "optimization")]
     {
         config.optimization_plugin = Some(mercury_gateway_core::OptimizationPlugin {
@@ -53,53 +60,13 @@ fn configure_optional_plugins(config: &mut GatewayConfig) {
     config.plugin_tools.push(std::sync::Arc::new(mercury_computer_use_plugin::Browser));
     #[cfg(feature = "image-generation")]
     {
-        fn read_image(
-            reply: &serde_json::Value,
-        ) -> Result<mercury_gateway_core::stock_plugins::ImagePluginOutput, String> {
-            mercury_image_plugin::image(reply).map(|image| match image {
-                mercury_image_plugin::Image::Inline(bytes) => {
-                    mercury_gateway_core::stock_plugins::ImagePluginOutput::Inline(bytes)
-                }
-                mercury_image_plugin::Image::Link(link) => {
-                    mercury_gateway_core::stock_plugins::ImagePluginOutput::Link(link)
-                }
-            })
-        }
         config.image_plugin = Some(mercury_gateway_core::stock_plugins::ImageClient {
             request: mercury_image_plugin::request,
-            read: read_image,
+            read: media_plugins::read_image,
         });
     }
-    #[cfg(not(any(feature = "optimization", feature = "a2a", feature = "image-generation", feature = "computer-use", feature = "browser")))]
+    #[cfg(not(any(feature = "optimization", feature = "a2a", feature = "image-generation", feature = "computer-use", feature = "browser", feature = "moa")))]
     let _ = config;
-}
-
-#[cfg(feature = "document")]
-fn render_document(
-    pdf: &Path,
-    dir: &Path,
-    first_page: u32,
-    last_page: u32,
-    timeout: std::time::Duration,
-) -> Result<
-    Vec<mercury_gateway_core::stock_plugins::RenderedPage>,
-    mercury_gateway_core::stock_plugins::DocumentRenderError,
-> {
-    mercury_pdf_plugin::render(pdf, dir, first_page, last_page, timeout)
-        .map(|pages| {
-            pages
-                .into_iter()
-                .map(|page| mercury_gateway_core::stock_plugins::RenderedPage {
-                    page: page.page,
-                    path: page.path,
-                })
-                .collect()
-        })
-        .map_err(
-            |error| mercury_gateway_core::stock_plugins::DocumentRenderError {
-                message: error.message,
-            },
-        )
 }
 
 fn configure_document(config: &mut GatewayConfig) {
@@ -107,7 +74,7 @@ fn configure_document(config: &mut GatewayConfig) {
     {
         config.document_plugin = Some(mercury_gateway_core::stock_plugins::DocumentPlugin {
             available: mercury_pdf_plugin::available,
-            render: render_document,
+            render: media_plugins::render_document,
         });
     }
     #[cfg(not(feature = "document"))]
@@ -144,7 +111,7 @@ fn stock_document_plugin_errors_when_the_renderer_cannot_render() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing.pdf");
     assert!(
-        render_document(
+        media_plugins::render_document(
             &missing,
             dir.path(),
             1,
@@ -166,6 +133,7 @@ fn bundled_provider_registration_exposes_the_paid_claude_adapter() {
 fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     let mut config = GatewayConfig::new("fixture", Default::default());
     assert!(config.plugin_tools.is_empty());
+    assert!(config.mixture_plugin.is_none());
     assert!(config.optimization_plugin.is_none());
     assert!(config.document_plugin.is_none());
     assert!(config.image_plugin.is_none());
@@ -180,6 +148,7 @@ fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     );
     assert_eq!(config.plugin_tools.iter().any(|tool| tool.name() == "computer_use"), cfg!(feature = "computer-use"));
     assert_eq!(config.plugin_tools.iter().any(|tool| tool.name() == "browser"), cfg!(feature = "browser"));
+    assert_eq!(config.mixture_plugin.is_some(), cfg!(feature = "moa"));
     assert_eq!(config.document_plugin.is_some(), cfg!(feature = "document"));
     assert_eq!(config.image_plugin.is_some(), cfg!(feature = "image-generation"));
     assert_eq!(config.prompt_history.is_some(), cfg!(feature = "prompt-history"));

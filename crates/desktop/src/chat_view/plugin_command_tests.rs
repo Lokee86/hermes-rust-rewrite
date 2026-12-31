@@ -69,3 +69,48 @@ fn skill_command_during_creation_joins_the_pending_chat() {
         );
     });
 }
+
+#[tokio::test]
+async fn plugin_command_dispatch_gates_on_the_word_and_ego_setting() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let dispatched = |app: &mut Mercury, line: &str| {
+            let _ = crate::slash::run_with_origin(app, line, true).unwrap();
+            app.chat.pending_plugin.take().is_some()
+        };
+        assert!(dispatched(&mut app, "/cpa"), "the cpa command dispatches");
+        assert!(
+            !dispatched(&mut app, "/identity"),
+            "/identity stays an ordinary word while ego memory is off"
+        );
+        assert!(app.banner.take().unwrap().error);
+        app.profile_settings.saved.memory_ego_enabled = true;
+        assert!(dispatched(&mut app, "/identity"));
+        assert!(
+            !dispatched(&mut app, "/nosuchcommand"),
+            "unknown words are not plugin commands"
+        );
+        assert!(app.banner.take().unwrap().error);
+    });
+}
+
+#[cfg(feature = "moa")]
+#[test]
+fn moa_command_from_the_composer_falls_through_to_the_prompt() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        assert!(
+            crate::slash::run_with_origin(&mut app, "/moa research this", true).is_none(),
+            "the composer submits /moa as a prompt on a local connection"
+        );
+        assert!(
+            crate::slash::run_with_origin(&mut app, "/moa research this", false).is_some(),
+            "outside the composer /moa stays a slash command"
+        );
+        app.connections.config.mode = crate::connections::Mode::Remote;
+        assert!(
+            crate::slash::run_with_origin(&mut app, "/moa research this", true).is_some(),
+            "/moa only passes through on a local connection"
+        );
+    });
+}

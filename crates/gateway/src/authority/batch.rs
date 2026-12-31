@@ -213,6 +213,7 @@ impl Authority {
     fn drain_key(receipt: &Receipt) -> Option<(DrainScope, DrainSender)> {
         if receipt.status != "queued"
             // Tools lent by an editor belong only to that submission.
+            || receipt.mixture
             || receipt.client_turn.is_some()
             || receipt.peer_admission.is_some()
             || receipt.loop_occurrence.is_some()

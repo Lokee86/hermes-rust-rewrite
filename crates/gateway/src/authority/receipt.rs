@@ -64,6 +64,8 @@ pub(crate) struct Receipt {
     pub(crate) memory_retention: Option<mercury_engine::memory_capture::MemoryRetentionBinding>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) ordinary_chat: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) mixture: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) group: Option<GroupMember>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
