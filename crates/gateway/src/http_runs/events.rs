@@ -4,6 +4,7 @@ use super::*;
 use axum::response::sse::{Event as Frame, KeepAlive, Sse};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::convert::Infallible;
+use tokio::sync::watch::Receiver;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,8 +88,8 @@ pub(super) async fn watch(
     check_profile(&shared, query.profile.as_deref())?;
     let cursor = position(&headers, query, &run, &shared)?;
     let run_id = run.id(&shared);
-    let first = run
-        .snapshot(&shared, cursor.sequence, cursor.epoch.as_deref())
+    let (first, changes) = run
+        .observed_snapshot(&shared, cursor.sequence, cursor.epoch.as_deref())
         .await
         .map_err(|e| result(Err(e), StatusCode::OK, &access))?;
     if access.inactive() {
@@ -108,6 +109,7 @@ pub(super) async fn watch(
         run,
         run_id,
         cursor,
+        changes,
         frames: VecDeque::new(),
         finished: false,
         recovery_reported: false,
@@ -138,9 +140,22 @@ struct Stream {
     run: Run,
     run_id: String,
     cursor: Cursor,
+    changes: Option<Receiver<()>>,
     frames: VecDeque<Frame>,
     finished: bool,
     recovery_reported: bool,
+}
+
+async fn live_change(changes: &mut Option<Receiver<()>>) {
+    if let Some(receiver) = changes
+        && receiver.changed().await.is_ok()
+    {
+        return;
+    }
+    // A closed channel may belong to an evicted session. Let the next
+    // periodic snapshot look up the current session and subscribe again.
+    *changes = None;
+    std::future::pending::<()>().await;
 }
 
 fn wire_event(shared: &Shared, kind: &str, mut event: Value) -> Value {
@@ -245,22 +260,27 @@ impl Stream {
                 return None;
             }
             tokio::select! {
-                _=self.shared.shutdown.cancelled()=>return None,
-                _=tokio::time::sleep(Duration::from_millis(200))=>{}
+                _ = self.shared.shutdown.cancelled() => return None,
+                _ = live_change(&mut self.changes) => {}
+                // Keep reconciling quiet receipt changes and checking credential expiry.
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
             }
             if self.access.inactive() {
                 return None;
             }
             match self
                 .run
-                .snapshot(
+                .observed_snapshot(
                     &self.shared,
                     self.cursor.sequence,
                     self.cursor.epoch.as_deref(),
                 )
                 .await
             {
-                Ok(value) => self.enqueue(value),
+                Ok((value, changes)) => {
+                    self.changes = changes;
+                    self.enqueue(value);
+                }
                 Err(error) => {
                     self.finished = true;
                     if self.access.inactive() {
@@ -275,33 +295,5 @@ impl Stream {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::run_projection::tool_event;
-    use super::*;
-
-    #[test]
-    fn public_tool_previews_hide_credentials_and_bound_utf8_without_losing_failure_status() {
-        let protected = "private-test-credential";
-        let data = format!("{protected}{}", "界".repeat(600));
-        for result in [
-            json!({"exit_code":1,"stderr":data}),
-            json!(json!({"error":data}).to_string()),
-            json!(format!("BLOCKED: {data}")),
-            json!({"success":false,"output":data}),
-        ] {
-            let event = json!({"payload":{"result":result,"result_text":data}});
-            let row = tool_event("tool.completed", &event, &[protected]);
-            assert_eq!(row["error"], true);
-            assert_eq!(row["preview"].as_str().unwrap().chars().count(), 500);
-            assert!(!row.to_string().contains(protected));
-            assert!(row.get("payload").is_none());
-        }
-        let event = json!({"payload":{"name":"terminal","args":{"key":protected},"result":{"error":false,"exit_code":0}}});
-        assert!(
-            !tool_event("tool.started", &event, &[protected])
-                .to_string()
-                .contains(protected)
-        );
-        assert_eq!(tool_event("tool.completed", &event, &[])["error"], false);
-    }
-}
+#[path = "events_tests.rs"]
+mod tests;
