@@ -28,6 +28,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod status;
+
 pub const MAX_TEXT: usize = 256 * 1024;
 pub(super) const MAX_BATCH: usize = 100;
 const MAX_PARTS: usize = 128;
@@ -1233,6 +1235,14 @@ impl Host {
     }
 
     pub async fn status(&self, profile: &str) -> Result<serde_json::Value> {
+        self.observe_status(Some(profile)).await
+    }
+
+    pub(crate) async fn readiness_status(&self) -> Result<serde_json::Value> {
+        self.observe_status(None).await
+    }
+
+    async fn observe_status(&self, profile: Option<&str>) -> Result<serde_json::Value> {
         let connections: Vec<_> = self
             .slots
             .lock()
@@ -1261,26 +1271,13 @@ impl Host {
             ))
         })
         .await??;
-        let mut connections = connections;
-        for saved in settings {
-            if !connections
-                .iter()
-                .any(|connection| connection.name == saved.name)
-            {
-                connections.push(ConnectionStatus {
-                    name: saved.name,
-                    platform: saved.platform,
-                    identity: None,
-                    health: Health::Stopped,
-                    gap: false,
-                    enabled: saved.enabled,
-                    revision: saved.revision,
-                });
-            }
-        }
+        let connections = status::include_stopped_connections(connections, settings);
         let verification: BTreeMap<_, _> = lock(&self.factories).iter()
             .filter_map(|(name, factory)| factory.verification_status().map(|status| (name.clone(), status)))
             .collect();
+        let Some(profile) = profile else {
+            return Ok(serde_json::json!({"connections": connections}));
+        };
         Ok(serde_json::json!({
             "profile_id":profile,"connections":connections,"input":input,"deliveries":deliveries,
             "verification":verification,

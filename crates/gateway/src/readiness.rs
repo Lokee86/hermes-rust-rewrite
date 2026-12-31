@@ -160,7 +160,7 @@ impl Readiness {
     async fn sample(shared: &Shared) {
         let (local, messaging, telegram) = tokio::join!(
             Self::local_probe(shared),
-            timeout(DEADLINE, shared.messaging.status(&shared.profile_id)),
+            timeout(DEADLINE, shared.messaging.readiness_status()),
             timeout(DEADLINE, shared.telegram.status()),
         );
         let mut reasons = Vec::new();
@@ -376,6 +376,91 @@ mod tests {
         assert_eq!(reasons.len(), 2);
         assert_eq!(reasons[0].code, "credentials");
         assert_eq!(reasons[1].code, "gap");
+    }
+
+    #[tokio::test]
+    async fn messaging_readiness_preserves_history_and_configuration_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let gateway = crate::Gateway::start(crate::GatewayConfig::new(
+            root.path(),
+            mercury_engine::Config {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: "fixture".into(),
+                api_key: "fixture".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+        let db = rusqlite::Connection::open(root.path().join(mercury_engine::db::FILE)).unwrap();
+        db.execute_batch(
+            "INSERT INTO messaging_configuration (name, platform, enabled, revision, policy)
+                VALUES ('enabled', 'slack', 1, 1, '{}'), ('disabled', 'discord', 0, 1, '{}');
+             INSERT INTO messaging_routes (id, connection, room)
+                VALUES ('room', 'enabled', '{}');
+             INSERT INTO messaging_ingress (connection, event, fingerprint, route, disposition,
+                control, policy_revision, stage)
+                VALUES ('enabled', 'event', 'fingerprint', 'room', 'accepted', 0, 1, 'done');
+             INSERT INTO messaging_deliveries (id, connection, destination, route, intent, stage)
+                VALUES ('delivery', 'enabled', 'room', 'room', '{}', 'sent');
+             INSERT INTO messaging_parts (delivery, ordinal, body, stage)
+                VALUES ('delivery', 0, '{}', 'sent');
+             INSERT INTO messaging_effect_status (delivery, ordinal, recipient, state, at_ms)
+                VALUES ('delivery', 0, 'recipient', 'delivered', 1);",
+        )
+        .unwrap();
+        let detail = gateway.messaging_status().await.unwrap();
+        assert_eq!(detail["input"][0]["id"], "event");
+        assert_eq!(detail["deliveries"][0]["id"], "delivery");
+        assert_eq!(
+            detail["deliveries"][0]["provider_status"][0]["recipient"],
+            "recipient"
+        );
+
+        let shared = &gateway.shared;
+        for (corrupt, restore) in [
+            (
+                "UPDATE messaging_ingress SET event = X'00'",
+                "UPDATE messaging_ingress SET event = 'event'",
+            ),
+            (
+                "UPDATE messaging_effect_status SET at_ms = 'invalid'",
+                "UPDATE messaging_effect_status SET at_ms = 1",
+            ),
+            (
+                "UPDATE messaging_configuration SET policy = '{'",
+                "UPDATE messaging_configuration SET policy = '{}'",
+            ),
+        ] {
+            db.execute(corrupt, []).unwrap();
+            assert!(gateway.messaging_status().await.is_err(), "{corrupt}");
+            Readiness::sample(shared).await;
+            let snapshot = shared.readiness.snapshot(false);
+            assert!(
+                snapshot.reasons.iter().any(|reason| {
+                    reason.component == "messaging" && reason.code == "observation_unavailable"
+                }),
+                "{corrupt}"
+            );
+            assert!(!snapshot.platforms.contains_key("slack"), "{corrupt}");
+            db.execute(restore, []).unwrap();
+        }
+
+        Readiness::sample(shared).await;
+        let snapshot = shared.readiness.snapshot(false);
+        let messaging_reasons: Vec<_> = snapshot
+            .reasons
+            .iter()
+            .filter(|reason| reason.component.starts_with("messaging"))
+            .map(|reason| (reason.component.as_str(), reason.code.as_str()))
+            .collect();
+        assert_eq!(messaging_reasons, [("messaging:enabled", "stopped")]);
+        let platforms = serde_json::to_value(&snapshot.platforms).unwrap();
+        assert_eq!(platforms["slack"]["state"], "disconnected");
+        assert_eq!(platforms["discord"]["state"], "disabled");
+
+        drop(db);
+        gateway.shutdown().await.unwrap();
     }
 
     #[test]
